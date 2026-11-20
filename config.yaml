@@ -1,0 +1,71 @@
+accounts:
+  acc1:
+    name: acc1
+    posts_per_day: 3
+    active_hours: 09:00-23:00
+    jitter_minutes: 25
+    bg_dir: assets/backgrounds/acc1
+    banner_y: 0
+    banner_scale: 1
+    banner_x_offset: 0
+    circle_size: 900
+    circle_y: 730
+    circle_x_offset: 0
+    shape: circle
+    corner_radius: 120
+    circle_border_px: 0
+    circle_shadow: true
+    bg_dim: 0.15
+    bg_blur: 1
+    trim_start_silence: true
+    music_volume: 0.25
+    ducking_strength: 4
+    end_fade_video: 0.4
+    end_fade_audio: 0.4
+    uniquify_enabled: true
+  acc2:
+    name: acc2
+    posts_per_day: 3
+    active_hours: 09:00-23:00
+    jitter_minutes: 25
+    bg_dir: assets/backgrounds/acc2
+    banner_y: 0
+    banner_scale: 1
+    banner_x_offset: 0
+    circle_size: 820
+    circle_y: 730
+    circle_x_offset: 0
+    shape: circle
+    corner_radius: 120
+    circle_border_px: 0
+    circle_shadow: true
+    bg_dim: 0.15
+    bg_blur: 1
+    trim_start_silence: true
+    music_volume: 0.25
+    ducking_strength: 4
+    end_fade_video: 0.4
+    end_fade_audio: 0.4
+    uniquify_enabled: true
+telegram:
+  channels:
+  - example_channel_1
+  autopilot: false
+ai_reviewer:
+  enabled: false
+  model: gemini-2.5-flash
+default_captions:
+- Подписывайся, чтобы не пропустить лучшее! 🔥
+- Сохраняй себе в закладки, чтобы не потерять 📌
+- Делись с друзьями прямо сейчас! 🚀
+- А что вы думаете по этому поводу? Пишите в комменты 👇
+- Каждый день новый контент — подпишись! ✨
+paths:
+  banner_raw: assets/banner_green.mp4
+  banner_alpha: assets/banner_alpha.mov
+  music_dir: assets/music
+  masks_dir: assets/masks
+  input_local: data/input_local
+  rendered_dir: data/rendered
+  raw_dir: data/raw
+  db_path: data/state.db

@@ -1,0 +1,419 @@
+import random
+import subprocess
+from pathlib import Path
+from typing import Optional, Tuple
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+from modules.config import get_ffmpeg_bin, get_ffprobe_bin
+
+
+def get_duration(file_path: Path) -> float:
+    """Returns video duration in seconds using ffprobe."""
+    cmd = [
+        get_ffprobe_bin(),
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(file_path),
+    ]
+    output = subprocess.check_output(cmd, text=True).strip()
+    return float(output)
+
+
+def has_audio_stream(file_path: Path) -> bool:
+    """Checks whether the file contains an audio stream."""
+    cmd = [
+        get_ffprobe_bin(),
+        "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=codec_type",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(file_path),
+    ]
+    try:
+        output = subprocess.check_output(cmd, text=True).strip()
+        return bool(output and "audio" in output)
+    except Exception:
+        return False
+
+
+def get_video_dimensions(file_path: Path) -> Tuple[int, int]:
+    """Returns (width, height) of video using ffprobe."""
+    cmd = [
+        get_ffprobe_bin(),
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height",
+        "-of", "csv=s=x:p=0",
+        str(file_path),
+    ]
+    output = subprocess.check_output(cmd, text=True).strip()
+    w, h = output.split("x")
+    return int(w), int(h)
+
+
+def ensure_mask(
+    mask_path: Path,
+    shape: str = "circle",
+    size: int = 800,
+    radius: int = 120,
+) -> Path:
+    """
+    Generates a smooth anti-aliased mask using 4x supersampling in Pillow.
+    Caches to mask_path if it already exists.
+    """
+    if mask_path.exists():
+        return mask_path
+
+    mask_path.parent.mkdir(parents=True, exist_ok=True)
+    scale = 4
+    big = size * scale
+    img = Image.new("L", (big, big), 0)
+    draw = ImageDraw.Draw(img)
+    pad = 8 * scale
+
+    if shape == "rounded_square":
+        draw.rounded_rectangle(
+            [pad, pad, big - pad, big - pad],
+            radius=radius * scale,
+            fill=255,
+        )
+    else:
+        draw.ellipse([pad, pad, big - pad, big - pad], fill=255)
+
+    img = img.resize((size, size), Image.Resampling.LANCZOS)
+    img.save(mask_path)
+    return mask_path
+
+
+def ensure_circle_border(
+    border_path: Path,
+    shape: str = "circle",
+    size: int = 800,
+    radius: int = 120,
+    border_px: int = 3,
+) -> Optional[Path]:
+    """
+    Generates a crisp semi-transparent white border overlay (RGBA PNG).
+    """
+    if border_px <= 0:
+        return None
+
+    if border_path.exists():
+        return border_path
+
+    border_path.parent.mkdir(parents=True, exist_ok=True)
+    scale = 4
+    big = size * scale
+    img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    pad = 8 * scale
+    stroke_w = border_px * scale
+    # Semi-transparent white
+    stroke_color = (255, 255, 255, 200)
+
+    if shape == "rounded_square":
+        draw.rounded_rectangle(
+            [pad, pad, big - pad, big - pad],
+            radius=radius * scale,
+            outline=stroke_color,
+            width=stroke_w,
+        )
+    else:
+        draw.ellipse(
+            [pad, pad, big - pad, big - pad],
+            outline=stroke_color,
+            width=stroke_w,
+        )
+
+    img = img.resize((size, size), Image.Resampling.LANCZOS)
+    img.save(border_path)
+    return border_path
+
+
+def ensure_circle_shadow(
+    shadow_path: Path,
+    shape: str = "circle",
+    size: int = 800,
+    radius: int = 120,
+    pad: int = 60,
+) -> Path:
+    """
+    Generates a soft blurred shadow RGBA PNG positioned behind the circle.
+    """
+    if shadow_path.exists():
+        return shadow_path
+
+    shadow_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas_size = size + pad * 2
+    img = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    x0 = pad
+    y0 = pad + 12  # subtle downward shadow offset
+    x1 = x0 + size
+    y1 = y0 + size
+
+    shadow_color = (0, 0, 0, 140)
+
+    if shape == "rounded_square":
+        draw.rounded_rectangle([x0, y0, x1, y1], radius=radius, fill=shadow_color)
+    else:
+        draw.ellipse([x0, y0, x1, y1], fill=shadow_color)
+
+    # Apply Gaussian blur
+    img = img.filter(ImageFilter.GaussianBlur(radius=20))
+    img.save(shadow_path)
+    return shadow_path
+
+
+def crop_white_borders_if_needed(circle_path: Path, temp_dir: Optional[Path] = None) -> Path:
+    """
+    If a video in input_local/ has 9:16 aspect ratio on a solid white background (>245),
+    detects the circle bounding box and crops it to a 1:1 square.
+    """
+    cap = cv2.VideoCapture(str(circle_path))
+    if not cap.isOpened():
+        return circle_path
+
+    ret, frame = cap.read()
+    cap.release()
+
+    if not ret or frame is None:
+        return circle_path
+
+    h, w = frame.shape[:2]
+    # If already square, nothing to crop
+    if abs(w - h) < 5:
+        return circle_path
+
+    # Check corners for solid white (>240 in BGR)
+    corners = [
+        frame[0:20, 0:20],
+        frame[0:20, w - 20:w],
+        frame[h - 20:h, 0:20],
+        frame[h - 20:h, w - 20:w],
+    ]
+    corners_mean = [np.mean(c) for c in corners]
+    if all(m > 240 for m in corners_mean):
+        non_white = np.any(frame < 240, axis=2).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(non_white, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            largest = max(contours, key=cv2.contourArea)
+            bx, by, bw, bh = cv2.boundingRect(largest)
+            side = max(bw, bh)
+            cx = bx + bw // 2
+            cy = by + bh // 2
+            x1 = max(0, cx - side // 2)
+            y1 = max(0, cy - side // 2)
+            side = min(side, w - x1, h - y1)
+
+            if side > 100:
+                out_dir = temp_dir or circle_path.parent
+                cropped_path = out_dir / f"cropped_{circle_path.name}"
+                cmd = [
+                    get_ffmpeg_bin(), "-y",
+                    "-i", str(circle_path),
+                    "-vf", f"crop={side}:{side}:{x1}:{y1}",
+                    "-c:a", "copy",
+                    str(cropped_path),
+                ]
+                subprocess.run(cmd, check=True)
+                return cropped_path
+
+    return circle_path
+
+
+def render_reel(
+    circle_path: Path,
+    bg_path: Path,
+    banner_alpha_path: Path,
+    music_path: Path,
+    output_path: Path,
+    mask_path: Path,
+    banner_y: int = 140,
+    banner_scale: float = 1.0,
+    banner_x_offset: int = 0,
+    circle_size: int = 800,
+    circle_y: int = 680,
+    circle_x_offset: int = 0,
+    shape: str = "circle",
+    corner_radius: int = 120,
+    circle_border_px: int = 3,
+    circle_shadow: bool = True,
+    bg_dim: float = 0.15,
+    bg_blur: int = 0,
+    trim_start_silence: bool = True,
+    music_volume: float = 0.25,
+    ducking_strength: int = 4,
+    end_fade_video: float = 0.0,
+    end_fade_audio: float = 0.4,
+    uniquify_enabled: bool = True,
+) -> Path:
+    """
+    Renders a finished Reel video using FFmpeg with advanced visual & audio parameters.
+    """
+    circle_dur = get_duration(circle_path)
+    bg_dur = get_duration(bg_path)
+
+    # Random jitter or deterministic parameters
+    if uniquify_enabled:
+        speed = random.uniform(0.985, 1.015)
+        crop_x = random.randint(0, 40)
+        crop_y = random.randint(0, 70)
+        brightness = random.uniform(-0.02, 0.02) - bg_dim
+        contrast = random.uniform(1.01, 1.05)
+        saturation = random.uniform(1.02, 1.07)
+        noise_filter = ",noise=alls=2:allf=t"
+    else:
+        speed = 1.0
+        crop_x = 20
+        crop_y = 36
+        brightness = -bg_dim
+        contrast = 1.0
+        saturation = 1.0
+        noise_filter = ""
+
+    pts_mult = 1.0 / speed
+    target_dur = circle_dur / speed
+    fade_start = max(0.5, target_dur - end_fade_audio)
+    bg_start = random.uniform(0.0, max(0.0, bg_dur - 5.0)) if uniquify_enabled else 0.0
+    circle_x = (1080 - circle_size) // 2 + circle_x_offset
+
+    # Check circle audio stream
+    has_voice = has_audio_stream(circle_path)
+
+    # Masks and Overlays
+    masks_dir = mask_path.parent
+    ensure_mask(mask_path, shape=shape, size=circle_size, radius=corner_radius)
+
+    shadow_path = None
+    if circle_shadow:
+        shadow_path = masks_dir / f"shadow_{shape}_{circle_size}_{corner_radius}.png"
+        ensure_circle_shadow(shadow_path, shape=shape, size=circle_size, radius=corner_radius, pad=60)
+
+    border_path = None
+    if circle_border_px > 0:
+        border_path = masks_dir / f"border_{shape}_{circle_size}_{corner_radius}_{circle_border_px}.png"
+        ensure_circle_border(border_path, shape=shape, size=circle_size, radius=corner_radius, border_px=circle_border_px)
+
+    # Build FFmpeg command inputs
+    inputs = [
+        "-stream_loop", "-1", "-ss", f"{bg_start:.2f}", "-i", str(bg_path),
+        "-i", str(circle_path),
+        "-loop", "1", "-i", str(mask_path),
+        "-stream_loop", "-1", "-i", str(banner_alpha_path),
+        "-stream_loop", "-1", "-i", str(music_path),
+    ]
+
+    # Additional inputs indices
+    shadow_input_idx = None
+    border_input_idx = None
+    next_idx = 5
+
+    if shadow_path:
+        inputs.extend(["-loop", "1", "-i", str(shadow_path)])
+        shadow_input_idx = next_idx
+        next_idx += 1
+
+    if border_path:
+        inputs.extend(["-loop", "1", "-i", str(border_path)])
+        border_input_idx = next_idx
+        next_idx += 1
+
+    # Filter chains
+    # 1. Background filter (dimming, blur, crop)
+    blur_filter = f",boxblur={bg_blur}:{bg_blur}" if bg_blur > 0 else ""
+    bg_chain = (
+        f"[0:v]scale=1120:1992:force_original_aspect_ratio=increase,"
+        f"crop=1080:1920:{crop_x}:{crop_y}{blur_filter},"
+        f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f},"
+        f"fps=30,format=rgba[bg];"
+    )
+
+    # 2. Circle video filter
+    c_vid_chain = (
+        f"[1:v]crop='min(iw,ih)':'min(iw,ih)',scale={circle_size}:{circle_size}:flags=lanczos,"
+        f"setpts={pts_mult:.5f}*PTS,fps=30,format=rgba[c_vid];"
+        f"[2:v]format=gray[mask];"
+        f"[c_vid][mask]alphamerge[c_raw];"
+    )
+
+    # 3. Add border to circle if enabled
+    if border_input_idx is not None:
+        c_vid_chain += f"[{border_input_idx}:v]format=rgba[c_border];[c_raw][c_border]overlay=x=0:y=0[circle];"
+    else:
+        c_vid_chain += f"[c_raw]copy[circle];"
+
+    # 4. Composite onto background (with optional shadow)
+    if shadow_input_idx is not None:
+        shadow_x = circle_x - 60
+        shadow_y = circle_y - 60
+        overlay_chain = (
+            f"[{shadow_input_idx}:v]format=rgba[c_shadow];"
+            f"[bg][c_shadow]overlay=x={shadow_x}:y={shadow_y}:shortest=1[bg_sh];"
+            f"[bg_sh][circle]overlay=x={circle_x}:y={circle_y}:shortest=1[bg_c];"
+        )
+    else:
+        overlay_chain = f"[bg][circle]overlay=x={circle_x}:y={circle_y}:shortest=1[bg_c];"
+
+    # 5. Banner overlay (scale, position Y)
+    banner_w = int(1080 * banner_scale)
+    banner_x = (1080 - banner_w) // 2 + banner_x_offset
+    if abs(banner_scale - 1.0) > 0.01:
+        banner_scale_filter = f"scale={banner_w}:-1,"
+    else:
+        banner_scale_filter = ""
+
+    # End fade video
+    if end_fade_video > 0.0:
+        video_fade_filter = f",fade=t=out:st={max(0.5, target_dur - end_fade_video):.2f}:d={end_fade_video:.2f}"
+    else:
+        video_fade_filter = ""
+
+    banner_chain = (
+        f"[3:v]{banner_scale_filter}fps=30,format=rgba[banner];"
+        f"[bg_c][banner]overlay=x={banner_x}:y={banner_y}:shortest=0"
+        f"{noise_filter}{video_fade_filter},format=yuv420p[vout]"
+    )
+
+    v_filter = f"{bg_chain}{c_vid_chain}{overlay_chain}{banner_chain}"
+
+    # 6. Audio filter (silence trim, dynamic ducking, fade)
+    silence_filter = "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-40dB," if trim_start_silence else ""
+
+    if has_voice:
+        a_filter = (
+            f"[1:a]{silence_filter}atempo={speed:.5f},aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"dynaudnorm=f=150:g=15,asplit=2[voice_out][voice_sc];"
+            f"[4:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[mus_low];"
+            f"[mus_low][voice_sc]sidechaincompress=threshold=0.02:ratio={ducking_strength}:attack=20:release=250[mus_ducked];"
+            f"[voice_out][mus_ducked]amix=inputs=2:duration=first:dropout_transition=2,"
+            f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
+        )
+    else:
+        a_filter = (
+            f"[4:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f},"
+            f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
+        )
+
+    filter_complex = f"{v_filter};{a_filter}"
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        get_ffmpeg_bin(), "-y",
+        *inputs,
+        "-filter_complex", filter_complex,
+        "-map", "[vout]", "-map", "[aout]",
+        "-t", f"{target_dur:.2f}",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-r", "30", "-movflags", "+faststart",
+        "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
+        "-map_metadata", "-1",
+        str(output_path),
+    ]
+
+    subprocess.run(cmd, check=True)
+    return output_path

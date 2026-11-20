@@ -1,0 +1,348 @@
+import asyncio
+import os
+import random
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import uvicorn
+
+# Ensure root directory is on PYTHONPATH
+PROJECT_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from modules.bot_control import get_bot, is_bot_configured, send_video_for_review, start_bot_polling
+from modules.collector import is_telethon_configured, scan_input_local, start_collector_userbot
+from modules.config import get_ffmpeg_bin, get_ffprobe_bin, get_logger, load_config
+from modules.database import (
+    get_account_state,
+    get_due_approved_videos,
+    get_video_by_id,
+    get_videos_by_status,
+    init_db,
+    update_video,
+)
+from modules.publisher import check_and_refresh_token, publish_due_video, schedule_video_time
+from modules.renderer import get_duration, render_reel
+from modules.reviewer import review_video
+from modules.studio_ui import app as studio_app
+
+logger = get_logger("main")
+
+
+# --- Background Worker 1: Video Rendering (Strictly 1 at a time) ---
+async def render_worker_loop():
+    """
+    Picks 'NEW' video circles from the database and renders them through FFmpeg.
+    Enforces strictly 1 render job at a time to keep RAM under 4-8 GB.
+    """
+    logger.info("🎬 [Render Worker] Started. Monitoring NEW videos in SQLite...")
+    masks_dir = PROJECT_ROOT / "assets" / "masks"
+    masks_dir.mkdir(parents=True, exist_ok=True)
+    rendered_dir = PROJECT_ROOT / "data" / "rendered"
+    rendered_dir.mkdir(parents=True, exist_ok=True)
+
+    while True:
+        try:
+            cfg = load_config()
+            new_videos = get_videos_by_status("NEW")
+
+            if not new_videos:
+                await asyncio.sleep(5)
+                continue
+
+            # Pick the oldest NEW video
+            vid = new_videos[0]
+            vid_id = vid["id"]
+            raw_path_str = vid.get("raw_path")
+            acc_name = vid.get("account_name") or "acc1"
+
+            if not raw_path_str or not Path(raw_path_str).exists():
+                logger.warning(f"⚠️ Video #{vid_id} raw file not found: {raw_path_str}")
+                update_video(vid_id, status="FAILED", error_msg="Raw input file missing")
+                continue
+
+            raw_path = Path(raw_path_str)
+            logger.info(f"⏳ [Render Worker] Starting render for Video #{vid_id} (profile: {acc_name})...")
+            update_video(vid_id, status="PROCESSING")
+
+            # Resolve account profile configuration
+            acc_cfg = cfg.get("accounts", {}).get(acc_name, {})
+            bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{acc_name}")
+            bg_dir = PROJECT_ROOT / bg_dir_rel
+
+            bg_candidates = list(bg_dir.glob("*.mp4")) + list(bg_dir.glob("*.mov"))
+            if not bg_candidates:
+                # Fallback to any background in assets/backgrounds
+                fallback_bgs = list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mp4")) + list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mov"))
+                if fallback_bgs:
+                    bg_candidates = fallback_bgs
+                else:
+                    logger.error(f"❌ No background video found in {bg_dir}. Video #{vid_id} paused.")
+                    update_video(vid_id, status="FAILED", error_msg=f"No background video found in {bg_dir}")
+                    await asyncio.sleep(5)
+                    continue
+
+            bg_path = random.choice(bg_candidates)
+
+            # Banner Alpha
+            banner_alpha_rel = cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
+            banner_alpha_path = PROJECT_ROOT / banner_alpha_rel
+            if not banner_alpha_path.exists():
+                logger.error(f"❌ Alpha banner {banner_alpha_path} missing! Run scripts/prep_banner.py first.")
+                update_video(vid_id, status="FAILED", error_msg="Banner alpha file missing")
+                await asyncio.sleep(5)
+                continue
+
+            # Music
+            music_dir_rel = cfg.get("paths", {}).get("music_dir", "assets/music")
+            music_dir = PROJECT_ROOT / music_dir_rel
+            music_candidates = list(music_dir.glob("*.mp3")) + list(music_dir.glob("*.wav"))
+            if not music_candidates:
+                logger.error(f"❌ No music files found in {music_dir}!")
+                update_video(vid_id, status="FAILED", error_msg="No music files found")
+                await asyncio.sleep(5)
+                continue
+
+            music_path = random.choice(music_candidates)
+
+            # Output path
+            timestamp_str = int(time.time())
+            output_path = rendered_dir / f"reel_{acc_name}_{vid_id}_{timestamp_str}.mp4"
+            mask_path = masks_dir / f"mask_{acc_cfg.get('shape', 'circle')}_{acc_cfg.get('circle_size', 800)}.png"
+
+            # Execute FFmpeg render in separate thread to avoid blocking asyncio loop
+            t0 = time.time()
+            rendered_file = await asyncio.to_thread(
+                render_reel,
+                circle_path=raw_path,
+                bg_path=bg_path,
+                banner_alpha_path=banner_alpha_path,
+                music_path=music_path,
+                output_path=output_path,
+                mask_path=mask_path,
+                banner_y=acc_cfg.get("banner_y", 0),
+                banner_scale=acc_cfg.get("banner_scale", 1.0),
+                banner_x_offset=acc_cfg.get("banner_x_offset", 0),
+                circle_size=acc_cfg.get("circle_size", 800),
+                circle_y=acc_cfg.get("circle_y", 680),
+                circle_x_offset=acc_cfg.get("circle_x_offset", 0),
+                shape=acc_cfg.get("shape", "circle"),
+                corner_radius=acc_cfg.get("corner_radius", 120),
+                circle_border_px=acc_cfg.get("circle_border_px", 3),
+                circle_shadow=acc_cfg.get("circle_shadow", True),
+                bg_dim=acc_cfg.get("bg_dim", 0.15),
+                bg_blur=acc_cfg.get("bg_blur", 0),
+                trim_start_silence=acc_cfg.get("trim_start_silence", True),
+                music_volume=acc_cfg.get("music_volume", 0.25),
+                ducking_strength=acc_cfg.get("ducking_strength", 4),
+                end_fade_video=acc_cfg.get("end_fade_video", 0.4),
+                end_fade_audio=acc_cfg.get("end_fade_audio", 0.4),
+                uniquify_enabled=acc_cfg.get("uniquify_enabled", True),
+            )
+            render_elapsed = time.time() - t0
+            logger.info(f"✨ Video #{vid_id} rendered in {render_elapsed:.1f}s -> {rendered_file.name}")
+
+            # Run Quality Review
+            dur = get_duration(rendered_file)
+            qa = await asyncio.to_thread(review_video, rendered_file)
+            logger.info(f"🔍 Video #{vid_id} QA result: {qa.get('status')} ({qa.get('reason')})")
+
+            autopilot = cfg.get("autopilot", cfg.get("telegram", {}).get("autopilot", False))
+
+            if qa.get("passed"):
+                caption = qa.get("caption") or "Новый Reel! 🔥"
+                if autopilot:
+                    scheduled_at = schedule_video_time(acc_name, cfg)
+                    update_video(
+                        vid_id,
+                        status="APPROVED",
+                        rendered_path=str(rendered_file),
+                        caption=caption,
+                        scheduled_at=scheduled_at,
+                        duration=dur,
+                        qa_score=10.0,
+                    )
+                    logger.info(f"⚡ [Autopilot] Video #{vid_id} approved and scheduled for {scheduled_at}")
+                else:
+                    update_video(
+                        vid_id,
+                        status="NEEDS_REVIEW",
+                        rendered_path=str(rendered_file),
+                        caption=caption,
+                        duration=dur,
+                        qa_score=9.0,
+                    )
+                    logger.info(f"⏳ Video #{vid_id} moved to NEEDS_REVIEW queue.")
+                    if is_bot_configured():
+                        bot = get_bot()
+                        if bot:
+                            updated_rec = get_video_by_id(vid_id)
+                            asyncio.create_task(send_video_for_review(bot, updated_rec))
+            elif qa.get("status") == "NEEDS_REVIEW":
+                update_video(
+                    vid_id,
+                    status="NEEDS_REVIEW",
+                    rendered_path=str(rendered_file),
+                    caption=qa.get("caption"),
+                    duration=dur,
+                    qa_score=6.0,
+                    error_msg=qa.get("reason"),
+                )
+                if is_bot_configured():
+                    bot = get_bot()
+                    if bot:
+                        updated_rec = get_video_by_id(vid_id)
+                        asyncio.create_task(send_video_for_review(bot, updated_rec))
+            else:
+                update_video(
+                    vid_id,
+                    status="FAILED",
+                    duration=dur,
+                    qa_score=2.0,
+                    error_msg=qa.get("reason"),
+                )
+                logger.warning(f"❌ Video #{vid_id} failed QA: {qa.get('reason')}")
+
+        except Exception as e:
+            logger.error(f"💥 Error in render worker: {e}", exc_info=True)
+            await asyncio.sleep(5)
+
+
+# --- Background Worker 2: Scheduled Publishing ---
+async def publisher_worker_loop():
+    """
+    Checks the database every 60 seconds for APPROVED videos whose scheduled_at <= now.
+    Uploads them to Cloudflare R2, publishes via Instagram Graph API, and deletes R2 files.
+    """
+    logger.info("📤 [Publisher Worker] Started. Monitoring APPROVED videos for publication...")
+    while True:
+        try:
+            cfg = load_config()
+            accounts = list(cfg.get("accounts", {}).keys())
+
+            for acc in accounts:
+                try:
+                    check_and_refresh_token(acc)
+                except Exception as e:
+                    logger.warning(f"Token refresh check failed for {acc}: {e}")
+
+                due_videos = get_due_approved_videos(acc)
+                if due_videos:
+                    for vid in due_videos:
+                        logger.info(f"🚀 Publishing due video #{vid['id']} for account '{acc}'...")
+                        published = await publish_due_video(vid, cfg)
+                        if published:
+                            logger.info(f"✅ Video #{vid['id']} successfully published to Instagram!")
+                        # Process 1 video per loop tick to maintain low memory & network impact
+                        break
+
+            await asyncio.sleep(60)
+        except Exception as e:
+            logger.error(f"Error in publisher worker: {e}", exc_info=True)
+            await asyncio.sleep(60)
+
+
+# --- Background Worker 3: Local Input Folder Scanner ---
+async def local_scanner_loop():
+    """Periodically scans data/input_local/ for manually dropped videos."""
+    logger.info("📥 [Local Scanner] Started. Monitoring data/input_local/...")
+    while True:
+        try:
+            count = scan_input_local()
+            if count > 0:
+                logger.info(f"📥 [Local Scanner] Added {count} new videos from data/input_local/")
+            await asyncio.sleep(30)
+        except Exception as e:
+            logger.error(f"Error in local scanner: {e}")
+            await asyncio.sleep(30)
+
+
+# --- Main Application Orchestrator ---
+async def main():
+    logger.info("=" * 60)
+    logger.info("🚀 REELS FACTORY — High-Performance Automation Farm")
+    logger.info("=" * 60)
+
+    # 1. Verify binaries
+    try:
+        ffmpeg_bin = get_ffmpeg_bin()
+        ffprobe_bin = get_ffprobe_bin()
+        logger.info(f"🔧 FFmpeg:  {ffmpeg_bin}")
+        logger.info(f"🔧 FFprobe: {ffprobe_bin}")
+    except Exception as e:
+        logger.error(f"❌ FFmpeg check failed: {e}")
+        sys.exit(1)
+
+    # 2. Check and auto-build assets/banner_alpha.mov if missing
+    banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+    banner_green = PROJECT_ROOT / "assets" / "banner_green.mp4"
+    if not banner_alpha.exists() and banner_green.exists():
+        logger.info("🎬 [Startup] assets/banner_alpha.mov not found. Automatically running banner preparation...")
+        try:
+            from scripts.prep_banner import prep_banner
+            prep_banner(input_banner=banner_green, output_alpha=banner_alpha, test_frame=False)
+            logger.info("✅ [Startup] assets/banner_alpha.mov created successfully!")
+        except Exception as e:
+            logger.error(f"❌ [Startup] Failed to auto-prepare banner: {e}")
+
+    # 3. Initialize Database
+    init_db()
+    logger.info(f"🗄️ Database initialized at {PROJECT_ROOT / 'data' / 'state.db'}")
+
+    # 4. Initial local scan
+    scan_count = scan_input_local()
+    if scan_count > 0:
+        logger.info(f"📥 Initial local scan added {scan_count} videos to queue.")
+
+    # 5. Prepare task list
+    tasks = [
+        asyncio.create_task(render_worker_loop()),
+        asyncio.create_task(publisher_worker_loop()),
+        asyncio.create_task(local_scanner_loop()),
+    ]
+
+    # 6. Telegram Control Bot
+    if is_bot_configured():
+        logger.info("🤖 Starting Telegram Management Bot (aiogram)...")
+        tasks.append(asyncio.create_task(start_bot_polling()))
+    else:
+        logger.info("ℹ️ Telegram Bot token not configured in .env. Skipping bot polling.")
+
+    # 7. Telethon Userbot Collector
+    if is_telethon_configured():
+        logger.info("📡 Starting Telethon Telegram Collector userbot...")
+        tasks.append(asyncio.create_task(start_collector_userbot()))
+    else:
+        logger.info("ℹ️ Telethon API keys not configured in .env. Skipping Telegram channel listener.")
+
+    # 8. FastAPI Studio Server
+    port = int(os.getenv("PORT", 8080))
+    logger.info(f"🌐 Launching Apple Studio & Control Center on http://0.0.0.0:{port} ...")
+    server_config = uvicorn.Config(
+        studio_app,
+        host="0.0.0.0",
+        port=port,
+        log_level="warning",
+        access_log=False,
+    )
+    server = uvicorn.Server(server_config)
+    tasks.append(asyncio.create_task(server.serve()))
+
+    logger.info("✅ All Reels Factory services are running smoothly.")
+
+    # Wait for all background tasks
+    try:
+        await asyncio.gather(*tasks)
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        logger.info("🛑 Shutting down Reels Factory...")
+        for t in tasks:
+            t.cancel()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nReels Factory terminated by user.")

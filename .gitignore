@@ -1,0 +1,44 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Binaries
+bin/
+
+# Temporary generated banner & masks
+assets/banner_alpha.mov
+assets/banner_green.mov
+assets/masks/
+data/studio_cache/
+
+# Loose root media drops
+/*.mov
+/тестовый кружок
+
+# State and media data
+data/raw/
+data/rendered/
+data/logs/
+data/state.db
+data/state.db*
+*.session
+*.session-journal
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Explicitly track essential media assets in Git
+!assets/banner_green.mp4
+!assets/backgrounds/
+!assets/music/
+!data/input_local/

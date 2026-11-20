@@ -1,0 +1,2982 @@
+import asyncio
+import base64
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import uvicorn
+import yaml
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
+
+# Project paths
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+from modules.config import get_ffmpeg_bin, get_ffprobe_bin, get_logger, load_config
+from modules.database import (
+    delete_video,
+    get_account_state,
+    get_latest_videos,
+    get_stats,
+    get_video_by_id,
+    init_db,
+    update_account_state,
+    update_video,
+)
+from modules.publisher import schedule_video_time
+from modules.renderer import crop_white_borders_if_needed, ensure_mask, get_duration, render_reel
+from modules.reviewer import review_video
+from modules.storage_r2 import is_r2_configured, test_r2_connection
+
+logger = get_logger("studio_ui")
+
+# Token registry for direct media serving (/public_media/{token}.mp4)
+PUBLIC_MEDIA_TOKENS: Dict[str, Path] = {}
+
+
+def register_public_media(token: str, path: Path) -> None:
+    PUBLIC_MEDIA_TOKENS[token] = path
+
+
+def unregister_public_media(token: str) -> None:
+    PUBLIC_MEDIA_TOKENS.pop(token, None)
+
+
+class BasicAuthMiddleware(BaseHTTPMiddleware):
+    """
+    Protects Studio UI and API endpoints with HTTP Basic Auth.
+    Open without password: /health and /public_media/* (needed by Instagram API).
+    """
+    async def dispatch(self, request: Request, call_next):
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
+        path = request.url.path
+        if path == "/health" or path.startswith("/public_media/"):
+            return await call_next(request)
+
+        expected_user = os.getenv("STUDIO_USER", "admin").strip()
+        expected_pass = os.getenv("STUDIO_PASSWORD", "changeme").strip()
+
+        # If STUDIO_PASSWORD is not set or empty, allow access
+        if not expected_pass:
+            return await call_next(request)
+
+        auth_header = request.headers.get("Authorization")
+        if not auth_header or not auth_header.startswith("Basic "):
+            return Response(
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="Reels Factory Studio"'},
+                content="Authentication required\n",
+            )
+
+        try:
+            auth_bytes = base64.b64decode(auth_header[6:])
+            auth_str = auth_bytes.decode("utf-8")
+            username, password = auth_str.split(":", 1)
+        except Exception:
+            return Response(
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="Reels Factory Studio"'},
+                content="Invalid authentication credentials\n",
+            )
+
+        correct_user = secrets.compare_digest(username, expected_user)
+        correct_pass = secrets.compare_digest(password, expected_pass)
+        if not (correct_user and correct_pass):
+            return Response(
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="Reels Factory Studio"'},
+                content="Invalid username or password\n",
+            )
+
+        return await call_next(request)
+
+
+app = FastAPI(title="Reels Factory Apple Studio & Control Center", version="2.6")
+
+app.add_middleware(BasicAuthMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+CONFIG_PATH = PROJECT_ROOT / "config.yaml"
+ENV_PATH = PROJECT_ROOT / ".env"
+CACHE_DIR = PROJECT_ROOT / "data" / "studio_cache"
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@app.get("/health")
+def health_check():
+    """Healthcheck endpoint for Railway / Docker container checks."""
+    return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
+
+
+@app.get("/public_media/{token}.mp4")
+def serve_public_media(token: str):
+    """
+    Publicly serves rendered Reels for Instagram Graph API download
+    with full HTTP Range request support. Does not require authentication.
+    """
+    if token not in PUBLIC_MEDIA_TOKENS:
+        raise HTTPException(status_code=404, detail="Media token not found or expired")
+    file_path = PUBLIC_MEDIA_TOKENS[token]
+    if not file_path.exists():
+        PUBLIC_MEDIA_TOKENS.pop(token, None)
+        raise HTTPException(status_code=404, detail="Media file missing")
+    return FileResponse(file_path, media_type="video/mp4")
+
+
+def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool = False) -> Path:
+    """Extracts a still frame from a video file to PNG/JPG for the studio preview."""
+    cache_name = f"{source_file.stem}_{int(timestamp * 100)}_{'alpha' if is_alpha else 'rgb'}.png"
+    cached_path = CACHE_DIR / cache_name
+    if cached_path.exists():
+        return cached_path
+
+    ffmpeg_bin = get_ffmpeg_bin()
+    if is_alpha:
+        cmd = [
+            ffmpeg_bin, "-y",
+            "-ss", f"{timestamp:.2f}",
+            "-i", str(source_file),
+            "-vframes", "1",
+            "-pix_fmt", "rgba",
+            str(cached_path),
+        ]
+    else:
+        cmd = [
+            ffmpeg_bin, "-y",
+            "-ss", f"{timestamp:.2f}",
+            "-i", str(source_file),
+            "-vframes", "1",
+            "-q:v", "2",
+            str(cached_path),
+        ]
+
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    except Exception as e:
+        logger.warning(f"Failed to extract frame from {source_file}: {e}")
+        return source_file
+
+    return cached_path
+
+
+# --- API Endpoints: Configuration & Secrets ---
+
+@app.get("/api/config")
+def api_get_config():
+    return load_config(CONFIG_PATH)
+
+
+@app.post("/api/config")
+async def api_save_config(config_data: Dict[str, Any]):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            yaml.safe_dump(config_data, f, allow_unicode=True, sort_keys=False)
+        return {"status": "ok", "message": "Настройки успешно сохранены в config.yaml"}
+    except Exception as e:
+        logger.error(f"Error saving config.yaml: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/env")
+def api_get_env():
+    """Reads environment variables from .env file."""
+    env_vars = {}
+    if ENV_PATH.exists():
+        with open(ENV_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env_vars[k.strip()] = v.strip().strip("'\"")
+    return {"env": env_vars}
+
+
+@app.post("/api/env")
+async def api_save_env(data: Dict[str, Any]):
+    """Saves updated environment variables to .env file and updates os.environ."""
+    try:
+        incoming = data.get("env", {})
+        existing_lines = []
+        if ENV_PATH.exists():
+            with open(ENV_PATH, "r", encoding="utf-8") as f:
+                existing_lines = f.readlines()
+
+        written_keys = set()
+        new_lines = []
+
+        for line in existing_lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k, _ = stripped.split("=", 1)
+                k = k.strip()
+                if k in incoming:
+                    val = incoming[k]
+                    new_lines.append(f"{k}={val}\n")
+                    os.environ[k] = str(val)
+                    written_keys.add(k)
+                    continue
+            new_lines.append(line)
+
+        # Append any brand new keys
+        for k, v in incoming.items():
+            if k not in written_keys:
+                new_lines.append(f"{k}={v}\n")
+                os.environ[k] = str(v)
+
+        with open(ENV_PATH, "w", encoding="utf-8") as f:
+            f.writelines(new_lines)
+
+        return {"status": "ok", "message": "Секреты успешно сохранены в .env"}
+    except Exception as e:
+        logger.error(f"Error saving .env: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/r2/test")
+def api_test_r2():
+    """Tests connection to Cloudflare R2 bucket with 1-byte read/write."""
+    success, message = test_r2_connection()
+    return {"status": "ok" if success else "error", "success": success, "message": message}
+
+
+# --- API Endpoints: Dashboard, Queue & Control ---
+
+@app.get("/api/stats")
+def api_get_stats():
+    init_db()
+    return get_stats()
+
+
+@app.get("/api/queue")
+def api_get_queue(limit: int = 20):
+    init_db()
+    videos = get_latest_videos(limit=limit)
+    return {"videos": videos}
+
+
+@app.post("/api/queue/{video_id}/approve")
+def api_approve_video(video_id: int):
+    video = get_video_by_id(video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    account = video.get("account_name") or "acc1"
+    scheduled_at = schedule_video_time(account)
+    update_video(video_id=video_id, status="APPROVED", scheduled_at=scheduled_at)
+    logger.info(f"Video {video_id} manually approved via Studio. Scheduled for {scheduled_at}")
+    return {"status": "ok", "scheduled_at": scheduled_at}
+
+
+@app.post("/api/queue/{video_id}/delete")
+def api_delete_video(video_id: int):
+    video = get_video_by_id(video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    # Clean up files if present
+    for path_key in ("rendered_path", "raw_path"):
+        p_str = video.get(path_key)
+        if p_str:
+            p = Path(p_str)
+            if p.exists():
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+
+    delete_video(video_id)
+    logger.info(f"Video {video_id} deleted via Studio.")
+    return {"status": "ok"}
+
+
+@app.get("/api/video/thumb/{video_id}")
+def api_get_video_thumb(video_id: int):
+    video = get_video_by_id(video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    source_path = None
+    if video.get("rendered_path") and Path(video["rendered_path"]).exists():
+        source_path = Path(video["rendered_path"])
+    elif video.get("raw_path") and Path(video["raw_path"]).exists():
+        source_path = Path(video["raw_path"])
+
+    if not source_path:
+        fallback = PROJECT_ROOT / "data" / "banner_test_preview.png"
+        if fallback.exists():
+            return FileResponse(fallback, media_type="image/png")
+        raise HTTPException(status_code=404, detail="No media available for thumbnail")
+
+    frame = get_cached_frame(source_path, timestamp=1.5, is_alpha=False)
+    return FileResponse(frame, media_type="image/jpeg")
+
+
+@app.post("/api/collector/scan")
+def api_collector_scan():
+    """Triggers local input folder scanner."""
+    from modules.collector import scan_input_local
+    count = scan_input_local()
+    return {"status": "ok", "count": count, "message": f"Добавлено новых роликов: {count}"}
+
+
+@app.post("/api/collector/backfill")
+async def api_collector_backfill(limit: int = Query(10)):
+    """Triggers background backfill from Telethon channels."""
+    from modules.collector import is_telethon_configured, run_backfill
+    if not is_telethon_configured():
+        return {"status": "error", "message": "Telethon не настроен в .env (нужны TELEGRAM_API_ID и TELEGRAM_API_HASH)"}
+
+    asyncio.create_task(run_backfill(limit=limit))
+    return {"status": "ok", "message": f"Запущен сбор {limit} кружков из каналов в фоновом режиме"}
+
+
+@app.get("/api/logs")
+def api_get_logs(lines: int = 40):
+    log_file = PROJECT_ROOT / "data" / "logs" / "farm.log"
+    if not log_file.exists():
+        return {"logs": ["Лог-файл ещё не создан. Запустите ферму."]}
+
+    try:
+        with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
+            all_lines = f.readlines()
+            return {"logs": [l.rstrip("\r\n") for l in all_lines[-lines:]]}
+    except Exception as e:
+        return {"logs": [f"Ошибка чтения логов: {e}"]}
+
+
+@app.get("/api/autopilot")
+def api_get_autopilot():
+    cfg = load_config(CONFIG_PATH)
+    ap = cfg.get("autopilot", cfg.get("telegram", {}).get("autopilot", False))
+    return {"autopilot": bool(ap)}
+
+
+@app.post("/api/autopilot")
+def api_set_autopilot(data: Dict[str, Any]):
+    val = bool(data.get("autopilot", False))
+    cfg = load_config(CONFIG_PATH)
+    cfg["autopilot"] = val
+    if "telegram" not in cfg:
+        cfg["telegram"] = {}
+    cfg["telegram"]["autopilot"] = val
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False)
+    logger.info(f"Autopilot toggled to {val}")
+    return {"status": "ok", "autopilot": val}
+
+
+# --- API Endpoints: Assets & Media Previews ---
+
+@app.get("/api/assets/backgrounds/{account}")
+def api_get_backgrounds(account: str):
+    cfg = load_config(CONFIG_PATH)
+    acc_cfg = cfg.get("accounts", {}).get(account, {})
+    bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{account}")
+    bg_dir = PROJECT_ROOT / bg_dir_rel
+    bg_dir.mkdir(parents=True, exist_ok=True)
+
+    files = []
+    for ext in ("*.mp4", "*.mov"):
+        for p in bg_dir.glob(ext):
+            files.append({
+                "name": p.name,
+                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                "url": f"/api/preview/background/{account}/{p.name}",
+            })
+    return {"backgrounds": files}
+
+
+@app.post("/api/assets/backgrounds/{account}/upload")
+async def api_upload_background(account: str, file: UploadFile = File(...)):
+    cfg = load_config(CONFIG_PATH)
+    acc_cfg = cfg.get("accounts", {}).get(account, {})
+    bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{account}")
+    bg_dir = PROJECT_ROOT / bg_dir_rel
+    bg_dir.mkdir(parents=True, exist_ok=True)
+
+    target_path = bg_dir / file.filename
+    with open(target_path, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    return {"status": "ok", "filename": file.filename}
+
+
+@app.delete("/api/assets/backgrounds/{account}/{filename}")
+def api_delete_background(account: str, filename: str):
+    cfg = load_config(CONFIG_PATH)
+    acc_cfg = cfg.get("accounts", {}).get(account, {})
+    bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{account}")
+    target_path = PROJECT_ROOT / bg_dir_rel / filename
+
+    if target_path.exists():
+        target_path.unlink()
+        return {"status": "ok"}
+    raise HTTPException(status_code=404, detail="File not found")
+
+
+@app.get("/api/assets/music")
+def api_get_music():
+    cfg = load_config(CONFIG_PATH)
+    music_dir = PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music")
+    music_dir.mkdir(parents=True, exist_ok=True)
+
+    tracks = []
+    for ext in ("*.mp3", "*.wav"):
+        for p in music_dir.glob(ext):
+            tracks.append({
+                "name": p.name,
+                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                "url": f"/api/preview/music/{p.name}",
+            })
+    return {"tracks": tracks}
+
+
+@app.post("/api/assets/music/upload")
+async def api_upload_music(file: UploadFile = File(...)):
+    cfg = load_config(CONFIG_PATH)
+    music_dir = PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music")
+    music_dir.mkdir(parents=True, exist_ok=True)
+
+    target_path = music_dir / file.filename
+    with open(target_path, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    return {"status": "ok", "filename": file.filename}
+
+
+@app.delete("/api/assets/music/{filename}")
+def api_delete_music(filename: str):
+    cfg = load_config(CONFIG_PATH)
+    music_dir = PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music")
+    target_path = music_dir / filename
+    if target_path.exists():
+        target_path.unlink()
+        return {"status": "ok"}
+    raise HTTPException(status_code=404, detail="File not found")
+
+
+@app.get("/api/preview/circle-frame")
+def api_preview_circle_frame():
+    cfg = load_config(CONFIG_PATH)
+    circle_dir = PROJECT_ROOT / cfg.get("paths", {}).get("input_local", "data/input_local")
+    circles = list(circle_dir.glob("*.mp4")) + list(circle_dir.glob("*.mov"))
+    if not circles:
+        raw_dir = PROJECT_ROOT / "data" / "raw"
+        circles = list(raw_dir.glob("*.mp4")) + list(raw_dir.glob("*.mov"))
+        if not circles:
+            raise HTTPException(status_code=404, detail="No circle video found")
+    circle_path = circles[0]
+    frame = get_cached_frame(circle_path, timestamp=1.5, is_alpha=False)
+    return FileResponse(frame, media_type="image/jpeg")
+
+
+@app.get("/api/preview/banner-frame")
+def api_preview_banner_frame(timestamp: float = Query(2.0)):
+    cfg = load_config(CONFIG_PATH)
+    banner_alpha = PROJECT_ROOT / cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
+    if not banner_alpha.exists():
+        preview_png = PROJECT_ROOT / "data" / "banner_test_preview.png"
+        if preview_png.exists():
+            return FileResponse(preview_png, media_type="image/png")
+        raise HTTPException(status_code=404, detail="Banner alpha not prepared")
+
+    frame = get_cached_frame(banner_alpha, timestamp=timestamp, is_alpha=True)
+    return FileResponse(frame, media_type="image/png")
+
+
+@app.get("/api/preview/background/{account}/{filename}")
+def api_preview_background(account: str, filename: str):
+    cfg = load_config(CONFIG_PATH)
+    acc_cfg = cfg.get("accounts", {}).get(account, {})
+    bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{account}")
+    bg_path = PROJECT_ROOT / bg_dir_rel / filename
+    if not bg_path.exists():
+        raise HTTPException(status_code=404, detail="Background file not found")
+    frame = get_cached_frame(bg_path, timestamp=2.0, is_alpha=False)
+    return FileResponse(frame, media_type="image/jpeg")
+
+
+@app.get("/api/preview/music/{filename}")
+def api_stream_music(filename: str):
+    cfg = load_config(CONFIG_PATH)
+    music_dir = PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music")
+    music_path = music_dir / filename
+    if not music_path.exists():
+        raise HTTPException(status_code=404, detail="Music file not found")
+    return FileResponse(music_path, media_type="audio/mpeg")
+
+
+@app.get("/api/video/rendered/{filename}")
+def api_get_rendered_video(filename: str):
+    rendered_dir = PROJECT_ROOT / "data" / "rendered"
+    v_path = rendered_dir / filename
+    if not v_path.exists():
+        raise HTTPException(status_code=404, detail="Rendered video not found")
+    return FileResponse(v_path, media_type="video/mp4")
+
+
+@app.post("/api/render-preview")
+async def api_render_preview(account: str = Query("acc1")):
+    """Executes a real test render with the current configuration of the account profile."""
+    from scripts.test_render import run_test_render
+    try:
+        loop = asyncio.get_event_loop()
+        rendered_path = await loop.run_in_executor(None, run_test_render, account)
+        if not rendered_path or not rendered_path.exists():
+            raise HTTPException(status_code=500, detail="Render produced no output file")
+
+        # QA check
+        qa = review_video(rendered_path)
+        return {
+            "status": "ok",
+            "video_url": f"/api/video/rendered/{rendered_path.name}",
+            "filename": rendered_path.name,
+            "qa": qa,
+        }
+    except Exception as e:
+        logger.error(f"Render preview error: {e}")
+        raise HTTPException(status_code=500, detail=f"Render error: {e}")
+
+
+# --- HTML / CSS / JS Single Page App Template ---
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Reels Factory — Apple Control Center</title>
+  <style>
+    :root {
+      --bg: #0B0B0F;
+      --card-bg: rgba(28, 28, 34, 0.78);
+      --card-border: rgba(255, 255, 255, 0.08);
+      --card-border-focus: rgba(10, 132, 255, 0.5);
+      --accent: #0A84FF;
+      --accent-hover: #0071E3;
+      --accent-glow: rgba(10, 132, 255, 0.35);
+      --success: #30D158;
+      --warning: #FF9F0A;
+      --danger: #FF453A;
+      --text: #F5F5F7;
+      --text-muted: #86868B;
+      --radius: 18px;
+      --radius-sm: 10px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      overflow-x: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Top Navigation Header */
+    header {
+      height: 64px;
+      background: rgba(18, 18, 22, 0.85);
+      backdrop-filter: blur(25px);
+      -webkit-backdrop-filter: blur(25px);
+      border-bottom: 1px solid var(--card-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 28px;
+      position: sticky;
+      top: 0;
+      z-index: 100;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.4px;
+    }
+    .brand-badge {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(10, 132, 255, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(10, 132, 255, 0.3);
+    }
+
+    /* Main Apple Navigation Switcher */
+    .nav-tabs {
+      display: flex;
+      background: rgba(0, 0, 0, 0.35);
+      padding: 4px;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      gap: 4px;
+    }
+    .nav-tab {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 7px 18px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .nav-tab:hover {
+      color: var(--text);
+    }
+    .nav-tab.active {
+      background: #2C2C34;
+      color: #FFF;
+      font-weight: 600;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .status-indicator {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .dot-live {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 10px var(--success);
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.5; transform: scale(0.9); }
+      100% { opacity: 1; transform: scale(1); }
+    }
+
+    .btn-save-all {
+      background: var(--accent);
+      color: #FFF;
+      border: none;
+      padding: 8px 18px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      box-shadow: 0 4px 14px var(--accent-glow);
+      transition: all 0.2s ease;
+    }
+    .btn-save-all:hover {
+      background: var(--accent-hover);
+      transform: scale(1.02);
+    }
+
+    /* Tab Pages */
+    .tab-page {
+      display: none;
+      width: 100%;
+      height: calc(100vh - 64px);
+      overflow-y: auto;
+    }
+    .tab-page.active {
+      display: flex;
+    }
+
+    /* --- TAB 1: STUDIO STYLING --- */
+    .studio-layout {
+      display: flex;
+      width: 100%;
+      height: 100%;
+    }
+
+    .preview-col {
+      width: 480px;
+      flex-shrink: 0;
+      border-right: 1px solid var(--card-border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at center, rgba(30, 30, 42, 0.45) 0%, rgba(11, 11, 15, 1) 80%);
+      position: relative;
+      padding: 20px;
+    }
+
+    /* Smartphone Frame */
+    .phone-bezel {
+      width: 320px;
+      height: 568px; /* 9:16 aspect ratio */
+      border-radius: 46px;
+      padding: 10px;
+      background: #1C1C24;
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.85), 0 0 0 2px rgba(255, 255, 255, 0.12);
+      position: relative;
+    }
+    .phone-screen {
+      width: 300px;
+      height: 548px;
+      border-radius: 36px;
+      background: #000;
+      overflow: hidden;
+      position: relative;
+      cursor: default;
+      user-select: none;
+    }
+
+    .dynamic-island {
+      position: absolute;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 84px;
+      height: 22px;
+      background: #000;
+      border-radius: 20px;
+      z-index: 50;
+      pointer-events: none;
+    }
+
+    /* Center Guide Line (Magnetic Snap) */
+    .guide-line {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 1px;
+      background: rgba(10, 132, 255, 0.85);
+      box-shadow: 0 0 8px rgba(10, 132, 255, 0.9);
+      z-index: 45;
+      display: none;
+      pointer-events: none;
+    }
+    .guide-line.visible {
+      display: block;
+    }
+
+    /* Phone Layers */
+    .layer-bg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      pointer-events: none;
+    }
+
+    .layer-shadow {
+      position: absolute;
+      pointer-events: none;
+      z-index: 20;
+    }
+
+    .layer-circle {
+      position: absolute;
+      cursor: grab;
+      user-select: none;
+      box-sizing: border-box;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 25;
+      left: 50%;
+      transform: translateX(-50%);
+    }
+    .layer-circle:active {
+      cursor: grabbing;
+    }
+    .layer-circle img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      pointer-events: none;
+    }
+
+    .layer-banner {
+      position: absolute;
+      cursor: grab;
+      user-select: none;
+      pointer-events: auto;
+      z-index: 30;
+      left: 50%;
+      transform: translateX(-50%);
+    }
+    .layer-banner:active {
+      cursor: grabbing;
+    }
+    .layer-banner img {
+      width: 100%;
+      height: auto;
+      display: block;
+      pointer-events: none;
+    }
+
+    /* Safe Zone Overlay */
+    .safe-zone-overlay {
+      position: absolute;
+      inset: 0;
+      border: 1px dashed rgba(255, 255, 255, 0.25);
+      display: none;
+      pointer-events: none;
+      z-index: 40;
+    }
+    .safe-zone-overlay.active {
+      display: block;
+    }
+    .sz-right-rail {
+      position: absolute;
+      right: 12px;
+      bottom: 90px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      align-items: center;
+    }
+    .sz-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: rgba(0, 0, 0, 0.4);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+    }
+    .sz-bottom {
+      position: absolute;
+      bottom: 16px;
+      left: 14px;
+      right: 60px;
+      height: 70px;
+      border-top: 1px dashed rgba(255, 255, 255, 0.25);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      font-size: 10px;
+      color: rgba(255, 255, 255, 0.8);
+      gap: 3px;
+    }
+
+    /* In-phone Video Player */
+    .rendered-player {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      z-index: 60;
+      display: none;
+      background: #000;
+    }
+
+    .render-loading {
+      position: absolute;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.85);
+      backdrop-filter: blur(10px);
+      z-index: 70;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+    }
+    .spinner {
+      width: 38px;
+      height: 38px;
+      border: 3px solid rgba(255, 255, 255, 0.15);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    /* Bottom Preview Actions */
+    .preview-bar {
+      margin-top: 20px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text);
+      border: 1px solid var(--card-border);
+      padding: 8px 14px;
+      border-radius: 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .btn-secondary:hover {
+      background: rgba(255, 255, 255, 0.14);
+    }
+    .btn-render-action {
+      background: linear-gradient(135deg, #0A84FF 0%, #0066CC 100%);
+      color: #FFF;
+      border: none;
+      padding: 9px 18px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      box-shadow: 0 4px 14px var(--accent-glow);
+      transition: all 0.2s ease;
+    }
+    .btn-render-action:hover {
+      transform: scale(1.02);
+    }
+
+    /* Right Column: Settings Panel */
+    .settings-col {
+      flex: 1;
+      overflow-y: auto;
+      padding: 28px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+    }
+
+    /* Account Profile Pills */
+    .acc-selector-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--card-border);
+      padding-bottom: 16px;
+    }
+    .acc-tabs {
+      display: flex;
+      gap: 8px;
+    }
+    .acc-tab {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--card-border);
+      color: var(--text-muted);
+      padding: 6px 14px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .acc-tab:hover {
+      color: var(--text);
+    }
+    .acc-tab.active {
+      background: var(--accent);
+      color: #FFF;
+      border-color: var(--accent);
+      box-shadow: 0 2px 8px var(--accent-glow);
+    }
+    .acc-tab-add {
+      border: 1px dashed rgba(255, 255, 255, 0.2);
+      background: transparent;
+    }
+
+    /* Section Cards */
+    .section-card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      padding: 22px;
+      backdrop-filter: blur(20px);
+    }
+    .section-title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.3px;
+      margin-bottom: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .section-badge {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+      background: rgba(255, 255, 255, 0.06);
+      padding: 3px 8px;
+      border-radius: 6px;
+    }
+
+    /* Form Controls */
+    .form-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .form-row:last-child {
+      border-bottom: none;
+    }
+    .form-label {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text);
+    }
+    .form-desc {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+    .control-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    /* Sliders */
+    input[type="range"] {
+      -webkit-appearance: none;
+      width: 150px;
+      height: 4px;
+      background: rgba(255, 255, 255, 0.18);
+      border-radius: 2px;
+      outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 16px;
+      height: 16px;
+      background: #FFF;
+      border-radius: 50%;
+      cursor: pointer;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+      transition: transform 0.1s ease;
+    }
+    input[type="range"]::-webkit-slider-thumb:hover {
+      transform: scale(1.15);
+    }
+    .value-pill {
+      font-size: 12px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      min-width: 44px;
+      text-align: right;
+    }
+
+    .btn-center-reset {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--card-border);
+      color: var(--text);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn-center-reset:hover {
+      background: rgba(255, 255, 255, 0.15);
+      border-color: var(--accent);
+    }
+
+    /* Segmented Button Groups */
+    .segmented {
+      display: flex;
+      background: rgba(0, 0, 0, 0.4);
+      padding: 3px;
+      border-radius: 9px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      gap: 3px;
+    }
+    .seg-item {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .seg-item.active {
+      background: #2C2C34;
+      color: #FFF;
+      font-weight: 600;
+    }
+
+    /* Toggle Switch */
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 42px;
+      height: 24px;
+    }
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background-color: rgba(255, 255, 255, 0.15);
+      transition: 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+      border-radius: 24px;
+    }
+    .slider:before {
+      position: absolute;
+      content: "";
+      height: 18px;
+      width: 18px;
+      left: 3px;
+      bottom: 3px;
+      background-color: white;
+      transition: 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+      border-radius: 50%;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+    }
+    input:checked + .slider {
+      background-color: var(--accent);
+    }
+    input:checked + .slider:before {
+      transform: translateX(18px);
+    }
+
+    /* Backgrounds Grid */
+    .bg-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+      margin-bottom: 12px;
+    }
+    .bg-thumb {
+      height: 140px;
+      border-radius: 12px;
+      border: 2px solid transparent;
+      overflow: hidden;
+      cursor: pointer;
+      position: relative;
+      background: #1C1C24;
+      transition: all 0.2s ease;
+    }
+    .bg-thumb:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+    }
+    .bg-thumb.active {
+      border-color: var(--accent);
+      box-shadow: 0 0 12px var(--accent-glow);
+    }
+    .bg-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .bg-thumb-label {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      padding: 4px;
+      background: linear-gradient(transparent, rgba(0, 0, 0, 0.8));
+      font-size: 10px;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dropzone {
+      border: 1px dashed rgba(255, 255, 255, 0.18);
+      border-radius: 12px;
+      padding: 12px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .dropzone:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: rgba(10, 132, 255, 0.05);
+    }
+
+    /* --- TAB 2: ACCOUNTS & API CONFIG --- */
+    .config-layout {
+      width: 100%;
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 36px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 26px;
+    }
+    .config-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(480px, 1fr));
+      gap: 20px;
+    }
+    .input-group {
+      margin-bottom: 14px;
+    }
+    .input-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .text-input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .text-input {
+      width: 100%;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid var(--card-border);
+      border-radius: 10px;
+      color: #FFF;
+      padding: 10px 14px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.2s ease;
+    }
+    .text-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.2);
+    }
+    .btn-toggle-eye {
+      position: absolute;
+      right: 10px;
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      font-size: 14px;
+    }
+
+    .ig-acc-card {
+      background: rgba(0, 0, 0, 0.25);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .ig-acc-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+
+    /* --- TAB 3: QUEUE & FARM DASHBOARD --- */
+    .farm-layout {
+      width: 100%;
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 32px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    /* Metric Cards */
+    .stats-bar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
+    }
+    .stat-card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .stat-label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .stat-value {
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.5px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Farm Action Bar */
+    .farm-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      padding: 16px 22px;
+    }
+    .autopilot-box {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    /* Queue Table */
+    .queue-table-wrap {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th {
+      background: rgba(0, 0, 0, 0.4);
+      color: var(--text-muted);
+      font-weight: 600;
+      text-align: left;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--card-border);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    td {
+      padding: 12px 16px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      vertical-align: middle;
+    }
+    tr:last-child td {
+      border-bottom: none;
+    }
+    tr:hover td {
+      background: rgba(255, 255, 255, 0.02);
+    }
+    .thumb-cell {
+      width: 48px;
+      height: 48px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #1C1C24;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .thumb-cell img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    /* Status Badges */
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge-NEW { background: rgba(255, 255, 255, 0.1); color: #FFF; }
+    .badge-NEEDS_REVIEW { background: rgba(255, 159, 10, 0.2); color: var(--warning); border: 1px solid rgba(255, 159, 10, 0.4); }
+    .badge-APPROVED { background: rgba(10, 132, 255, 0.2); color: var(--accent); border: 1px solid rgba(10, 132, 255, 0.4); }
+    .badge-POSTED { background: rgba(48, 209, 88, 0.2); color: var(--success); border: 1px solid rgba(48, 209, 88, 0.4); }
+    .badge-FAILED { background: rgba(255, 69, 58, 0.2); color: var(--danger); border: 1px solid rgba(255, 69, 58, 0.4); }
+
+    /* Live Terminal Console */
+    .terminal-card {
+      background: #09090D;
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .terminal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .terminal-body {
+      height: 180px;
+      overflow-y: auto;
+      font-family: "SF Mono", Consolas, Menlo, Monaco, monospace;
+      font-size: 11px;
+      line-height: 1.5;
+      color: #A1A1A6;
+      background: rgba(0, 0, 0, 0.5);
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    /* Toast Notification */
+    .toast {
+      position: fixed;
+      bottom: 30px;
+      left: 50%;
+      transform: translateX(-50%) translateY(100px);
+      background: rgba(40, 40, 48, 0.95);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      color: #FFF;
+      padding: 10px 22px;
+      border-radius: 30px;
+      font-size: 13px;
+      font-weight: 500;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+      backdrop-filter: blur(20px);
+      transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+      z-index: 1000;
+      pointer-events: none;
+    }
+    .toast.show {
+      transform: translateX(-50%) translateY(0);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Top Navigation Header -->
+  <header>
+    <div class="brand">
+      <span>Reels Factory</span>
+      <span class="brand-badge">Control Center</span>
+    </div>
+
+    <!-- Apple 3-Tab Segmented Switcher -->
+    <div class="nav-tabs">
+      <button class="nav-tab active" onclick="switchMainTab('studio', this)">
+        <span>🎨</span>
+        <span>Студия дизайна</span>
+      </button>
+      <button class="nav-tab" onclick="switchMainTab('config', this)">
+        <span>⚙️</span>
+        <span>Аккаунты и API</span>
+      </button>
+      <button class="nav-tab" onclick="switchMainTab('farm', this)">
+        <span>📊</span>
+        <span>Очередь и ферма</span>
+      </button>
+    </div>
+
+    <div class="header-actions">
+      <div class="status-indicator">
+        <span class="dot-live"></span>
+        <span id="farmLiveState">Ферма активна</span>
+      </div>
+      <button class="btn-save-all" onclick="saveActiveTabSettings()">
+        <span>💾 Сохранить</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ================= TAB 1: СТУДИЯ ДИЗАЙНА ================= -->
+  <div class="tab-page active" id="tab-studio">
+    <div class="studio-layout">
+
+      <!-- Left Column: iPhone Preview -->
+      <div class="preview-col">
+        <div class="phone-bezel">
+          <div class="phone-screen" id="phoneScreen">
+            <div class="dynamic-island"></div>
+
+            <!-- Magnetic Center Guideline -->
+            <div class="guide-line" id="guideLine"></div>
+
+            <!-- Layer 1: Background -->
+            <img id="prevBg" class="layer-bg" src="" alt="Background">
+
+            <!-- Layer 2: Circle Shadow -->
+            <div id="prevShadow" class="layer-shadow"></div>
+
+            <!-- Layer 3: Circle / Rounded Square -->
+            <div id="prevCircle" class="layer-circle">
+              <img src="/api/preview/circle-frame" alt="Circle">
+            </div>
+
+            <!-- Layer 4: Transparent Banner -->
+            <div id="prevBanner" class="layer-banner">
+              <img id="prevBannerImg" src="/api/preview/banner-frame?timestamp=2.0" alt="Banner">
+            </div>
+
+            <!-- Layer 5: Safe Zone Overlay -->
+            <div id="safeZone" class="safe-zone-overlay">
+              <div class="sz-right-rail">
+                <div class="sz-icon">❤️</div>
+                <div class="sz-icon">💬</div>
+                <div class="sz-icon">↗️</div>
+                <div class="sz-icon">•••</div>
+              </div>
+              <div class="sz-bottom">
+                <span style="font-weight: 600;">@username</span>
+                <span style="opacity: 0.7;">Зона описания Reels (380px)</span>
+              </div>
+            </div>
+
+            <!-- Layer 6: Rendered Video Player -->
+            <video id="renderedPlayer" class="rendered-player" controls loop playsinline></video>
+
+            <!-- Loading overlay -->
+            <div id="renderLoading" class="render-loading">
+              <div class="spinner"></div>
+              <span style="font-size: 13px; font-weight: 600;">Рендеринг Reels...</span>
+              <span style="font-size: 11px; color: var(--text-muted);">FFmpeg + Ducking (~15 сек)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="preview-bar">
+          <button class="btn-secondary" onclick="toggleSafeZone()">
+            <span id="szBtnText">📐 Безопасные зоны</span>
+          </button>
+          <button class="btn-secondary" id="exitVideoBtn" style="display: none;" onclick="exitVideoPreview()">
+            <span>✕ Редактор</span>
+          </button>
+          <button class="btn-render-action" onclick="triggerRenderPreview()">
+            <span>▶️ Рендер MP4</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Right Column: Settings Panels -->
+      <div class="settings-col">
+
+        <!-- Account Profile Selector -->
+        <div class="acc-selector-bar">
+          <div class="acc-tabs" id="accTabs"></div>
+          <span class="section-badge" id="bgDirLabel">assets/backgrounds/acc1</span>
+        </div>
+
+        <!-- Section: Backgrounds -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>Фон 9:16</span>
+            <span class="section-badge">Видео / MOV</span>
+          </div>
+
+          <div class="bg-grid" id="bgGrid"></div>
+
+          <div class="dropzone" onclick="document.getElementById('bgUploadInput').click()">
+            <span>+ Загрузить видео-фон (MP4 / MOV)</span>
+            <input type="file" id="bgUploadInput" style="display: none;" accept="video/mp4,video/quicktime" onchange="uploadBackground(this)">
+          </div>
+
+          <div style="margin-top: 16px;">
+            <div class="form-row">
+              <div>
+                <div class="form-label">Затемнение фона</div>
+                <div class="form-desc">Фокус на баннере и кружке (0.00 – 0.50)</div>
+              </div>
+              <div class="control-wrap">
+                <input type="range" id="bg_dim" min="0" max="0.5" step="0.01" oninput="updateParam('bg_dim', this.value); updatePreview();">
+                <span class="value-pill" id="val_bg_dim">0.15</span>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div>
+                <div class="form-label">Размытие фона (Blur)</div>
+                <div class="form-desc">Мягкий эффект глубины резкости (0 – 15px)</div>
+              </div>
+              <div class="control-wrap">
+                <input type="range" id="bg_blur" min="0" max="15" step="1" oninput="updateParam('bg_blur', this.value); updatePreview();">
+                <span class="value-pill" id="val_bg_blur">0px</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section: Banner -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>Баннер (Playerok)</span>
+            <span class="section-badge">Сверху</span>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Позиция Y</div>
+              <div class="form-desc">Вертикальное положение (тяните на превью)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="banner_y" min="0" max="400" step="5" oninput="updateParam('banner_y', this.value); updatePreview();">
+              <span class="value-pill" id="val_banner_y">0px</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Смещение X (Влево / Вправо)</div>
+              <div class="form-desc">Горизонтальная юстировка (магнит к центру ±12px)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="banner_x_offset" min="-250" max="250" step="1" oninput="updateParam('banner_x_offset', this.value); updatePreview();">
+              <span class="value-pill" id="val_banner_x_offset">0px</span>
+              <button class="btn-center-reset" onclick="resetCenter('banner')">🎯 По центру</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Масштаб баннера</div>
+              <div class="form-desc">Ширина (0.60x – 1.20x)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="banner_scale" min="0.6" max="1.2" step="0.02" oninput="updateParam('banner_scale', this.value); updatePreview();">
+              <span class="value-pill" id="val_banner_scale">1.00x</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Тестовый слайд баннера</div>
+              <div class="form-desc">Проверка слайдов «Playerok» и «GTA VI»</div>
+            </div>
+            <div class="segmented">
+              <button class="seg-item active" onclick="setBannerTimestamp(2.0, this)">Слайд 1</button>
+              <button class="seg-item" onclick="setBannerTimestamp(28.0, this)">GTA VI</button>
+              <button class="seg-item" onclick="setBannerTimestamp(55.0, this)">Финал</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section: Circle -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>Кружок с видео</span>
+            <span class="section-badge">Центр</span>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Форма</div>
+              <div class="form-desc">Круг или скруглённый квадрат</div>
+            </div>
+            <div class="segmented" id="shapeSelector">
+              <button class="seg-item active" onclick="setShape('circle', this)">Круг</button>
+              <button class="seg-item" onclick="setShape('rounded_square', this)">Скруглённый квадрат</button>
+            </div>
+          </div>
+
+          <div class="form-row" id="cornerRow" style="display: none;">
+            <div>
+              <div class="form-label">Радиус скругления</div>
+              <div class="form-desc">Углы прямоугольника (20 – 240px)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="corner_radius" min="20" max="240" step="5" oninput="updateParam('corner_radius', this.value); updatePreview();">
+              <span class="value-pill" id="val_corner_radius">120px</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Размер кружка</div>
+              <div class="form-desc">Ширина и высота (500 – 950 px)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="circle_size" min="500" max="950" step="10" oninput="updateParam('circle_size', this.value); updatePreview();">
+              <span class="value-pill" id="val_circle_size">800px</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Позиция Y</div>
+              <div class="form-desc">Вертикальное смещение (тяните на превью)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="circle_y" min="400" max="1000" step="5" oninput="updateParam('circle_y', this.value); updatePreview();">
+              <span class="value-pill" id="val_circle_y">680px</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Смещение X (Влево / Вправо)</div>
+              <div class="form-desc">Горизонтальная юстировка (магнит к центру ±12px)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="circle_x_offset" min="-250" max="250" step="1" oninput="updateParam('circle_x_offset', this.value); updatePreview();">
+              <span class="value-pill" id="val_circle_x_offset">0px</span>
+              <button class="btn-center-reset" onclick="resetCenter('circle')">🎯 По центру</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Толщина ободка</div>
+              <div class="form-desc">Тонкий белый контур (0 – 8px)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="circle_border_px" min="0" max="8" step="1" oninput="updateParam('circle_border_px', this.value); updatePreview();">
+              <span class="value-pill" id="val_circle_border_px">3px</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Мягкая тень под кружком</div>
+              <div class="form-desc">Создаёт объём над фоном</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="circle_shadow" onchange="updateParam('circle_shadow', this.checked); updatePreview();">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Section: Audio & Ducking -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>Звук и Sidechain Ducking</span>
+            <span class="section-badge">FFmpeg Sidechain</span>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Громкость музыки</div>
+              <div class="form-desc">Фоновый уровень трека (0.05 – 0.60)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="music_volume" min="0.05" max="0.6" step="0.01" oninput="updateParam('music_volume', this.value);">
+              <span class="value-pill" id="val_music_volume">0.25</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Сила приглушения (Ducking)</div>
+              <div class="form-desc">Насколько музыка тише во время речи</div>
+            </div>
+            <div class="segmented" id="duckingSelector">
+              <button class="seg-item" onclick="setDucking(2, this)">Слабое (x2)</button>
+              <button class="seg-item active" onclick="setDucking(4, this)">Норма (x4)</button>
+              <button class="seg-item" onclick="setDucking(8, this)">Сильное (x8)</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Отрезать тишину в начале</div>
+              <div class="form-desc">Динамичный старт ролика без пауз</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="trim_start_silence" onchange="updateParam('trim_start_silence', this.checked);">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Section: Uniquify -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>Уникализация Reels</span>
+            <span class="section-badge">Anti-shadowban</span>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Затухание в конце</div>
+              <div class="form-desc">Плавный фейд видео и аудио</div>
+            </div>
+            <div class="segmented" id="fadeSelector">
+              <button class="seg-item" onclick="setFade(0.0, this)">0.0с</button>
+              <button class="seg-item active" onclick="setFade(0.4, this)">0.4с</button>
+              <button class="seg-item" onclick="setFade(0.8, this)">0.8с</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Генератор уникальности</div>
+              <div class="form-desc">Микро-джиттер скорости (±1.5%), кроп, шум</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="uniquify_enabled" onchange="updateParam('uniquify_enabled', this.checked);">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= TAB 2: АККАУНТЫ И API ================= -->
+  <div class="tab-page" id="tab-config">
+    <div class="config-layout">
+
+      <div class="config-grid">
+
+        <!-- Card: Telegram API -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>Telegram API & Бот</span>
+            <span class="section-badge">Telethon + aiogram</span>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">TELEGRAM_API_ID (my.telegram.org)</div>
+            <div class="text-input-wrap">
+              <input type="text" id="env_TELEGRAM_API_ID" class="text-input" placeholder="Например: 24519283">
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">TELEGRAM_API_HASH</div>
+            <div class="text-input-wrap">
+              <input type="password" id="env_TELEGRAM_API_HASH" class="text-input" placeholder="32-значный хэш">
+              <button class="btn-toggle-eye" onclick="toggleSecret('env_TELEGRAM_API_HASH')">👁️</button>
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">BOT_TOKEN (@BotFather)</div>
+            <div class="text-input-wrap">
+              <input type="password" id="env_BOT_TOKEN" class="text-input" placeholder="7123456789:AAH...">
+              <button class="btn-toggle-eye" onclick="toggleSecret('env_BOT_TOKEN')">👁️</button>
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">ADMIN_CHAT_ID (ваш Telegram ID)</div>
+            <div class="text-input-wrap">
+              <input type="text" id="env_ADMIN_CHAT_ID" class="text-input" placeholder="Например: 582910482">
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">TG_SESSION_STRING (StringSession для Railway/VPS)</div>
+            <div class="text-input-wrap">
+              <input type="password" id="env_TG_SESSION_STRING" class="text-input" placeholder="1BVts... (python scripts/make_tg_session.py)">
+              <button class="btn-toggle-eye" onclick="toggleSecret('env_TG_SESSION_STRING')">👁️</button>
+            </div>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">
+              Позволяет запускать Userbot в облаке без интерактивного ввода СМС-кода.
+            </div>
+          </div>
+        </div>
+
+        <!-- Card: Security & Railway Direct Hosting -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>🔒 Доступ и Railway</span>
+            <span class="section-badge">Basic Auth & Direct MP4</span>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">STUDIO_USER (Логин администратора)</div>
+            <div class="text-input-wrap">
+              <input type="text" id="env_STUDIO_USER" class="text-input" placeholder="admin">
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">STUDIO_PASSWORD (Пароль Студии)</div>
+            <div class="text-input-wrap">
+              <input type="password" id="env_STUDIO_PASSWORD" class="text-input" placeholder="changeme">
+              <button class="btn-toggle-eye" onclick="toggleSecret('env_STUDIO_PASSWORD')">👁️</button>
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">PUBLIC_BASE_URL (Публичный URL Railway)</div>
+            <div class="text-input-wrap">
+              <input type="text" id="env_PUBLIC_BASE_URL" class="text-input" placeholder="https://xxx.up.railway.app">
+            </div>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">
+              Позволяет публиковать Reels в Instagram напрямую с сервера без Cloudflare R2 (/public_media/...)
+            </div>
+          </div>
+        </div>
+
+        <!-- Card: Cloudflare R2 -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>Cloudflare R2 Storage</span>
+            <button class="btn-secondary" style="padding: 4px 10px;" onclick="testR2()">🧪 Проверить R2</button>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">R2_ACCOUNT_ID</div>
+            <div class="text-input-wrap">
+              <input type="text" id="env_R2_ACCOUNT_ID" class="text-input" placeholder="Cloudflare Account ID">
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">R2_ACCESS_KEY_ID</div>
+            <div class="text-input-wrap">
+              <input type="text" id="env_R2_ACCESS_KEY_ID" class="text-input" placeholder="R2 Access Key">
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">R2_SECRET_ACCESS_KEY</div>
+            <div class="text-input-wrap">
+              <input type="password" id="env_R2_SECRET_ACCESS_KEY" class="text-input" placeholder="R2 Secret Key">
+              <button class="btn-toggle-eye" onclick="toggleSecret('env_R2_SECRET_ACCESS_KEY')">👁️</button>
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">R2_BUCKET_NAME</div>
+            <div class="text-input-wrap">
+              <input type="text" id="env_R2_BUCKET_NAME" class="text-input" placeholder="reels-temp">
+            </div>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">R2_PUBLIC_BASE_URL (Публичный URL бакета)</div>
+            <div class="text-input-wrap">
+              <input type="text" id="env_R2_PUBLIC_BASE_URL" class="text-input" placeholder="https://pub-xxxx.r2.dev">
+            </div>
+          </div>
+
+          <div id="r2StatusMsg" style="font-size: 12px; margin-top: 6px; display: none;"></div>
+        </div>
+
+        <!-- Card: Google Gemini AI -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>Google Gemini Flash AI</span>
+            <span class="section-badge">Опционально</span>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">GEMINI_API_KEY (aistudio.google.com)</div>
+            <div class="text-input-wrap">
+              <input type="password" id="env_GEMINI_API_KEY" class="text-input" placeholder="AIzaSy...">
+              <button class="btn-toggle-eye" onclick="toggleSecret('env_GEMINI_API_KEY')">👁️</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Включить AI-контроль качества</div>
+              <div class="form-desc">Проверка артефактов и генерация подписи</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="cfg_ai_enabled" onchange="config.ai_reviewer.enabled = this.checked;">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Card: Telegram Channels -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>Мониторинг Telegram-каналов</span>
+            <span class="section-badge">Userbot</span>
+          </div>
+
+          <div class="input-group">
+            <div class="input-label">Список каналов (по одному на строку)</div>
+            <textarea id="cfg_tg_channels" class="text-input" style="height: 110px; resize: vertical;" placeholder="@durov&#10;@telegram&#10;t.me/example_channel"></textarea>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- Section: Instagram Accounts -->
+      <div class="section-card">
+        <div class="section-title">
+          <span>Instagram Аккаунты (Instagram Login API v24.0)</span>
+          <button class="btn-secondary" onclick="addInstagramAccountUI()">+ Добавить аккаунт</button>
+        </div>
+
+        <div id="igAccountsContainer"></div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- ================= TAB 3: ОЧЕРЕДЬ И ФЕРМА ================= -->
+  <div class="tab-page" id="tab-farm">
+    <div class="farm-layout">
+
+      <!-- Top Metric Cards -->
+      <div class="stats-bar">
+        <div class="stat-card">
+          <div class="stat-label">📥 В очереди</div>
+          <div class="stat-value" id="cnt_new" style="color: #FFF;">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">⏳ Ждут аппрува</div>
+          <div class="stat-value" id="cnt_review" style="color: var(--warning);">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">📅 Запланировано</div>
+          <div class="stat-value" id="cnt_approved" style="color: var(--accent);">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">✅ Опубликовано</div>
+          <div class="stat-value" id="cnt_posted" style="color: var(--success);">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">⚠️ Ошибки</div>
+          <div class="stat-value" id="cnt_failed" style="color: var(--danger);">0</div>
+        </div>
+      </div>
+
+      <!-- Quick Action & Autopilot Bar -->
+      <div class="farm-actions">
+        <div class="autopilot-box">
+          <label class="switch">
+            <input type="checkbox" id="autopilotToggle" onchange="toggleAutopilot(this.checked)">
+            <span class="slider"></span>
+          </label>
+          <div>
+            <div style="font-size: 14px; font-weight: 600;">⚡ Режим автопилота</div>
+            <div style="font-size: 11px; color: var(--text-muted);">
+              Прошедшие QA ролики сразу идут в график публикации без подтверждения
+            </div>
+          </div>
+        </div>
+
+        <div style="display: flex; gap: 10px;">
+          <button class="btn-secondary" onclick="triggerBackfillTelegram()">
+            <span>📥 Собрать из Telegram</span>
+          </button>
+          <button class="btn-secondary" onclick="triggerScanInput()">
+            <span>📁 Сканировать input_local</span>
+          </button>
+          <button class="btn-secondary" onclick="refreshFarmData()">
+            <span>🔄 Обновить</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Queue Table -->
+      <div class="queue-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Превью</th>
+              <th>ID / Ключ</th>
+              <th>Аккаунт</th>
+              <th>Статус</th>
+              <th>Длительность</th>
+              <th>Оценка QA</th>
+              <th>Время / Расписание</th>
+              <th style="text-align: right;">Действия</th>
+            </tr>
+          </thead>
+          <tbody id="queueTableBody">
+            <tr>
+              <td colspan="8" style="text-align: center; color: var(--text-muted); padding: 30px;">
+                Загрузка очереди видео...
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Live Terminal Console -->
+      <div class="terminal-card">
+        <div class="terminal-header">
+          <span>📟 Консоль логов (data/logs/farm.log)</span>
+          <span style="font-size: 11px; color: var(--accent);" id="logAutoUpdateNotice">Автообновление: 5 сек</span>
+        </div>
+        <div class="terminal-body" id="terminalLogs">Ожидание логов...</div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast" id="toast">Настройки сохранены</div>
+
+  <!-- JavaScript Application Logic -->
+  <script>
+    let config = {};
+    let envVars = {};
+    let currentAccount = "acc1";
+    let activeTab = "studio";
+    const scale = 300 / 1080; // Exactly 0.27777... canvas coordinate ratio
+    let pollTimer = null;
+
+    // --- Tab Switching ---
+    function switchMainTab(tabId, btn) {
+      activeTab = tabId;
+      document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
+      btn.classList.add("active");
+
+      document.querySelectorAll(".tab-page").forEach(p => p.classList.remove("active"));
+      document.getElementById(`tab-${tabId}`).classList.add("active");
+
+      if (tabId === "farm") {
+        refreshFarmData();
+      }
+    }
+
+    // --- Initialization ---
+    async function init() {
+      await loadAppConfig();
+      await loadAppEnv();
+      setupDraggables2D();
+      renderAccountTabs();
+      loadAccount(currentAccount);
+      loadBackgrounds();
+      startPolling();
+    }
+
+    async function loadAppConfig() {
+      try {
+        const res = await fetch("/api/config");
+        config = await res.json();
+        if (!config.accounts || Object.keys(config.accounts).length === 0) {
+          config.accounts = { acc1: { name: "acc1" } };
+        }
+        currentAccount = Object.keys(config.accounts)[0];
+        document.getElementById("autopilotToggle").checked = config.autopilot || (config.telegram && config.telegram.autopilot) || false;
+      } catch (e) {
+        console.error("Failed to load config:", e);
+      }
+    }
+
+    async function loadAppEnv() {
+      try {
+        const res = await fetch("/api/env");
+        const data = await res.json();
+        envVars = data.env || {};
+        populateEnvFields();
+      } catch (e) {
+        console.error("Failed to load env:", e);
+      }
+    }
+
+    function populateEnvFields() {
+      for (const [k, v] of Object.entries(envVars)) {
+        const el = document.getElementById(`env_${k}`);
+        if (el) el.value = v;
+      }
+      if (config.ai_reviewer) {
+        document.getElementById("cfg_ai_enabled").checked = !!config.ai_reviewer.enabled;
+      }
+      if (config.telegram && config.telegram.channels) {
+        document.getElementById("cfg_tg_channels").value = config.telegram.channels.join("\n");
+      }
+      renderInstagramAccountsConfig();
+    }
+
+    // --- Profile Tabs ---
+    function renderAccountTabs() {
+      const container = document.getElementById("accTabs");
+      container.innerHTML = "";
+      Object.keys(config.accounts).forEach(acc => {
+        const btn = document.createElement("button");
+        btn.className = `acc-tab ${acc === currentAccount ? "active" : ""}`;
+        btn.textContent = acc;
+        btn.onclick = () => {
+          currentAccount = acc;
+          renderAccountTabs();
+          loadAccount(acc);
+          loadBackgrounds();
+        };
+        container.appendChild(btn);
+      });
+
+      const addBtn = document.createElement("button");
+      addBtn.className = "acc-tab acc-tab-add";
+      addBtn.textContent = "+ Профиль";
+      addBtn.onclick = createProfile;
+      container.appendChild(addBtn);
+    }
+
+    function createProfile() {
+      const name = prompt("Введите имя нового профиля (например: acc3):");
+      if (!name) return;
+      if (config.accounts[name]) {
+        alert("Профиль с таким именем уже существует!");
+        return;
+      }
+      config.accounts[name] = JSON.parse(JSON.stringify(config.accounts[currentAccount]));
+      config.accounts[name].name = name;
+      config.accounts[name].bg_dir = `assets/backgrounds/${name}`;
+      currentAccount = name;
+      renderAccountTabs();
+      loadAccount(name);
+      loadBackgrounds();
+      showToast(`Профиль ${name} создан`);
+    }
+
+    function loadAccount(acc) {
+      const p = config.accounts[acc] || {};
+
+      setVal("banner_y", p.banner_y ?? 0, "px");
+      setVal("banner_x_offset", p.banner_x_offset ?? 0, "px");
+      setVal("banner_scale", p.banner_scale ?? 1.0, "x");
+      setVal("circle_size", p.circle_size ?? 800, "px");
+      setVal("circle_y", p.circle_y ?? 680, "px");
+      setVal("circle_x_offset", p.circle_x_offset ?? 0, "px");
+      setVal("corner_radius", p.corner_radius ?? 120, "px");
+      setVal("circle_border_px", p.circle_border_px ?? 3, "px");
+      setVal("bg_dim", p.bg_dim ?? 0.15, "");
+      setVal("bg_blur", p.bg_blur ?? 0, "px");
+      setVal("music_volume", p.music_volume ?? 0.25, "");
+
+      document.getElementById("circle_shadow").checked = p.circle_shadow ?? true;
+      document.getElementById("trim_start_silence").checked = p.trim_start_silence ?? true;
+      document.getElementById("uniquify_enabled").checked = p.uniquify_enabled ?? true;
+
+      const shape = p.shape || "circle";
+      document.querySelectorAll("#shapeSelector .seg-item").forEach(b => {
+        b.classList.toggle("active", (b.textContent === "Круг" && shape === "circle") || (b.textContent !== "Круг" && shape === "rounded_square"));
+      });
+      document.getElementById("cornerRow").style.display = shape === "rounded_square" ? "flex" : "none";
+
+      const ducking = p.ducking_strength ?? 4;
+      document.querySelectorAll("#duckingSelector .seg-item").forEach(b => {
+        b.classList.toggle("active", b.textContent.includes(ducking.toString()));
+      });
+
+      const fade = p.end_fade_video ?? 0.4;
+      document.querySelectorAll("#fadeSelector .seg-item").forEach(b => {
+        b.classList.toggle("active", b.textContent.startsWith(fade.toFixed(1)));
+      });
+
+      document.getElementById("bgDirLabel").textContent = p.bg_dir || `assets/backgrounds/${acc}`;
+      updatePreview();
+    }
+
+    function setVal(id, val, unit) {
+      const el = document.getElementById(id);
+      if (el) el.value = val;
+      const pill = document.getElementById(`val_${id}`);
+      if (pill) pill.textContent = typeof val === "number" && !Number.isInteger(val) ? val.toFixed(2) + unit : val + unit;
+    }
+
+    function updateParam(key, val) {
+      if (!config.accounts[currentAccount]) return;
+      if (typeof val === "string" && !isNaN(val)) {
+        val = Number(val);
+      }
+      config.accounts[currentAccount][key] = val;
+      const pill = document.getElementById(`val_${key}`);
+      if (pill) {
+        const unit = key.includes("scale") ? "x" : (key.includes("volume") || key.includes("dim") ? "" : "px");
+        pill.textContent = typeof val === "number" && !Number.isInteger(val) ? val.toFixed(2) + unit : val + unit;
+      }
+    }
+
+    function resetCenter(type) {
+      if (type === "circle") {
+        updateParam("circle_x_offset", 0);
+        document.getElementById("circle_x_offset").value = 0;
+        document.getElementById("val_circle_x_offset").textContent = "0px";
+      } else if (type === "banner") {
+        updateParam("banner_x_offset", 0);
+        document.getElementById("banner_x_offset").value = 0;
+        document.getElementById("val_banner_x_offset").textContent = "0px";
+      }
+      updatePreview();
+    }
+
+    function setShape(shape, btn) {
+      updateParam("shape", shape);
+      document.querySelectorAll("#shapeSelector .seg-item").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("cornerRow").style.display = shape === "rounded_square" ? "flex" : "none";
+      updatePreview();
+    }
+
+    function setDucking(val, btn) {
+      updateParam("ducking_strength", val);
+      document.querySelectorAll("#duckingSelector .seg-item").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+    }
+
+    function setFade(val, btn) {
+      updateParam("end_fade_video", val);
+      document.querySelectorAll("#fadeSelector .seg-item").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+    }
+
+    function setBannerTimestamp(ts, btn) {
+      document.getElementById("prevBannerImg").src = `/api/preview/banner-frame?timestamp=${ts}&_=${Date.now()}`;
+      btn.parentElement.querySelectorAll(".seg-item").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+    }
+
+    // --- Mathematical 1:1 Live Preview Updating ---
+    function updatePreview() {
+      const p = config.accounts[currentAccount] || {};
+
+      // Background
+      const dim = p.bg_dim ?? 0.15;
+      const blur = p.bg_blur ?? 0;
+      const bgEl = document.getElementById("prevBg");
+      bgEl.style.filter = `brightness(${1 - dim}) blur(${blur}px)`;
+
+      // Banner
+      const bannerY = (p.banner_y ?? 0) * scale;
+      const bannerScale = p.banner_scale ?? 1.0;
+      const bannerXOffset = (p.banner_x_offset ?? 0) * scale;
+      const bannerEl = document.getElementById("prevBanner");
+      bannerEl.style.top = `${bannerY}px`;
+      bannerEl.style.width = `${300 * bannerScale}px`;
+      bannerEl.style.left = `calc(50% + ${bannerXOffset}px)`;
+      bannerEl.style.transform = `translateX(-50%)`;
+
+      // Circle
+      const circleSize = (p.circle_size ?? 800) * scale;
+      const circleY = (p.circle_y ?? 680) * scale;
+      const circleXOffset = (p.circle_x_offset ?? 0) * scale;
+      const circleEl = document.getElementById("prevCircle");
+      circleEl.style.width = `${circleSize}px`;
+      circleEl.style.height = `${circleSize}px`;
+      circleEl.style.top = `${circleY}px`;
+      circleEl.style.left = `calc(50% + ${circleXOffset}px)`;
+      circleEl.style.transform = `translateX(-50%)`;
+
+      const shape = p.shape || "circle";
+      const radius = (p.corner_radius ?? 120) * scale;
+      const borderPx = p.circle_border_px ?? 3;
+      circleEl.style.borderRadius = shape === "circle" ? "50%" : `${radius}px`;
+      circleEl.style.border = borderPx > 0 ? `${borderPx}px solid rgba(255, 255, 255, 0.85)` : "none";
+
+      // Shadow
+      const shadowEl = document.getElementById("prevShadow");
+      if (p.circle_shadow) {
+        shadowEl.style.display = "block";
+        shadowEl.style.width = `${circleSize}px`;
+        shadowEl.style.height = `${circleSize}px`;
+        shadowEl.style.top = `${circleY + 6}px`;
+        shadowEl.style.left = `calc(50% + ${circleXOffset}px)`;
+        shadowEl.style.transform = `translateX(-50%)`;
+        shadowEl.style.borderRadius = shape === "circle" ? "50%" : `${radius}px`;
+        shadowEl.style.boxShadow = `0 14px 30px rgba(0, 0, 0, 0.8)`;
+      } else {
+        shadowEl.style.display = "none";
+      }
+    }
+
+    // --- 2D Interactive Dragging with Magnetic Snap (±12px) ---
+    function setupDraggables2D() {
+      const bannerEl = document.getElementById("prevBanner");
+      const circleEl = document.getElementById("prevCircle");
+      const guideLine = document.getElementById("guideLine");
+
+      make2DDraggable(circleEl, "circle", (newX, newY, isSnapped) => {
+        const rawY = Math.round(newY / scale);
+        const clampedY = Math.max(400, Math.min(1000, rawY));
+        updateParam("circle_y", clampedY);
+        document.getElementById("circle_y").value = clampedY;
+        document.getElementById("val_circle_y").textContent = `${clampedY}px`;
+
+        const rawX = Math.round(newX / scale);
+        const clampedX = Math.max(-250, Math.min(250, rawX));
+        updateParam("circle_x_offset", clampedX);
+        document.getElementById("circle_x_offset").value = clampedX;
+        document.getElementById("val_circle_x_offset").textContent = `${clampedX}px`;
+
+        if (isSnapped) {
+          guideLine.classList.add("visible");
+        } else {
+          guideLine.classList.remove("visible");
+        }
+        updatePreview();
+      }, () => {
+        guideLine.classList.remove("visible");
+      });
+
+      make2DDraggable(bannerEl, "banner", (newX, newY, isSnapped) => {
+        const rawY = Math.round(newY / scale);
+        const clampedY = Math.max(0, Math.min(400, rawY));
+        updateParam("banner_y", clampedY);
+        document.getElementById("banner_y").value = clampedY;
+        document.getElementById("val_banner_y").textContent = `${clampedY}px`;
+
+        const rawX = Math.round(newX / scale);
+        const clampedX = Math.max(-250, Math.min(250, rawX));
+        updateParam("banner_x_offset", clampedX);
+        document.getElementById("banner_x_offset").value = clampedX;
+        document.getElementById("val_banner_x_offset").textContent = `${clampedX}px`;
+
+        if (isSnapped) {
+          guideLine.classList.add("visible");
+        } else {
+          guideLine.classList.remove("visible");
+        }
+        updatePreview();
+      }, () => {
+        guideLine.classList.remove("visible");
+      });
+    }
+
+    function make2DDraggable(element, type, onDrag, onEnd) {
+      let startMouseX = 0;
+      let startMouseY = 0;
+      let initialOffsetX = 0;
+      let initialOffsetY = 0;
+
+      element.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        startMouseX = e.clientX;
+        startMouseY = e.clientY;
+
+        const p = config.accounts[currentAccount] || {};
+        initialOffsetX = (type === "circle" ? (p.circle_x_offset ?? 0) : (p.banner_x_offset ?? 0)) * scale;
+        initialOffsetY = (type === "circle" ? (p.circle_y ?? 680) : (p.banner_y ?? 0)) * scale;
+
+        function onMouseMove(moveEvent) {
+          const dx = moveEvent.clientX - startMouseX;
+          const dy = moveEvent.clientY - startMouseY;
+
+          let targetX = initialOffsetX + dx;
+          let targetY = initialOffsetY + dy;
+
+          // Magnetic snap to center: if within ±12px of 0, snap to 0!
+          let isSnapped = false;
+          const snapThreshold = 12 * scale; // ~3.3px on phone screen
+          if (Math.abs(targetX) <= snapThreshold) {
+            targetX = 0;
+            isSnapped = true;
+          }
+
+          onDrag(targetX, targetY, isSnapped);
+        }
+
+        function onMouseUp() {
+          window.removeEventListener("mousemove", onMouseMove);
+          window.removeEventListener("mouseup", onMouseUp);
+          onEnd();
+        }
+
+        window.addEventListener("mousemove", onMouseMove);
+        window.addEventListener("mouseup", onMouseUp);
+      });
+    }
+
+    // --- Backgrounds Management ---
+    async function loadBackgrounds() {
+      try {
+        const res = await fetch(`/api/assets/backgrounds/${currentAccount}`);
+        const data = await res.json();
+        const grid = document.getElementById("bgGrid");
+        grid.innerHTML = "";
+
+        if (data.backgrounds && data.backgrounds.length > 0) {
+          data.backgrounds.forEach((bg, idx) => {
+            const thumb = document.createElement("div");
+            thumb.className = `bg-thumb ${idx === 0 ? "active" : ""}`;
+            thumb.innerHTML = `
+              <img src="${bg.url}" alt="${bg.name}">
+              <div class="bg-thumb-label">${bg.name}</div>
+            `;
+            thumb.onclick = () => {
+              document.querySelectorAll(".bg-thumb").forEach(t => t.classList.remove("active"));
+              thumb.classList.add("active");
+              document.getElementById("prevBg").src = bg.url;
+            };
+            grid.appendChild(thumb);
+          });
+          document.getElementById("prevBg").src = data.backgrounds[0].url;
+        } else {
+          grid.innerHTML = '<div style="font-size: 11px; color: var(--text-muted); padding: 8px;">Нет видео-фонов в папке аккаунта</div>';
+        }
+      } catch (e) {
+        console.error("Failed to load backgrounds:", e);
+      }
+    }
+
+    async function uploadBackground(input) {
+      if (!input.files || input.files.length === 0) return;
+      const file = input.files[0];
+      const formData = new FormData();
+      formData.append("file", file);
+
+      showToast(`Загрузка ${file.name}...`);
+      try {
+        const res = await fetch(`/api/assets/backgrounds/${currentAccount}/upload`, {
+          method: "POST",
+          body: formData,
+        });
+        if (res.ok) {
+          showToast("Фон успешно загружен!");
+          loadBackgrounds();
+        } else {
+          showToast("Ошибка загрузки фона");
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    function toggleSafeZone() {
+      const sz = document.getElementById("safeZone");
+      sz.classList.toggle("active");
+    }
+
+    // --- Real Video Rendering Preview ---
+    async function triggerRenderPreview() {
+      await saveConfigSilently();
+
+      const loader = document.getElementById("renderLoading");
+      const player = document.getElementById("renderedPlayer");
+      const exitBtn = document.getElementById("exitVideoBtn");
+
+      loader.style.display = "flex";
+
+      try {
+        const res = await fetch(`/api/render-preview?account=${currentAccount}`, { method: "POST" });
+        const data = await res.json();
+
+        if (res.ok && data.status === "ok") {
+          loader.style.display = "none";
+          player.src = data.video_url;
+          player.style.display = "block";
+          exitBtn.style.display = "inline-flex";
+          player.play();
+          showToast("Рендер готов! Воспроизведение...");
+        } else {
+          loader.style.display = "none";
+          alert(`Ошибка рендера: ${data.detail || "Неизвестная ошибка"}`);
+        }
+      } catch (e) {
+        loader.style.display = "none";
+        alert(`Ошибка связи с сервером: ${e}`);
+      }
+    }
+
+    function exitVideoPreview() {
+      const player = document.getElementById("renderedPlayer");
+      player.pause();
+      player.style.display = "none";
+      document.getElementById("exitVideoBtn").style.display = "none";
+    }
+
+    // --- Settings Saving ---
+    async function saveActiveTabSettings() {
+      if (activeTab === "studio") {
+        await saveConfig();
+      } else if (activeTab === "config") {
+        await saveEnvAndInstagramConfig();
+      } else if (activeTab === "farm") {
+        refreshFarmData();
+        showToast("Данные очереди обновлены");
+      }
+    }
+
+    async function saveConfig() {
+      try {
+        const res = await fetch("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(config),
+        });
+        if (res.ok) {
+          showToast("Настройки дизайна сохранены");
+        } else {
+          showToast("Ошибка сохранения");
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    async function saveConfigSilently() {
+      try {
+        await fetch("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(config),
+        });
+      } catch (e) {}
+    }
+
+    async function saveEnvAndInstagramConfig() {
+      const newEnv = { ...envVars };
+      ["STUDIO_USER", "STUDIO_PASSWORD", "PUBLIC_BASE_URL", "TG_SESSION_STRING",
+       "TELEGRAM_API_ID", "TELEGRAM_API_HASH", "BOT_TOKEN", "ADMIN_CHAT_ID",
+       "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME", "R2_PUBLIC_BASE_URL",
+       "GEMINI_API_KEY"].forEach(k => {
+        const el = document.getElementById(`env_${k}`);
+        if (el) newEnv[k] = el.value.trim();
+      });
+
+      const channelsText = document.getElementById("cfg_tg_channels").value;
+      const channels = channelsText.split("\n").map(c => c.trim()).filter(c => c.length > 0);
+      if (!config.telegram) config.telegram = {};
+      config.telegram.channels = channels;
+
+      if (!config.ai_reviewer) config.ai_reviewer = {};
+      config.ai_reviewer.enabled = document.getElementById("cfg_ai_enabled").checked;
+
+      try {
+        const [rEnv, rCfg] = await Promise.all([
+          fetch("/api/env", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ env: newEnv }),
+          }),
+          fetch("/api/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(config),
+          }),
+        ]);
+
+        if (rEnv.ok && rCfg.ok) {
+          envVars = newEnv;
+          showToast("Токены и настройки аккаунтов сохранены!");
+        } else {
+          showToast("Ошибка сохранения настроек");
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    function toggleSecret(id) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.type = el.type === "password" ? "text" : "password";
+      }
+    }
+
+    async function testR2() {
+      const msg = document.getElementById("r2StatusMsg");
+      msg.style.display = "block";
+      msg.style.color = "var(--text-muted)";
+      msg.textContent = "Проверка R2...";
+
+      await saveEnvAndInstagramConfig();
+
+      try {
+        const res = await fetch("/api/r2/test", { method: "POST" });
+        const data = await res.json();
+        if (data.success) {
+          msg.style.color = "var(--success)";
+          msg.textContent = `✅ ${data.message}`;
+        } else {
+          msg.style.color = "var(--danger)";
+          msg.textContent = `❌ ${data.message}`;
+        }
+      } catch (e) {
+        msg.style.color = "var(--danger)";
+        msg.textContent = `Ошибка: ${e}`;
+      }
+    }
+
+    // --- Instagram Accounts UI in Config Tab ---
+    function renderInstagramAccountsConfig() {
+      const container = document.getElementById("igAccountsContainer");
+      container.innerHTML = "";
+
+      Object.entries(config.accounts || {}).forEach(([accKey, acc]) => {
+        const card = document.createElement("div");
+        card.className = "ig-acc-card";
+        card.innerHTML = `
+          <div class="ig-acc-header">
+            <span style="font-weight: 700; font-size: 14px;">Профиль: ${accKey}</span>
+            <button class="btn-secondary" style="color: var(--danger); font-size: 11px;" onclick="deleteInstagramAccountUI('${accKey}')">Удалить</button>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="input-group">
+              <div class="input-label">Instagram Account ID</div>
+              <input type="text" class="text-input" value="${acc.instagram_account_id || ''}" onchange="config.accounts['${accKey}'].instagram_account_id = this.value.trim()">
+            </div>
+            <div class="input-group">
+              <div class="input-label">Постов в день</div>
+              <input type="number" class="text-input" min="1" max="10" value="${acc.posts_per_day || 3}" onchange="config.accounts['${accKey}'].posts_per_day = parseInt(this.value)">
+            </div>
+          </div>
+          <div class="input-group">
+            <div class="input-label">Long-lived Access Token</div>
+            <div class="text-input-wrap">
+              <input type="password" id="ig_token_${accKey}" class="text-input" value="${envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || ''}" onchange="envVars['IG_${accKey.toUpperCase()}_ACCESS_TOKEN'] = this.value.trim()">
+              <button class="btn-toggle-eye" onclick="toggleSecret('ig_token_${accKey}')">👁️</button>
+            </div>
+          </div>
+        `;
+        container.appendChild(card);
+      });
+    }
+
+    function addInstagramAccountUI() {
+      const name = prompt("Имя нового аккаунта (например: acc3):");
+      if (!name) return;
+      if (!config.accounts) config.accounts = {};
+      if (config.accounts[name]) {
+        alert("Такой аккаунт уже есть!");
+        return;
+      }
+      config.accounts[name] = {
+        name: name,
+        posts_per_day: 3,
+        active_hours: "09:00-23:00",
+        jitter_minutes: 25,
+        bg_dir: `assets/backgrounds/${name}`,
+      };
+      renderInstagramAccountsConfig();
+      renderAccountTabs();
+      showToast(`Аккаунт ${name} добавлен`);
+    }
+
+    function deleteInstagramAccountUI(accKey) {
+      if (!confirm(`Удалить профиль ${accKey}?`)) return;
+      delete config.accounts[accKey];
+      renderInstagramAccountsConfig();
+      renderAccountTabs();
+      showToast(`Аккаунт ${accKey} удалён`);
+    }
+
+    // --- Tab 3: Farm & Queue Refresh ---
+    async function refreshFarmData() {
+      try {
+        const [rStats, rQueue, rLogs] = await Promise.all([
+          fetch("/api/stats"),
+          fetch("/api/queue?limit=20"),
+          fetch("/api/logs?lines=35"),
+        ]);
+
+        const stats = await rStats.json();
+        const queue = await rQueue.json();
+        const logs = await rLogs.json();
+
+        // Update counts
+        document.getElementById("cnt_new").textContent = stats.NEW || 0;
+        document.getElementById("cnt_review").textContent = stats.NEEDS_REVIEW || 0;
+        document.getElementById("cnt_approved").textContent = stats.APPROVED || 0;
+        document.getElementById("cnt_posted").textContent = stats.POSTED || 0;
+        document.getElementById("cnt_failed").textContent = stats.FAILED || 0;
+
+        // Render queue table
+        renderQueueTable(queue.videos || []);
+
+        // Render logs
+        const term = document.getElementById("terminalLogs");
+        term.textContent = (logs.logs || []).join("\n");
+        term.scrollTop = term.scrollHeight;
+      } catch (e) {
+        console.error("Failed to refresh farm data:", e);
+      }
+    }
+
+    function renderQueueTable(videos) {
+      const tbody = document.getElementById("queueTableBody");
+      tbody.innerHTML = "";
+
+      if (videos.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 30px;">В очереди пока нет роликов</td></tr>';
+        return;
+      }
+
+      videos.forEach(v => {
+        const tr = document.createElement("tr");
+        const statusClass = `badge-${v.status}`;
+        const durText = v.duration ? `${v.duration.toFixed(1)}с` : "—";
+        const scoreText = v.qa_score ? `${v.qa_score.toFixed(1)} / 10` : "OK";
+        const timeText = v.scheduled_at ? new Date(v.scheduled_at).toLocaleTimeString() : (v.created_at ? new Date(v.created_at).toLocaleTimeString() : "—");
+
+        tr.innerHTML = `
+          <td>
+            <div class="thumb-cell">
+              <img src="/api/video/thumb/${v.id}" alt="Thumb" onerror="this.src='/api/preview/circle-frame'">
+            </div>
+          </td>
+          <td style="font-weight: 600;">#${v.id} <span style="font-size: 11px; color: var(--text-muted);">${v.source_key || ''}</span></td>
+          <td><span class="section-badge">${v.account_name || 'acc1'}</span></td>
+          <td><span class="status-badge ${statusClass}">${v.status}</span></td>
+          <td>${durText}</td>
+          <td>${scoreText}</td>
+          <td style="font-size: 12px; color: var(--text-muted);">${timeText}</td>
+          <td style="text-align: right;">
+            ${v.status === 'NEEDS_REVIEW' ? `<button class="btn-secondary" style="color: var(--success); margin-right: 6px;" onclick="approveVideo(${v.id})">✅ Одобрить</button>` : ''}
+            <button class="btn-secondary" style="margin-right: 6px;" onclick="previewQueueVideo('${v.rendered_path}')">👁️</button>
+            <button class="btn-secondary" style="color: var(--danger);" onclick="deleteQueueVideo(${v.id})">🗑️</button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    async function approveVideo(id) {
+      try {
+        const res = await fetch(`/api/queue/${id}/approve`, { method: "POST" });
+        if (res.ok) {
+          showToast(`Видео #${id} одобрено и запланировано!`);
+          refreshFarmData();
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    async function deleteQueueVideo(id) {
+      if (!confirm(`Удалить ролик #${id}?`)) return;
+      try {
+        const res = await fetch(`/api/queue/${id}/delete`, { method: "POST" });
+        if (res.ok) {
+          showToast(`Видео #${id} удалено`);
+          refreshFarmData();
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    function previewQueueVideo(renderedPath) {
+      if (!renderedPath) {
+        alert("Видео ещё не отрендерено!");
+        return;
+      }
+      const filename = renderedPath.split(/[\\/]/).pop();
+      const player = document.getElementById("renderedPlayer");
+      player.src = `/api/video/rendered/${filename}`;
+      const studioTabBtn = document.querySelectorAll(".nav-tab")[0];
+      switchMainTab('studio', studioTabBtn);
+      player.style.display = "block";
+      document.getElementById("exitVideoBtn").style.display = "inline-flex";
+      player.play();
+    }
+
+    async function toggleAutopilot(enabled) {
+      try {
+        const res = await fetch("/api/autopilot", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ autopilot: enabled }),
+        });
+        if (res.ok) {
+          showToast(`Автопилот ${enabled ? 'ВКЛЮЧЁН ⚡' : 'ОТКЛЮЧЁН 🛡️'}`);
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    async function triggerBackfillTelegram() {
+      const limit = prompt("Сколько кружков скачать из каналов-доноров Telegram?", "10");
+      if (!limit) return;
+      showToast(`Запуск сбора ${limit} кружков из Telegram...`);
+      try {
+        const res = await fetch(`/api/collector/backfill?limit=${encodeURIComponent(limit)}`, { method: "POST" });
+        const data = await res.json();
+        showToast(data.message || "Сбор запущен");
+        refreshFarmData();
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    async function triggerScanInput() {
+      showToast("Сканирование data/input_local/...");
+      try {
+        const res = await fetch("/api/collector/scan", { method: "POST" });
+        const data = await res.json();
+        showToast(data.message || "Сканирование завершено");
+        refreshFarmData();
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    // --- Background Polling (Every 5 seconds) ---
+    function startPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(() => {
+        if (activeTab === "farm") {
+          refreshFarmData();
+        }
+      }, 5000);
+    }
+
+    function showToast(msg) {
+      const toast = document.getElementById("toast");
+      toast.textContent = msg;
+      toast.classList.add("show");
+      setTimeout(() => toast.classList.remove("show"), 2800);
+    }
+
+    window.onload = init;
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return HTMLResponse(HTML_TEMPLATE)
+
+
+def start_server(host: str = "127.0.0.1", port: int = 8080):
+    logger.info(f"Starting Reels Factory Apple Studio on http://{host}:{port}")
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+
+
+if __name__ == "__main__":
+    start_server()

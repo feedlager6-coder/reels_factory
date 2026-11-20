@@ -1,0 +1,294 @@
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from modules.config import PROJECT_ROOT
+
+DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "state.db"
+
+
+def get_db_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
+    """Returns a SQLite connection configured with WAL and row_factory."""
+    if db_path is None:
+        db_path = DEFAULT_DB_PATH
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+
+def init_db(db_path: Optional[Path] = None) -> None:
+    """Initializes tables and indexes in SQLite."""
+    with get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS videos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_key TEXT UNIQUE NOT NULL,
+                account_name TEXT,
+                raw_path TEXT,
+                rendered_path TEXT,
+                caption TEXT,
+                status TEXT NOT NULL DEFAULT 'NEW',
+                error_msg TEXT,
+                scheduled_at TEXT,
+                ig_media_id TEXT,
+                qa_score REAL,
+                duration REAL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        # Migrate columns if DB existed earlier without them
+        for col, col_type in [("qa_score", "REAL"), ("duration", "REAL")]:
+            try:
+                conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {col_type};")
+            except sqlite3.OperationalError:
+                pass
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS accounts_state (
+                account_name TEXT PRIMARY KEY,
+                access_token TEXT,
+                token_updated_at TEXT,
+                is_paused INTEGER DEFAULT 0,
+                pause_reason TEXT,
+                last_post_at TEXT
+            );
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_status ON videos (status);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_scheduled ON videos (scheduled_at);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_acc ON videos (account_name);")
+        conn.commit()
+
+
+def add_video(
+    source_key: str,
+    raw_path: str,
+    account_name: Optional[str] = None,
+    caption: Optional[str] = None,
+    status: str = "NEW",
+    db_path: Optional[Path] = None,
+) -> Optional[int]:
+    """Adds a new video record or ignores if duplicate source_key."""
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection(db_path) as conn:
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO videos (source_key, account_name, raw_path, caption, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (source_key, account_name, raw_path, caption, status, now, now),
+            )
+            conn.commit()
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            # Video already exists
+            return None
+
+
+def get_video_by_id(video_id: int, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_video_by_source_key(source_key: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM videos WHERE source_key = ?", (source_key,)).fetchone()
+        return dict(row) if row else None
+
+
+def update_video(
+    video_id: int,
+    status: Optional[str] = None,
+    rendered_path: Optional[str] = None,
+    caption: Optional[str] = None,
+    error_msg: Optional[str] = None,
+    scheduled_at: Optional[str] = None,
+    ig_media_id: Optional[str] = None,
+    account_name: Optional[str] = None,
+    qa_score: Optional[float] = None,
+    duration: Optional[float] = None,
+    db_path: Optional[Path] = None,
+) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    updates = ["updated_at = ?"]
+    params = [now]
+
+    if status is not None:
+        updates.append("status = ?")
+        params.append(status)
+    if rendered_path is not None:
+        updates.append("rendered_path = ?")
+        params.append(rendered_path)
+    if caption is not None:
+        updates.append("caption = ?")
+        params.append(caption)
+    if error_msg is not None:
+        updates.append("error_msg = ?")
+        params.append(error_msg)
+    if scheduled_at is not None:
+        updates.append("scheduled_at = ?")
+        params.append(scheduled_at)
+    if ig_media_id is not None:
+        updates.append("ig_media_id = ?")
+        params.append(ig_media_id)
+    if account_name is not None:
+        updates.append("account_name = ?")
+        params.append(account_name)
+    if qa_score is not None:
+        updates.append("qa_score = ?")
+        params.append(qa_score)
+    if duration is not None:
+        updates.append("duration = ?")
+        params.append(duration)
+
+    params.append(video_id)
+    query = f"UPDATE videos SET {', '.join(updates)} WHERE id = ?"
+
+    with get_db_connection(db_path) as conn:
+        conn.execute(query, params)
+        conn.commit()
+
+
+def get_stats(db_path: Optional[Path] = None) -> Dict[str, int]:
+    """Returns counts of videos grouped by status."""
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute("SELECT status, count(*) as cnt FROM videos GROUP BY status")
+        counts = {row["status"]: row["cnt"] for row in cur.fetchall()}
+        return {
+            "NEW": counts.get("NEW", 0),
+            "NEEDS_REVIEW": counts.get("NEEDS_REVIEW", 0),
+            "APPROVED": counts.get("APPROVED", 0),
+            "POSTED": counts.get("POSTED", 0),
+            "FAILED": counts.get("FAILED", 0),
+            "TOTAL": sum(counts.values()),
+        }
+
+
+def get_latest_videos(limit: int = 20, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute(
+            "SELECT * FROM videos ORDER BY id DESC LIMIT ?",
+            (limit,)
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def delete_video(video_id: int, db_path: Optional[Path] = None) -> bool:
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def get_videos_by_status(status: str, account_name: Optional[str] = None, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    with get_db_connection(db_path) as conn:
+        if account_name:
+            cur = conn.execute(
+                "SELECT * FROM videos WHERE status = ? AND account_name = ? ORDER BY id ASC",
+                (status, account_name),
+            )
+        else:
+            cur = conn.execute(
+                "SELECT * FROM videos WHERE status = ? ORDER BY id ASC",
+                (status,),
+            )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def get_due_approved_videos(account_name: str, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Retrieves APPROVED videos whose scheduled_at is <= now (UTC)."""
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            SELECT * FROM videos
+            WHERE status = 'APPROVED'
+              AND account_name = ?
+              AND (scheduled_at IS NULL OR scheduled_at <= ?)
+            ORDER BY scheduled_at ASC, id ASC
+            """,
+            (account_name, now),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def init_account(
+    account_name: str,
+    access_token: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO accounts_state (account_name, access_token, token_updated_at, is_paused)
+            VALUES (?, ?, ?, 0)
+            ON CONFLICT(account_name) DO UPDATE SET
+                access_token = COALESCE(excluded.access_token, accounts_state.access_token)
+            """,
+            (account_name, access_token or "", now if access_token else None),
+        )
+        conn.commit()
+
+
+def get_account_state(account_name: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM accounts_state WHERE account_name = ?", (account_name,)).fetchone()
+        return dict(row) if row else None
+
+
+def update_account_state(
+    account_name: str,
+    access_token: Optional[str] = None,
+    token_updated_at: Optional[str] = None,
+    is_paused: Optional[int] = None,
+    pause_reason: Optional[str] = None,
+    last_post_at: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> None:
+    updates = []
+    params = []
+
+    if access_token is not None:
+        updates.append("access_token = ?")
+        params.append(access_token)
+    if token_updated_at is not None:
+        updates.append("token_updated_at = ?")
+        params.append(token_updated_at)
+    if is_paused is not None:
+        updates.append("is_paused = ?")
+        params.append(is_paused)
+    if pause_reason is not None:
+        updates.append("pause_reason = ?")
+        params.append(pause_reason)
+    if last_post_at is not None:
+        updates.append("last_post_at = ?")
+        params.append(last_post_at)
+
+    if not updates:
+        return
+
+    params.append(account_name)
+    query = f"UPDATE accounts_state SET {', '.join(updates)} WHERE account_name = ?"
+
+    with get_db_connection(db_path) as conn:
+        conn.execute(query, params)
+        conn.commit()
+
+
+def set_account_paused(account_name: str, is_paused: bool, reason: Optional[str] = None, db_path: Optional[Path] = None) -> None:
+    update_account_state(
+        account_name=account_name,
+        is_paused=1 if is_paused else 0,
+        pause_reason=reason if is_paused else "",
+        db_path=db_path,
+    )

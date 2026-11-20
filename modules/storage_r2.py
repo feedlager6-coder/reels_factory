@@ -1,0 +1,106 @@
+import os
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Generator, Optional, Tuple
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+
+def get_r2_client():
+    """Builds a boto3 S3 client for Cloudflare R2."""
+    account_id = os.getenv("R2_ACCOUNT_ID", "").strip()
+    access_key = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+    secret_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+
+    if not (account_id and access_key and secret_key):
+        raise ValueError("Cloudflare R2 credentials (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY) not set in .env")
+
+    endpoint_url = f"https://{account_id}.r2.cloudflarestorage.com"
+
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint_url,
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        config=Config(signature_version="s3v4"),
+        region_name="auto",
+    )
+
+
+def is_r2_configured() -> bool:
+    account_id = os.getenv("R2_ACCOUNT_ID", "").strip()
+    access_key = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+    secret_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+    bucket_name = os.getenv("R2_BUCKET_NAME", "").strip()
+    return bool(account_id and access_key and secret_key and bucket_name)
+
+
+def test_r2_connection() -> Tuple[bool, str]:
+    """Tests R2 connection by uploading a 1-byte test file, checking it, and deleting it."""
+    try:
+        if not is_r2_configured():
+            return False, "Не все параметры R2 настроены в .env (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME)"
+        client = get_r2_client()
+        bucket_name = os.getenv("R2_BUCKET_NAME", "").strip()
+        test_key = f"test_connection_{uuid.uuid4().hex[:8]}.txt"
+        client.put_object(Bucket=bucket_name, Key=test_key, Body=b"1")
+        client.head_object(Bucket=bucket_name, Key=test_key)
+        client.delete_object(Bucket=bucket_name, Key=test_key)
+        return True, f"Подключение успешно! Бакет '{bucket_name}' доступен на чтение и запись."
+    except Exception as e:
+        return False, f"Ошибка подключения к R2: {e}"
+
+
+def upload_to_r2(local_path: Path, key: Optional[str] = None) -> Tuple[str, str]:
+    """
+    Uploads a video file to Cloudflare R2 with ContentType="video/mp4".
+    Returns: (public_url, key)
+    """
+    if not local_path.exists():
+        raise FileNotFoundError(f"Local file does not exist: {local_path}")
+
+    client = get_r2_client()
+    bucket_name = os.getenv("R2_BUCKET_NAME", "").strip()
+    public_base = os.getenv("R2_PUBLIC_BASE_URL", "").rstrip("/")
+
+    if not key:
+        key = f"reels/{uuid.uuid4().hex}_{local_path.name}"
+
+    with open(local_path, "rb") as f:
+        client.put_object(
+            Bucket=bucket_name,
+            Key=key,
+            Body=f,
+            ContentType="video/mp4",
+        )
+
+    public_url = f"{public_base}/{key}" if public_base else f"https://{bucket_name}.r2.cloudflarestorage.com/{key}"
+    return public_url, key
+
+
+def delete_from_r2(key: str) -> bool:
+    """Deletes an object from Cloudflare R2."""
+    try:
+        client = get_r2_client()
+        bucket_name = os.getenv("R2_BUCKET_NAME", "").strip()
+        client.delete_object(Bucket=bucket_name, Key=key)
+        return True
+    except Exception as e:
+        print(f"⚠️ Error deleting {key} from R2: {e}")
+        return False
+
+
+@contextmanager
+def temp_r2_upload(local_path: Path, key: Optional[str] = None) -> Generator[Tuple[str, str], None, None]:
+    """
+    Context manager that uploads an MP4 to R2, yields (public_url, key),
+    and guarantees deletion of the R2 object in the finally block.
+    """
+    public_url, obj_key = upload_to_r2(local_path, key=key)
+    try:
+        yield public_url, obj_key
+    finally:
+        delete_from_r2(obj_key)
