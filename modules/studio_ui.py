@@ -199,7 +199,7 @@ async def api_save_config(config_data: Dict[str, Any]):
 
 @app.get("/api/env")
 def api_get_env():
-    """Reads environment variables from .env file."""
+    """Reads environment variables from .env file and falls back to os.environ for known keys."""
     env_vars = {}
     if ENV_PATH.exists():
         with open(ENV_PATH, "r", encoding="utf-8") as f:
@@ -208,6 +208,20 @@ def api_get_env():
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)
                     env_vars[k.strip()] = v.strip().strip("'\"")
+
+    # Fallback to system environment variables (e.g. injected by Railway / Docker)
+    known_keys = [
+        "STUDIO_USER", "STUDIO_PASSWORD", "PUBLIC_BASE_URL",
+        "TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TG_SESSION_STRING",
+        "BOT_TOKEN", "ADMIN_CHAT_ID", "GEMINI_API_KEY",
+        "IG_ACC1_USER_ID", "IG_ACC1_ACCESS_TOKEN",
+        "IG_ACC2_USER_ID", "IG_ACC2_ACCESS_TOKEN",
+        "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME", "R2_PUBLIC_BASE_URL",
+    ]
+    for k in known_keys:
+        if (k not in env_vars or not env_vars[k]) and os.getenv(k):
+            env_vars[k] = os.getenv(k)
+
     return {"env": env_vars}
 
 
