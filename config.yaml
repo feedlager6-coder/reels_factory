@@ -8,7 +8,7 @@ accounts:
     banner_y: 0
     banner_scale: 1
     banner_x_offset: 0
-    circle_size: 900
+    circle_size: 950
     circle_y: 730
     circle_x_offset: 0
     shape: circle
@@ -32,7 +32,7 @@ accounts:
     banner_y: 0
     banner_scale: 1
     banner_x_offset: 0
-    circle_size: 820
+    circle_size: 950
     circle_y: 730
     circle_x_offset: 0
     shape: circle
