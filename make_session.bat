@@ -1,20 +1,16 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
-title Генератор сессии Telegram
-echo ================================================================
-echo   Генератор строки сессии Telegram (TG_SESSION_STRING)
-echo ================================================================
-echo.
+title Telegram Session Generator
 
-if not exist ".venv\Scripts\python.exe" (
-    echo [ОШИБКА] Виртуальное окружение .venv не найдено!
-    echo Запустите сначала start_farm.bat для создания окружения.
-    pause
-    exit /b 1
-)
+if not exist ".venv\Scripts\python.exe" goto :no_venv
 
-.venv\Scripts\python.exe scripts\make_tg_session.py
+".venv\Scripts\python.exe" "scripts\make_tg_session.py"
+goto :done
 
+:no_venv
+echo [ERROR] Virtual environment .venv not found!
+echo Please run start_farm.bat first.
+
+:done
 echo.
 pause
