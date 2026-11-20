@@ -259,6 +259,20 @@ async def local_scanner_loop():
             await asyncio.sleep(30)
 
 
+async def ensure_banner_prepared():
+    """Asynchronously checks and prepares banner alpha MOV without blocking server startup."""
+    banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+    banner_green = PROJECT_ROOT / "assets" / "banner_green.mp4"
+    if not banner_alpha.exists() and banner_green.exists():
+        logger.info("🎬 [Background Worker] assets/banner_alpha.mov not found. Starting banner preparation...")
+        try:
+            from scripts.prep_banner import prep_banner
+            await asyncio.to_thread(prep_banner, input_banner=banner_green, output_alpha=banner_alpha, test_frame=False)
+            logger.info("✅ [Background Worker] assets/banner_alpha.mov created successfully!")
+        except Exception as e:
+            logger.error(f"❌ [Background Worker] Failed to prepare banner: {e}")
+
+
 # --- Main Application Orchestrator ---
 async def main():
     logger.info("=" * 60)
@@ -275,29 +289,31 @@ async def main():
         logger.error(f"❌ FFmpeg check failed: {e}")
         sys.exit(1)
 
-    # 2. Check and auto-build assets/banner_alpha.mov if missing
-    banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
-    banner_green = PROJECT_ROOT / "assets" / "banner_green.mp4"
-    if not banner_alpha.exists() and banner_green.exists():
-        logger.info("🎬 [Startup] assets/banner_alpha.mov not found. Automatically running banner preparation...")
-        try:
-            from scripts.prep_banner import prep_banner
-            prep_banner(input_banner=banner_green, output_alpha=banner_alpha, test_frame=False)
-            logger.info("✅ [Startup] assets/banner_alpha.mov created successfully!")
-        except Exception as e:
-            logger.error(f"❌ [Startup] Failed to auto-prepare banner: {e}")
-
-    # 3. Initialize Database
+    # 2. Initialize Database
     init_db()
     logger.info(f"🗄️ Database initialized at {PROJECT_ROOT / 'data' / 'state.db'}")
 
-    # 4. Initial local scan
+    # 3. Initial local scan
     scan_count = scan_input_local()
     if scan_count > 0:
         logger.info(f"📥 Initial local scan added {scan_count} videos to queue.")
 
-    # 5. Prepare task list
+    # 4. Launch FastAPI Studio Server IMMEDIATELY so healthcheck & Railway proxy respond in <1s
+    port = int(os.getenv("PORT", 8080))
+    logger.info(f"🌐 Launching Apple Studio & Control Center on http://0.0.0.0:{port} ...")
+    server_config = uvicorn.Config(
+        studio_app,
+        host="0.0.0.0",
+        port=port,
+        log_level="warning",
+        access_log=False,
+    )
+    server = uvicorn.Server(server_config)
+
+    # 5. Prepare task list (with async banner prep)
     tasks = [
+        asyncio.create_task(server.serve()),
+        asyncio.create_task(ensure_banner_prepared()),
         asyncio.create_task(render_worker_loop()),
         asyncio.create_task(publisher_worker_loop()),
         asyncio.create_task(local_scanner_loop()),
@@ -316,19 +332,6 @@ async def main():
         tasks.append(asyncio.create_task(start_collector_userbot()))
     else:
         logger.info("ℹ️ Telethon API keys not configured in .env. Skipping Telegram channel listener.")
-
-    # 8. FastAPI Studio Server
-    port = int(os.getenv("PORT", 8080))
-    logger.info(f"🌐 Launching Apple Studio & Control Center on http://0.0.0.0:{port} ...")
-    server_config = uvicorn.Config(
-        studio_app,
-        host="0.0.0.0",
-        port=port,
-        log_level="warning",
-        access_log=False,
-    )
-    server = uvicorn.Server(server_config)
-    tasks.append(asyncio.create_task(server.serve()))
 
     logger.info("✅ All Reels Factory services are running smoothly.")
 

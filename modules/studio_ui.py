@@ -63,8 +63,20 @@ class BasicAuthMiddleware(BaseHTTPMiddleware):
         if request.method == "OPTIONS":
             return await call_next(request)
 
+        # Allow HEAD requests without auth (used by load balancers and Railway health checks)
+        if request.method == "HEAD":
+            return Response(status_code=200)
+
         path = request.url.path
-        if path == "/health" or path.startswith("/public_media/"):
+        user_agent = request.headers.get("user-agent", "")
+
+        # Allow open access to healthcheck and public media
+        if (
+            path in ("/health", "/ping")
+            or path.startswith("/public_media/")
+            or "HealthCheck" in user_agent
+            or "Railway" in user_agent
+        ):
             return await call_next(request)
 
         expected_user = os.getenv("STUDIO_USER", "admin").strip()
