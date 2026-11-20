@@ -1,3 +1,5 @@
+import gc
+import os
 import random
 import subprocess
 from pathlib import Path
@@ -61,14 +63,14 @@ def ensure_mask(
     radius: int = 120,
 ) -> Path:
     """
-    Generates a smooth anti-aliased mask using 4x supersampling in Pillow.
+    Generates a smooth anti-aliased mask using 2x supersampling in Pillow (low RAM).
     Caches to mask_path if it already exists.
     """
     if mask_path.exists():
         return mask_path
 
     mask_path.parent.mkdir(parents=True, exist_ok=True)
-    scale = 4
+    scale = 2
     big = size * scale
     img = Image.new("L", (big, big), 0)
     draw = ImageDraw.Draw(img)
@@ -85,6 +87,7 @@ def ensure_mask(
 
     img = img.resize((size, size), Image.Resampling.LANCZOS)
     img.save(mask_path)
+    del img
     return mask_path
 
 
@@ -105,13 +108,12 @@ def ensure_circle_border(
         return border_path
 
     border_path.parent.mkdir(parents=True, exist_ok=True)
-    scale = 4
+    scale = 2
     big = size * scale
     img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     pad = 8 * scale
     stroke_w = border_px * scale
-    # Semi-transparent white
     stroke_color = (255, 255, 255, 200)
 
     if shape == "rounded_square":
@@ -130,6 +132,7 @@ def ensure_circle_border(
 
     img = img.resize((size, size), Image.Resampling.LANCZOS)
     img.save(border_path)
+    del img
     return border_path
 
 
@@ -152,7 +155,7 @@ def ensure_circle_shadow(
     draw = ImageDraw.Draw(img)
 
     x0 = pad
-    y0 = pad + 12  # subtle downward shadow offset
+    y0 = pad + 12
     x1 = x0 + size
     y1 = y0 + size
 
@@ -163,9 +166,9 @@ def ensure_circle_shadow(
     else:
         draw.ellipse([x0, y0, x1, y1], fill=shadow_color)
 
-    # Apply Gaussian blur
     img = img.filter(ImageFilter.GaussianBlur(radius=20))
     img.save(shadow_path)
+    del img
     return shadow_path
 
 
@@ -185,11 +188,9 @@ def crop_white_borders_if_needed(circle_path: Path, temp_dir: Optional[Path] = N
         return circle_path
 
     h, w = frame.shape[:2]
-    # If already square, nothing to crop
     if abs(w - h) < 5:
         return circle_path
 
-    # Check corners for solid white (>240 in BGR)
     corners = [
         frame[0:20, 0:20],
         frame[0:20, w - 20:w],
@@ -215,8 +216,10 @@ def crop_white_borders_if_needed(circle_path: Path, temp_dir: Optional[Path] = N
                 cropped_path = out_dir / f"cropped_{circle_path.name}"
                 cmd = [
                     get_ffmpeg_bin(), "-y",
+                    "-threads", "1",
                     "-i", str(circle_path),
                     "-vf", f"crop={side}:{side}:{x1}:{y1}",
+                    "-c:v", "libx264", "-preset", "veryfast", "-threads", "1",
                     "-c:a", "copy",
                     str(cropped_path),
                 ]
@@ -253,12 +256,11 @@ def render_reel(
     uniquify_enabled: bool = True,
 ) -> Path:
     """
-    Renders a finished Reel video using FFmpeg with advanced visual & audio parameters.
+    Renders a finished Reel video using FFmpeg optimized for low-RAM cloud containers (512 MB+).
     """
     circle_dur = get_duration(circle_path)
     bg_dur = get_duration(bg_path)
 
-    # Random jitter or deterministic parameters
     if uniquify_enabled:
         speed = random.uniform(0.985, 1.015)
         crop_x = random.randint(0, 40)
@@ -282,10 +284,8 @@ def render_reel(
     bg_start = random.uniform(0.0, max(0.0, bg_dur - 5.0)) if uniquify_enabled else 0.0
     circle_x = (1080 - circle_size) // 2 + circle_x_offset
 
-    # Check circle audio stream
     has_voice = has_audio_stream(circle_path)
 
-    # Masks and Overlays
     masks_dir = mask_path.parent
     ensure_mask(mask_path, shape=shape, size=circle_size, radius=corner_radius)
 
@@ -297,92 +297,108 @@ def render_reel(
     border_path = None
     if circle_border_px > 0:
         border_path = masks_dir / f"border_{shape}_{circle_size}_{corner_radius}_{circle_border_px}.png"
-        ensure_circle_border(border_path, shape=shape, size=circle_size, radius=corner_radius, border_px=circle_border_px)
+        ensure_circle_border(
+            border_path,
+            shape=shape,
+            size=circle_size,
+            radius=corner_radius,
+            border_px=circle_border_px,
+        )
 
-    # Build FFmpeg command inputs
+    # Free Pillow buffers before launching FFmpeg
+    gc.collect()
+
+    # Build FFmpeg inputs with strict single-threaded decoding per input
     inputs = [
-        "-stream_loop", "-1", "-ss", f"{bg_start:.2f}", "-i", str(bg_path),
-        "-i", str(circle_path),
-        "-loop", "1", "-i", str(mask_path),
-        "-stream_loop", "-1", "-i", str(banner_alpha_path),
-        "-stream_loop", "-1", "-i", str(music_path),
+        "-threads", "1", "-stream_loop", "-1", "-ss", f"{bg_start:.2f}", "-i", str(bg_path),
+        "-threads", "1", "-i", str(circle_path),
+        "-threads", "1", "-loop", "1", "-framerate", "30", "-i", str(mask_path),
+        "-threads", "1", "-stream_loop", "-1", "-i", str(banner_alpha_path),
+        "-threads", "1", "-stream_loop", "-1", "-i", str(music_path),
     ]
 
-    # Additional inputs indices
     shadow_input_idx = None
     border_input_idx = None
     next_idx = 5
 
+    # Static PNGs read once (no -loop 1) and repeated via overlay eof_action=repeat
     if shadow_path:
-        inputs.extend(["-loop", "1", "-i", str(shadow_path)])
+        inputs.extend(["-threads", "1", "-i", str(shadow_path)])
         shadow_input_idx = next_idx
         next_idx += 1
 
     if border_path:
-        inputs.extend(["-loop", "1", "-i", str(border_path)])
+        inputs.extend(["-threads", "1", "-i", str(border_path)])
         border_input_idx = next_idx
         next_idx += 1
 
-    # Filter chains
-    # 1. Background filter (dimming, blur, crop)
+    # 1. Background filter in lightweight yuv420p (saves ~2.7x RAM vs rgba)
     blur_filter = f",boxblur={bg_blur}:{bg_blur}" if bg_blur > 0 else ""
     bg_chain = (
         f"[0:v]scale=1120:1992:force_original_aspect_ratio=increase,"
         f"crop=1080:1920:{crop_x}:{crop_y}{blur_filter},"
         f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f},"
-        f"fps=30,format=rgba[bg];"
+        f"fps=30,format=yuv420p[bg];"
     )
 
-    # 2. Circle video filter
+    # 2. Circle video with alpha mask in yuva420p
     c_vid_chain = (
         f"[1:v]crop='min(iw,ih)':'min(iw,ih)',scale={circle_size}:{circle_size}:flags=lanczos,"
-        f"setpts={pts_mult:.5f}*PTS,fps=30,format=rgba[c_vid];"
+        f"setpts={pts_mult:.5f}*PTS,fps=30,format=yuva420p[c_vid];"
         f"[2:v]format=gray[mask];"
-        f"[c_vid][mask]alphamerge[c_raw];"
+        f"[c_vid][mask]alphamerge[circle];"
     )
 
-    # 3. Add border to circle if enabled
-    if border_input_idx is not None:
-        c_vid_chain += f"[{border_input_idx}:v]format=rgba[c_border];[c_raw][c_border]overlay=x=0:y=0[circle];"
-    else:
-        c_vid_chain += f"[c_raw]copy[circle];"
+    # 3. Composite shadow -> circle -> border directly onto yuv420p canvas
+    overlay_chain = ""
+    current_bg = "bg"
 
-    # 4. Composite onto background (with optional shadow)
     if shadow_input_idx is not None:
         shadow_x = circle_x - 60
         shadow_y = circle_y - 60
-        overlay_chain = (
-            f"[{shadow_input_idx}:v]format=rgba[c_shadow];"
-            f"[bg][c_shadow]overlay=x={shadow_x}:y={shadow_y}:shortest=1[bg_sh];"
-            f"[bg_sh][circle]overlay=x={circle_x}:y={circle_y}:shortest=1[bg_c];"
+        overlay_chain += (
+            f"[{shadow_input_idx}:v]format=yuva420p[c_shadow];"
+            f"[{current_bg}][c_shadow]overlay=x={shadow_x}:y={shadow_y}:eof_action=repeat:shortest=0[bg_sh];"
         )
-    else:
-        overlay_chain = f"[bg][circle]overlay=x={circle_x}:y={circle_y}:shortest=1[bg_c];"
+        current_bg = "bg_sh"
 
-    # 5. Banner overlay (scale, position Y)
-    banner_w = int(1080 * banner_scale)
+    overlay_chain += f"[{current_bg}][circle]overlay=x={circle_x}:y={circle_y}:shortest=1[bg_c];"
+    current_bg = "bg_c"
+
+    if border_input_idx is not None:
+        overlay_chain += (
+            f"[{border_input_idx}:v]format=yuva420p[c_border];"
+            f"[{current_bg}][c_border]overlay=x={circle_x}:y={circle_y}:eof_action=repeat:shortest=0[bg_cb];"
+        )
+        current_bg = "bg_cb"
+
+    # 4. Banner overlay
+    banner_w = max(2, (int(1080 * banner_scale) // 2) * 2)
     banner_x = (1080 - banner_w) // 2 + banner_x_offset
     if abs(banner_scale - 1.0) > 0.01:
-        banner_scale_filter = f"scale={banner_w}:-1,"
+        banner_scale_filter = f"scale={banner_w}:-2,"
     else:
         banner_scale_filter = ""
 
-    # End fade video
     if end_fade_video > 0.0:
         video_fade_filter = f",fade=t=out:st={max(0.5, target_dur - end_fade_video):.2f}:d={end_fade_video:.2f}"
     else:
         video_fade_filter = ""
 
     banner_chain = (
-        f"[3:v]{banner_scale_filter}fps=30,format=rgba[banner];"
-        f"[bg_c][banner]overlay=x={banner_x}:y={banner_y}:shortest=0"
+        f"[3:v]{banner_scale_filter}fps=30,format=yuva420p[banner];"
+        f"[{current_bg}][banner]overlay=x={banner_x}:y={banner_y}:shortest=0"
         f"{noise_filter}{video_fade_filter},format=yuv420p[vout]"
     )
 
     v_filter = f"{bg_chain}{c_vid_chain}{overlay_chain}{banner_chain}"
 
-    # 6. Audio filter (silence trim, dynamic ducking, fade)
-    silence_filter = "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-40dB," if trim_start_silence else ""
+    # 5. Audio filter
+    silence_filter = (
+        "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-40dB,"
+        if trim_start_silence
+        else ""
+    )
 
     if has_voice:
         a_filter = (
@@ -401,15 +417,26 @@ def render_reel(
 
     filter_complex = f"{v_filter};{a_filter}"
 
+    enc_threads = os.getenv("FFMPEG_THREADS", "1")
+    enc_preset = os.getenv("FFMPEG_PRESET", "veryfast")
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         get_ffmpeg_bin(), "-y",
+        "-filter_threads", "1",
+        "-filter_complex_threads", "1",
         *inputs,
         "-filter_complex", filter_complex,
         "-map", "[vout]", "-map", "[aout]",
         "-t", f"{target_dur:.2f}",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-r", "30", "-movflags", "+faststart",
+        "-c:v", "libx264",
+        "-preset", enc_preset,
+        "-crf", "21",
+        "-threads", enc_threads,
+        "-x264-params", f"rc-lookahead=10:ref=1:bframes=2:threads={enc_threads}:lookahead-threads=1",
+        "-pix_fmt", "yuv420p",
+        "-r", "30",
+        "-movflags", "+faststart",
         "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
         "-map_metadata", "-1",
         str(output_path),
