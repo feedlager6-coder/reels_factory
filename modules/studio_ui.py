@@ -590,7 +590,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0B0B0F">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Reels Factory — Apple Control Center</title>
   <style>
     :root {
@@ -844,6 +847,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       position: absolute;
       cursor: grab;
       user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      touch-action: none;
       box-sizing: border-box;
       overflow: hidden;
       display: flex;
@@ -861,12 +867,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       height: 100%;
       object-fit: cover;
       pointer-events: none;
+      -webkit-user-drag: none;
+      user-select: none;
     }
 
     .layer-banner {
       position: absolute;
       cursor: grab;
       user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      touch-action: none;
       pointer-events: auto;
       z-index: 30;
       left: 50%;
@@ -880,6 +891,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       height: auto;
       display: block;
       pointer-events: none;
+      -webkit-user-drag: none;
+      user-select: none;
     }
 
     /* Safe Zone Overlay */
@@ -1527,6 +1540,370 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .toast.show {
       transform: translateX(-50%) translateY(0);
     }
+
+    /* ========================================================= */
+    /* --- MOBILE OPTIMIZATION & RESPONSIVE DESIGN (APPLE HIG) --- */
+    /* ========================================================= */
+
+    button, input, select, .nav-tab, .seg-item, .acc-tab, .btn-secondary, .btn-center-reset, .mobile-tab-item {
+      touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    /* Mobile Bottom Tab Bar (hidden on desktop) */
+    .mobile-tab-bar {
+      display: none;
+    }
+
+    /* Tablet & Smartphone Breakpoint (<= 900px) */
+    @media (max-width: 900px) {
+      body {
+        padding-bottom: calc(72px + env(safe-area-inset-bottom, 12px));
+      }
+
+      header {
+        height: 54px;
+        padding: 0 16px;
+      }
+
+      .brand {
+        font-size: 15px;
+        gap: 8px;
+      }
+
+      .brand-badge {
+        font-size: 9px;
+        padding: 2px 6px;
+      }
+
+      /* Desktop switcher hidden on mobile */
+      .nav-tabs {
+        display: none !important;
+      }
+
+      .header-actions {
+        gap: 8px;
+      }
+
+      .status-indicator {
+        font-size: 11px;
+        padding: 4px 8px;
+      }
+
+      .btn-save-all {
+        padding: 6px 12px;
+        font-size: 12px;
+      }
+
+      /* iOS Style Bottom Tab Bar */
+      .mobile-tab-bar {
+        display: flex;
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        height: calc(56px + env(safe-area-inset-bottom, 10px));
+        padding-bottom: env(safe-area-inset-bottom, 10px);
+        background: rgba(18, 18, 22, 0.94);
+        backdrop-filter: blur(30px);
+        -webkit-backdrop-filter: blur(30px);
+        border-top: 1px solid var(--card-border);
+        z-index: 999;
+        justify-content: space-around;
+        align-items: center;
+      }
+
+      .mobile-tab-item {
+        flex: 1;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        background: transparent;
+        border: none;
+        color: var(--text-muted);
+        cursor: pointer;
+        transition: color 0.2s ease, transform 0.15s ease;
+      }
+
+      .mobile-tab-item:active {
+        transform: scale(0.92);
+      }
+
+      .mobile-tab-item.active {
+        color: var(--accent);
+      }
+
+      .mobile-tab-icon {
+        font-size: 19px;
+        line-height: 1;
+      }
+
+      .mobile-tab-label {
+        font-size: 11px;
+        font-weight: 500;
+        letter-spacing: -0.2px;
+      }
+
+      /* --- TAB 1: STUDIO LAYOUT ON MOBILE --- */
+      .studio-layout {
+        flex-direction: column;
+        height: auto;
+      }
+
+      .preview-col {
+        width: 100%;
+        border-right: none;
+        border-bottom: 1px solid var(--card-border);
+        padding: 20px 12px;
+        background: radial-gradient(circle at center, rgba(30, 30, 42, 0.6) 0%, rgba(11, 11, 15, 1) 85%);
+      }
+
+      .phone-bezel {
+        margin: 0 auto;
+        box-shadow: 0 16px 50px rgba(0, 0, 0, 0.8), 0 0 0 1.5px rgba(255, 255, 255, 0.1);
+      }
+
+      .preview-bar {
+        width: 100%;
+        max-width: 320px;
+        margin-top: 14px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        justify-content: center;
+      }
+
+      .preview-bar .btn-secondary,
+      .preview-bar .btn-render-action {
+        flex: 1 1 calc(50% - 6px);
+        min-height: 42px;
+        font-size: 12px;
+        padding: 8px 10px;
+        justify-content: center;
+        text-align: center;
+      }
+
+      .preview-bar .btn-render-action {
+        flex-basis: 100%;
+      }
+
+      .settings-col {
+        width: 100%;
+        padding: 20px 14px;
+        gap: 18px;
+        overflow-y: visible;
+      }
+
+      .section-card {
+        padding: 16px 14px;
+        border-radius: 16px;
+      }
+
+      .acc-selector-bar {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 10px;
+        padding-bottom: 12px;
+      }
+
+      .acc-tabs {
+        width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        padding-bottom: 4px;
+      }
+
+      .acc-tab {
+        flex-shrink: 0;
+        padding: 8px 16px;
+        font-size: 13px;
+        min-height: 38px;
+      }
+
+      .form-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+        padding: 12px 0;
+      }
+
+      .control-wrap {
+        width: 100%;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      input[type="range"] {
+        flex: 1;
+        width: auto;
+        height: 6px;
+      }
+
+      input[type="range"]::-webkit-slider-thumb {
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+      }
+
+      .value-pill {
+        min-width: 52px;
+        height: 30px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 12px;
+      }
+
+      .btn-center-reset {
+        padding: 6px 12px;
+        font-size: 12px;
+        min-height: 36px;
+      }
+
+      .segmented {
+        width: 100%;
+      }
+
+      .seg-item {
+        flex: 1;
+        text-align: center;
+        padding: 8px 10px;
+        font-size: 13px;
+        min-height: 40px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .bg-grid {
+        grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+        gap: 8px;
+      }
+
+      .dropzone {
+        padding: 18px 14px;
+        font-size: 13px;
+        min-height: 54px;
+      }
+
+      /* --- TAB 2: CONFIG LAYOUT ON MOBILE --- */
+      .config-layout {
+        padding: 18px 12px;
+        gap: 18px;
+      }
+
+      .config-grid {
+        grid-template-columns: 1fr;
+        gap: 16px;
+      }
+
+      .text-input {
+        font-size: 16px; /* Prevents iOS Safari auto-zoom */
+        padding: 12px 14px;
+        min-height: 44px;
+      }
+
+      .btn-toggle-eye {
+        min-width: 44px;
+        min-height: 44px;
+        font-size: 16px;
+      }
+
+      /* --- TAB 3: FARM LAYOUT ON MOBILE --- */
+      .farm-layout {
+        padding: 18px 12px;
+        gap: 18px;
+      }
+
+      .stats-bar {
+        grid-template-columns: repeat(2, 1fr);
+        gap: 10px;
+      }
+
+      .stat-card {
+        padding: 14px;
+        gap: 4px;
+      }
+
+      .stat-value {
+        font-size: 26px;
+      }
+
+      .farm-actions {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 14px;
+        padding: 16px 14px;
+      }
+
+      .farm-actions > div:last-child {
+        flex-direction: column;
+        width: 100%;
+        gap: 8px !important;
+      }
+
+      .farm-actions .btn-secondary {
+        width: 100%;
+        min-height: 44px;
+        justify-content: center;
+      }
+
+      .queue-table-wrap {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        border-radius: 14px;
+      }
+
+      table {
+        min-width: 650px;
+      }
+
+      th, td {
+        padding: 10px 12px;
+      }
+
+      .terminal-body {
+        height: 240px;
+        font-size: 11px;
+        padding: 12px;
+      }
+
+      /* Toast Notification on Mobile */
+      .toast {
+        bottom: calc(68px + env(safe-area-inset-bottom, 12px));
+        left: 16px;
+        right: 16px;
+        transform: translateY(100px);
+        width: auto;
+        max-width: calc(100% - 32px);
+        text-align: center;
+      }
+      .toast.show {
+        transform: translateY(0);
+      }
+    }
+
+    /* Ultra-Compact Smartphone Breakpoint (<= 360px) */
+    @media (max-width: 360px) {
+      .phone-bezel {
+        width: 290px;
+        height: 516px;
+        padding: 8px;
+        border-radius: 38px;
+      }
+      .phone-screen {
+        width: 274px;
+        height: 500px;
+        border-radius: 30px;
+      }
+      .stats-bar {
+        grid-template-columns: 1fr;
+      }
+    }
   </style>
 </head>
 <body>
@@ -1540,15 +1917,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- Apple 3-Tab Segmented Switcher -->
     <div class="nav-tabs">
-      <button class="nav-tab active" onclick="switchMainTab('studio', this)">
+      <button class="nav-tab active" data-tab="studio" onclick="switchMainTab('studio', this)">
         <span>🎨</span>
         <span>Студия дизайна</span>
       </button>
-      <button class="nav-tab" onclick="switchMainTab('config', this)">
+      <button class="nav-tab" data-tab="config" onclick="switchMainTab('config', this)">
         <span>⚙️</span>
         <span>Аккаунты и API</span>
       </button>
-      <button class="nav-tab" onclick="switchMainTab('farm', this)">
+      <button class="nav-tab" data-tab="farm" onclick="switchMainTab('farm', this)">
         <span>📊</span>
         <span>Очередь и ферма</span>
       </button>
@@ -2183,6 +2560,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <!-- Toast Notification -->
   <div class="toast" id="toast">Настройки сохранены</div>
 
+  <!-- iOS-Style Mobile Bottom Tab Bar -->
+  <nav class="mobile-tab-bar" id="mobileTabBar">
+    <button class="mobile-tab-item active" data-tab="studio" onclick="switchMainTab('studio', this)">
+      <span class="mobile-tab-icon">🎨</span>
+      <span class="mobile-tab-label">Студия</span>
+    </button>
+    <button class="mobile-tab-item" data-tab="config" onclick="switchMainTab('config', this)">
+      <span class="mobile-tab-icon">⚙️</span>
+      <span class="mobile-tab-label">Настройки</span>
+    </button>
+    <button class="mobile-tab-item" data-tab="farm" onclick="switchMainTab('farm', this)">
+      <span class="mobile-tab-icon">📊</span>
+      <span class="mobile-tab-label">Ферма</span>
+    </button>
+  </nav>
+
   <!-- JavaScript Application Logic -->
   <script>
     let config = {};
@@ -2192,14 +2585,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const scale = 300 / 1080; // Exactly 0.27777... canvas coordinate ratio
     let pollTimer = null;
 
-    // --- Tab Switching ---
-    function switchMainTab(tabId, btn) {
+    // --- Tab Switching (Synchronized between Desktop Header & Mobile Bottom Bar) ---
+    function switchMainTab(tabId, clickedEl) {
       activeTab = tabId;
-      document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
-      btn.classList.add("active");
 
+      // Sync Desktop tabs
+      document.querySelectorAll(".nav-tab").forEach(t => {
+        if (t.getAttribute("data-tab") === tabId) {
+          t.classList.add("active");
+        } else {
+          t.classList.remove("active");
+        }
+      });
+
+      // Sync Mobile bottom tabs
+      document.querySelectorAll(".mobile-tab-item").forEach(t => {
+        if (t.getAttribute("data-tab") === tabId) {
+          t.classList.add("active");
+        } else {
+          t.classList.remove("active");
+        }
+      });
+
+      // Switch active tab page
       document.querySelectorAll(".tab-page").forEach(p => p.classList.remove("active"));
-      document.getElementById(`tab-${tabId}`).classList.add("active");
+      const targetPage = document.getElementById(`tab-${tabId}`);
+      if (targetPage) targetPage.classList.add("active");
+
+      // Smooth scroll to top when changing tabs
+      window.scrollTo({ top: 0, behavior: "smooth" });
 
       if (tabId === "farm") {
         refreshFarmData();
@@ -2502,23 +2916,39 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function make2DDraggable(element, type, onDrag, onEnd) {
-      let startMouseX = 0;
-      let startMouseY = 0;
+      let startX = 0;
+      let startY = 0;
       let initialOffsetX = 0;
       let initialOffsetY = 0;
+      let isDragging = false;
+      let activePointerId = null;
 
-      element.addEventListener("mousedown", (e) => {
+      function onPointerStart(e) {
+        // Only accept primary mouse click or touch
+        if (e.pointerType === "mouse" && e.button !== 0) return;
         e.preventDefault();
-        startMouseX = e.clientX;
-        startMouseY = e.clientY;
+        e.stopPropagation();
+
+        isDragging = true;
+        activePointerId = e.pointerId;
+        if (element.setPointerCapture) {
+          try { element.setPointerCapture(e.pointerId); } catch (_) {}
+        }
+
+        startX = e.clientX;
+        startY = e.clientY;
 
         const p = config.accounts[currentAccount] || {};
         initialOffsetX = (type === "circle" ? (p.circle_x_offset ?? 0) : (p.banner_x_offset ?? 0)) * scale;
         initialOffsetY = (type === "circle" ? (p.circle_y ?? 680) : (p.banner_y ?? 0)) * scale;
 
-        function onMouseMove(moveEvent) {
-          const dx = moveEvent.clientX - startMouseX;
-          const dy = moveEvent.clientY - startMouseY;
+        function onPointerMove(moveEvent) {
+          if (!isDragging) return;
+          if (activePointerId !== null && moveEvent.pointerId !== activePointerId) return;
+          moveEvent.preventDefault();
+
+          const dx = moveEvent.clientX - startX;
+          const dy = moveEvent.clientY - startY;
 
           let targetX = initialOffsetX + dx;
           let targetY = initialOffsetY + dy;
@@ -2529,20 +2959,80 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (Math.abs(targetX) <= snapThreshold) {
             targetX = 0;
             isSnapped = true;
+            // Subtle mobile haptic feedback on snap
+            if (window.navigator && window.navigator.vibrate) {
+              try { window.navigator.vibrate(10); } catch (_) {}
+            }
           }
 
           onDrag(targetX, targetY, isSnapped);
         }
 
-        function onMouseUp() {
-          window.removeEventListener("mousemove", onMouseMove);
-          window.removeEventListener("mouseup", onMouseUp);
+        function onPointerEnd(endEvent) {
+          if (activePointerId !== null && endEvent.pointerId !== activePointerId) return;
+          isDragging = false;
+          window.removeEventListener("pointermove", onPointerMove);
+          window.removeEventListener("pointerup", onPointerEnd);
+          window.removeEventListener("pointercancel", onPointerEnd);
+
+          if (element.releasePointerCapture && activePointerId !== null) {
+            try { element.releasePointerCapture(activePointerId); } catch (_) {}
+          }
+          activePointerId = null;
           onEnd();
         }
 
-        window.addEventListener("mousemove", onMouseMove);
-        window.addEventListener("mouseup", onMouseUp);
-      });
+        window.addEventListener("pointermove", onPointerMove, { passive: false });
+        window.addEventListener("pointerup", onPointerEnd);
+        window.addEventListener("pointercancel", onPointerEnd);
+      }
+
+      element.addEventListener("pointerdown", onPointerStart);
+
+      // Mobile Touch Fallback for devices without PointerEvent capture
+      element.addEventListener("touchstart", (e) => {
+        if (window.PointerEvent) return; // handled by pointerdown
+        const touch = e.touches[0];
+        if (!touch) return;
+        e.preventDefault();
+
+        startX = touch.clientX;
+        startY = touch.clientY;
+
+        const p = config.accounts[currentAccount] || {};
+        initialOffsetX = (type === "circle" ? (p.circle_x_offset ?? 0) : (p.banner_x_offset ?? 0)) * scale;
+        initialOffsetY = (type === "circle" ? (p.circle_y ?? 680) : (p.banner_y ?? 0)) * scale;
+
+        function onTouchMove(moveEvent) {
+          const t = moveEvent.touches[0];
+          if (!t) return;
+          moveEvent.preventDefault();
+
+          const dx = t.clientX - startX;
+          const dy = t.clientY - startY;
+
+          let targetX = initialOffsetX + dx;
+          let targetY = initialOffsetY + dy;
+
+          let isSnapped = false;
+          const snapThreshold = 12 * scale;
+          if (Math.abs(targetX) <= snapThreshold) {
+            targetX = 0;
+            isSnapped = true;
+          }
+
+          onDrag(targetX, targetY, isSnapped);
+        }
+
+        function onTouchEnd() {
+          window.removeEventListener("touchmove", onTouchMove);
+          window.removeEventListener("touchend", onTouchEnd);
+          onEnd();
+        }
+
+        window.addEventListener("touchmove", onTouchMove, { passive: false });
+        window.addEventListener("touchend", onTouchEnd);
+      }, { passive: false });
     }
 
     // --- Backgrounds Management ---
