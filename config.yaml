@@ -62,7 +62,7 @@ default_captions:
 - Каждый день новый контент — подпишись! ✨
 paths:
   banner_raw: assets/banner_green.mp4
-  banner_alpha: assets/banner_alpha.mov
+  banner_alpha: data/banner_alpha.mov
   music_dir: assets/music
   masks_dir: assets/masks
   input_local: data/input_local

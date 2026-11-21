@@ -2,13 +2,16 @@ import gc
 import os
 import random
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional, Tuple
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-from modules.config import get_ffmpeg_bin, get_ffprobe_bin
+from modules.config import get_ffmpeg_bin, get_ffprobe_bin, get_logger
+
+logger = get_logger("renderer")
 
 
 def get_duration(file_path: Path) -> float:
@@ -233,9 +236,9 @@ def render_reel(
     circle_path: Path,
     bg_path: Path,
     banner_alpha_path: Path,
-    music_path: Path,
-    output_path: Path,
-    mask_path: Path,
+    music_path: Optional[Path] = None,
+    output_path: Optional[Path] = None,
+    mask_path: Optional[Path] = None,
     banner_y: int = 140,
     banner_scale: float = 1.0,
     banner_x_offset: int = 0,
@@ -257,7 +260,12 @@ def render_reel(
 ) -> Path:
     """
     Renders a finished Reel video using FFmpeg optimized for low-RAM cloud containers (512 MB+).
+    Supports running with or without background music.
     """
+    if output_path is None:
+        output_path = Path("data/rendered") / f"reel_{int(time.time())}.mp4"
+    if mask_path is None:
+        mask_path = Path("assets/masks") / f"mask_{shape}_{circle_size}_{corner_radius}.png"
     circle_dur = get_duration(circle_path)
     bg_dur = get_duration(bg_path)
 
@@ -314,12 +322,18 @@ def render_reel(
         "-threads", "1", "-i", str(circle_path),
         "-threads", "1", "-loop", "1", "-framerate", "30", "-i", str(mask_path),
         "-threads", "1", "-stream_loop", "-1", "-i", str(banner_alpha_path),
-        "-threads", "1", "-stream_loop", "-1", "-i", str(music_path),
     ]
+
+    use_music = music_path is not None and Path(music_path).exists() and music_volume > 0.0
+    music_input_idx = None
+    next_idx = 4
+    if use_music:
+        inputs.extend(["-threads", "1", "-stream_loop", "-1", "-i", str(music_path)])
+        music_input_idx = 4
+        next_idx = 5
 
     shadow_input_idx = None
     border_input_idx = None
-    next_idx = 5
 
     # Static PNGs read once (no -loop 1) and repeated via overlay eof_action=repeat
     if shadow_path:
@@ -400,20 +414,34 @@ def render_reel(
         else ""
     )
 
-    if has_voice:
-        a_filter = (
-            f"[1:a]{silence_filter}atempo={speed:.5f},aformat=sample_rates=48000:channel_layouts=stereo,"
-            f"dynaudnorm=f=150:g=15,asplit=2[voice_out][voice_sc];"
-            f"[4:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[mus_low];"
-            f"[mus_low][voice_sc]sidechaincompress=threshold=0.02:ratio={ducking_strength}:attack=20:release=250[mus_ducked];"
-            f"[voice_out][mus_ducked]amix=inputs=2:duration=first:dropout_transition=2,"
-            f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
-        )
+    if use_music:
+        if has_voice:
+            a_filter = (
+                f"[1:a]{silence_filter}atempo={speed:.5f},aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"dynaudnorm=f=150:g=15,asplit=2[voice_out][voice_sc];"
+                f"[{music_input_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[mus_low];"
+                f"[mus_low][voice_sc]sidechaincompress=threshold=0.02:ratio={ducking_strength}:attack=20:release=250[mus_ducked];"
+                f"[voice_out][mus_ducked]amix=inputs=2:duration=first:dropout_transition=2,"
+                f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
+            )
+        else:
+            a_filter = (
+                f"[{music_input_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f},"
+                f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
+            )
     else:
-        a_filter = (
-            f"[4:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f},"
-            f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
-        )
+        # Music disabled (volume <= 0 or file missing)
+        if has_voice:
+            a_filter = (
+                f"[1:a]{silence_filter}atempo={speed:.5f},aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"dynaudnorm=f=150:g=15,"
+                f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
+            )
+        else:
+            # Fallback for silent video without voice and without music
+            a_filter = (
+                f"anullsrc=r=48000:cl=stereo,atrim=end={target_dur:.2f}[aout]"
+            )
 
     filter_complex = f"{v_filter};{a_filter}"
 
@@ -442,5 +470,11 @@ def render_reel(
         str(output_path),
     ]
 
-    subprocess.run(cmd, check=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        err_lines = proc.stderr.strip().splitlines()[-15:]
+        err_summary = "\n".join(err_lines)
+        logger.error(f"FFmpeg rendering failed with exit code {proc.returncode}:\n{err_summary}")
+        raise RuntimeError(f"FFmpeg failed (code {proc.returncode}):\n{err_summary}")
+
     return output_path

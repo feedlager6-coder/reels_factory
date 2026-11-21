@@ -10,8 +10,34 @@ from dotenv import load_dotenv
 # Root directory of the reels_factory project
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# Load environment variables
-load_dotenv(PROJECT_ROOT / ".env")
+
+def ensure_data_dirs():
+    """Ensures all required persistent directories inside data/ and assets/ exist."""
+    dirs = [
+        PROJECT_ROOT / "data" / "raw",
+        PROJECT_ROOT / "data" / "rendered",
+        PROJECT_ROOT / "data" / "input_local",
+        PROJECT_ROOT / "data" / "logs",
+        PROJECT_ROOT / "data" / "uploads" / "backgrounds",
+        PROJECT_ROOT / "data" / "uploads" / "music",
+        PROJECT_ROOT / "assets" / "masks",
+        PROJECT_ROOT / "assets" / "samples",
+    ]
+    for d in dirs:
+        d.mkdir(parents=True, exist_ok=True)
+
+
+# Ensure directories exist on module import
+ensure_data_dirs()
+
+# Load environment variables: data/.env first (Volume secrets), then root .env,
+# with override=False so system/Railway environment variables take top precedence.
+data_env = PROJECT_ROOT / "data" / ".env"
+root_env = PROJECT_ROOT / ".env"
+if data_env.exists():
+    load_dotenv(data_env, override=False)
+if root_env.exists():
+    load_dotenv(root_env, override=False)
 
 
 def get_logger(name: str = "reels_factory") -> logging.Logger:
@@ -107,18 +133,82 @@ def get_ffprobe_bin() -> str:
     raise FileNotFoundError("FFprobe binary not found in ./bin, PATH, or WinGet links.")
 
 
+def _deep_merge_missing_keys(target: Dict[str, Any], source: Dict[str, Any]) -> bool:
+    """Recursively adds keys from source into target ONLY if missing in target. Returns True if changed."""
+    changed = False
+    for k, v in source.items():
+        if k not in target:
+            target[k] = v
+            changed = True
+        elif isinstance(v, dict) and isinstance(target.get(k), dict):
+            if _deep_merge_missing_keys(target[k], v):
+                changed = True
+    return changed
+
+
+def get_config_path() -> Path:
+    """
+    Returns the active configuration file path: data/config.yaml (on persistent Volume).
+    If data/config.yaml does not exist, copies root config.yaml.
+    If it exists, merges missing base keys from root config.yaml without overwriting user settings.
+    """
+    ensure_data_dirs()
+    active_cfg = PROJECT_ROOT / "data" / "config.yaml"
+    root_cfg = PROJECT_ROOT / "config.yaml"
+
+    if not active_cfg.exists():
+        if root_cfg.exists():
+            shutil.copy2(root_cfg, active_cfg)
+        else:
+            with open(active_cfg, "w", encoding="utf-8") as f:
+                yaml.safe_dump({}, f)
+    else:
+        # Merge missing keys from root_cfg into active_cfg if root_cfg exists
+        if root_cfg.exists():
+            try:
+                with open(active_cfg, "r", encoding="utf-8") as f:
+                    user_cfg = yaml.safe_load(f) or {}
+                with open(root_cfg, "r", encoding="utf-8") as f:
+                    base_cfg = yaml.safe_load(f) or {}
+
+                if _deep_merge_missing_keys(user_cfg, base_cfg):
+                    with open(active_cfg, "w", encoding="utf-8") as f:
+                        yaml.safe_dump(user_cfg, f, allow_unicode=True, sort_keys=False)
+            except Exception as e:
+                logging.getLogger("reels_factory").warning(f"Config merge warning: {e}")
+
+    return active_cfg
+
+
 def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Loads config.yaml and resolves path strings to Path objects."""
+    """Loads configuration dictionary from data/config.yaml (or specified path)."""
     if config_path is None:
-        config_path = PROJECT_ROOT / "config.yaml"
+        config_path = get_config_path()
 
     if not config_path.exists():
-        raise FileNotFoundError(f"Configuration file not found: {config_path}")
+        # Fallback to root config if data/config.yaml somehow still doesn't exist
+        root_cfg = PROJECT_ROOT / "config.yaml"
+        if root_cfg.exists():
+            config_path = root_cfg
+        else:
+            raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
     with open(config_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f) or {}
 
     return config
+
+
+def save_config(config: Dict[str, Any], config_path: Optional[Path] = None) -> Path:
+    """Saves updated configuration dictionary to data/config.yaml (or specified path)."""
+    if config_path is None:
+        config_path = get_config_path()
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(config_path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(config, f, allow_unicode=True, sort_keys=False)
+
+    return config_path
 
 
 def get_env_var(key: str, default: Optional[str] = None, required: bool = False) -> str:

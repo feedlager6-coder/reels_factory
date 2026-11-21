@@ -24,7 +24,15 @@ from starlette.responses import Response
 # Project paths
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-from modules.config import get_ffmpeg_bin, get_ffprobe_bin, get_logger, load_config
+from modules.config import (
+    ensure_data_dirs,
+    get_config_path,
+    get_ffmpeg_bin,
+    get_ffprobe_bin,
+    get_logger,
+    load_config,
+    save_config,
+)
 from modules.database import (
     delete_video,
     get_account_state,
@@ -41,6 +49,61 @@ from modules.reviewer import review_video
 from modules.storage_r2 import is_r2_configured, test_r2_connection
 
 logger = get_logger("studio_ui")
+ensure_data_dirs()
+
+
+def get_test_circle_path() -> Path:
+    """
+    Returns path to a test circle video.
+    Checks data/input_local/ first. If empty, falls back to assets/samples/test_circle.mp4,
+    copying it to data/input_local/test_circle.mp4 so it persists on Railway Volume.
+    """
+    input_local = PROJECT_ROOT / "data" / "input_local"
+    input_local.mkdir(parents=True, exist_ok=True)
+
+    local_test = input_local / "test_circle.mp4"
+    if local_test.exists():
+        return local_test
+
+    local_files = list(input_local.glob("*.mp4")) + list(input_local.glob("*.mov"))
+    if local_files:
+        return local_files[0]
+
+    sample_file = PROJECT_ROOT / "assets" / "samples" / "test_circle.mp4"
+    if sample_file.exists():
+        try:
+            shutil.copy2(sample_file, local_test)
+            return local_test
+        except Exception:
+            return sample_file
+
+    raw_files = list((PROJECT_ROOT / "data" / "raw").glob("*.mp4"))
+    if raw_files:
+        return raw_files[0]
+
+    return local_test
+
+
+def cleanup_old_test_renders(rendered_dir: Path, keep_count: int = 3) -> None:
+    """
+    Keeps only the latest keep_count test_reel_*.mp4 files to protect Railway 500 MB volume limit.
+    """
+    try:
+        if not rendered_dir.exists():
+            return
+        test_renders = sorted(
+            rendered_dir.glob("test_reel_*.mp4"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old_file in test_renders[keep_count:]:
+            try:
+                old_file.unlink()
+            except Exception as e:
+                logger.warning(f"Failed to delete old test render {old_file}: {e}")
+    except Exception as e:
+        logger.warning(f"Error during cleanup_old_test_renders: {e}")
+
 
 # Token registry for direct media serving (/public_media/{token}.mp4)
 PUBLIC_MEDIA_TOKENS: Dict[str, Path] = {}
@@ -128,8 +191,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-CONFIG_PATH = PROJECT_ROOT / "config.yaml"
-ENV_PATH = PROJECT_ROOT / ".env"
+CONFIG_PATH = get_config_path()
+ENV_PATH = PROJECT_ROOT / "data" / ".env"
 CACHE_DIR = PROJECT_ROOT / "data" / "studio_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -195,31 +258,31 @@ def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool =
 
 @app.get("/api/config")
 def api_get_config():
-    return load_config(CONFIG_PATH)
+    return load_config()
 
 
 @app.post("/api/config")
 async def api_save_config(config_data: Dict[str, Any]):
     try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            yaml.safe_dump(config_data, f, allow_unicode=True, sort_keys=False)
-        return {"status": "ok", "message": "Настройки успешно сохранены в config.yaml"}
+        save_config(config_data, get_config_path())
+        return {"status": "ok", "message": "Настройки успешно сохранены в data/config.yaml"}
     except Exception as e:
-        logger.error(f"Error saving config.yaml: {e}")
+        logger.error(f"Error saving data/config.yaml: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/env")
 def api_get_env():
-    """Reads environment variables from .env file and falls back to os.environ for known keys."""
+    """Reads environment variables from data/.env and .env and falls back to os.environ for known keys."""
     env_vars = {}
-    if ENV_PATH.exists():
-        with open(ENV_PATH, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    env_vars[k.strip()] = v.strip().strip("'\"")
+    for p in (PROJECT_ROOT / ".env", ENV_PATH):
+        if p.exists():
+            with open(p, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        env_vars[k.strip()] = v.strip().strip("'\"")
 
     # Fallback to system environment variables (e.g. injected by Railway / Docker)
     known_keys = [
@@ -239,12 +302,13 @@ def api_get_env():
 
 @app.post("/api/env")
 async def api_save_env(data: Dict[str, Any]):
-    """Saves updated environment variables to .env file and updates os.environ."""
+    """Saves updated environment variables to data/.env file and updates os.environ."""
     try:
         incoming = data.get("env", {})
         existing_lines = []
-        if ENV_PATH.exists():
-            with open(ENV_PATH, "r", encoding="utf-8") as f:
+        source_env = ENV_PATH if ENV_PATH.exists() else (PROJECT_ROOT / ".env")
+        if source_env.exists():
+            with open(source_env, "r", encoding="utf-8") as f:
                 existing_lines = f.readlines()
 
         written_keys = set()
@@ -269,12 +333,14 @@ async def api_save_env(data: Dict[str, Any]):
                 new_lines.append(f"{k}={v}\n")
                 os.environ[k] = str(v)
 
+        ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(ENV_PATH, "w", encoding="utf-8") as f:
             f.writelines(new_lines)
 
-        return {"status": "ok", "message": "Секреты успешно сохранены в .env"}
+        return {"status": "ok", "message": "Секреты успешно сохранены в data/.env"}
     except Exception as e:
-        logger.error(f"Error saving .env: {e}")
+        logger.error(f"Error saving data/.env: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -415,32 +481,33 @@ def api_set_autopilot(data: Dict[str, Any]):
 
 @app.get("/api/assets/backgrounds/{account}")
 def api_get_backgrounds(account: str):
-    cfg = load_config(CONFIG_PATH)
-    acc_cfg = cfg.get("accounts", {}).get(account, {})
-    bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{account}")
-    bg_dir = PROJECT_ROOT / bg_dir_rel
-    bg_dir.mkdir(parents=True, exist_ok=True)
-
+    dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account,
+        PROJECT_ROOT / "assets" / "backgrounds" / account,
+    ]
+    seen = set()
     files = []
-    for ext in ("*.mp4", "*.mov"):
-        for p in bg_dir.glob(ext):
-            files.append({
-                "name": p.name,
-                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
-                "url": f"/api/preview/background/{account}/{p.name}",
-            })
+    for d in dirs:
+        if not d.exists():
+            continue
+        for ext in ("*.mp4", "*.mov"):
+            for p in d.glob(ext):
+                if p.name not in seen:
+                    seen.add(p.name)
+                    files.append({
+                        "name": p.name,
+                        "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                        "url": f"/api/preview/background/{account}/{p.name}",
+                    })
     return {"backgrounds": files}
 
 
 @app.post("/api/assets/backgrounds/{account}/upload")
 async def api_upload_background(account: str, file: UploadFile = File(...)):
-    cfg = load_config(CONFIG_PATH)
-    acc_cfg = cfg.get("accounts", {}).get(account, {})
-    bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{account}")
-    bg_dir = PROJECT_ROOT / bg_dir_rel
-    bg_dir.mkdir(parents=True, exist_ok=True)
+    upload_dir = PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account
+    upload_dir.mkdir(parents=True, exist_ok=True)
 
-    target_path = bg_dir / file.filename
+    target_path = upload_dir / file.filename
     with open(target_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
@@ -449,41 +516,50 @@ async def api_upload_background(account: str, file: UploadFile = File(...)):
 
 @app.delete("/api/assets/backgrounds/{account}/{filename}")
 def api_delete_background(account: str, filename: str):
-    cfg = load_config(CONFIG_PATH)
-    acc_cfg = cfg.get("accounts", {}).get(account, {})
-    bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{account}")
-    target_path = PROJECT_ROOT / bg_dir_rel / filename
-
-    if target_path.exists():
-        target_path.unlink()
+    dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account,
+        PROJECT_ROOT / "assets" / "backgrounds" / account,
+    ]
+    deleted = False
+    for d in dirs:
+        p = d / filename
+        if p.exists():
+            p.unlink()
+            deleted = True
+    if deleted:
         return {"status": "ok"}
     raise HTTPException(status_code=404, detail="File not found")
 
 
 @app.get("/api/assets/music")
 def api_get_music():
-    cfg = load_config(CONFIG_PATH)
-    music_dir = PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music")
-    music_dir.mkdir(parents=True, exist_ok=True)
-
+    dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "music",
+        PROJECT_ROOT / "assets" / "music",
+    ]
+    seen = set()
     tracks = []
-    for ext in ("*.mp3", "*.wav"):
-        for p in music_dir.glob(ext):
-            tracks.append({
-                "name": p.name,
-                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
-                "url": f"/api/preview/music/{p.name}",
-            })
+    for d in dirs:
+        if not d.exists():
+            continue
+        for ext in ("*.mp3", "*.wav"):
+            for p in d.glob(ext):
+                if p.name not in seen:
+                    seen.add(p.name)
+                    tracks.append({
+                        "name": p.name,
+                        "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                        "url": f"/api/preview/music/{p.name}",
+                    })
     return {"tracks": tracks}
 
 
 @app.post("/api/assets/music/upload")
 async def api_upload_music(file: UploadFile = File(...)):
-    cfg = load_config(CONFIG_PATH)
-    music_dir = PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music")
-    music_dir.mkdir(parents=True, exist_ok=True)
+    upload_dir = PROJECT_ROOT / "data" / "uploads" / "music"
+    upload_dir.mkdir(parents=True, exist_ok=True)
 
-    target_path = music_dir / file.filename
+    target_path = upload_dir / file.filename
     with open(target_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
@@ -492,34 +568,41 @@ async def api_upload_music(file: UploadFile = File(...)):
 
 @app.delete("/api/assets/music/{filename}")
 def api_delete_music(filename: str):
-    cfg = load_config(CONFIG_PATH)
-    music_dir = PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music")
-    target_path = music_dir / filename
-    if target_path.exists():
-        target_path.unlink()
+    dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "music",
+        PROJECT_ROOT / "assets" / "music",
+    ]
+    deleted = False
+    for d in dirs:
+        p = d / filename
+        if p.exists():
+            p.unlink()
+            deleted = True
+    if deleted:
         return {"status": "ok"}
     raise HTTPException(status_code=404, detail="File not found")
 
 
 @app.get("/api/preview/circle-frame")
 def api_preview_circle_frame():
-    cfg = load_config(CONFIG_PATH)
-    circle_dir = PROJECT_ROOT / cfg.get("paths", {}).get("input_local", "data/input_local")
-    circles = list(circle_dir.glob("*.mp4")) + list(circle_dir.glob("*.mov"))
-    if not circles:
-        raw_dir = PROJECT_ROOT / "data" / "raw"
-        circles = list(raw_dir.glob("*.mp4")) + list(raw_dir.glob("*.mov"))
-        if not circles:
-            raise HTTPException(status_code=404, detail="No circle video found")
-    circle_path = circles[0]
+    circle_path = get_test_circle_path()
+    if not circle_path.exists():
+        raise HTTPException(status_code=404, detail="No circle video found")
     frame = get_cached_frame(circle_path, timestamp=1.5, is_alpha=False)
     return FileResponse(frame, media_type="image/jpeg")
 
 
 @app.get("/api/preview/banner-frame")
 def api_preview_banner_frame(timestamp: float = Query(2.0)):
-    cfg = load_config(CONFIG_PATH)
-    banner_alpha = PROJECT_ROOT / cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
+    cfg = load_config()
+    banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
+    if not banner_alpha.exists():
+        banner_alpha_cfg = PROJECT_ROOT / cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
+        if banner_alpha_cfg.exists():
+            banner_alpha = banner_alpha_cfg
+        else:
+            banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+
     if not banner_alpha.exists():
         preview_png = PROJECT_ROOT / "data" / "banner_test_preview.png"
         if preview_png.exists():
@@ -532,33 +615,41 @@ def api_preview_banner_frame(timestamp: float = Query(2.0)):
 
 @app.get("/api/preview/background/{account}/{filename}")
 def api_preview_background(account: str, filename: str):
-    cfg = load_config(CONFIG_PATH)
-    acc_cfg = cfg.get("accounts", {}).get(account, {})
-    bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{account}")
-    bg_path = PROJECT_ROOT / bg_dir_rel / filename
-    if not bg_path.exists():
-        raise HTTPException(status_code=404, detail="Background file not found")
-    frame = get_cached_frame(bg_path, timestamp=2.0, is_alpha=False)
-    return FileResponse(frame, media_type="image/jpeg")
+    dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account,
+        PROJECT_ROOT / "assets" / "backgrounds" / account,
+    ]
+    for d in dirs:
+        bg_path = d / filename
+        if bg_path.exists():
+            frame = get_cached_frame(bg_path, timestamp=2.0, is_alpha=False)
+            return FileResponse(frame, media_type="image/jpeg")
+    raise HTTPException(status_code=404, detail="Background file not found")
 
 
 @app.get("/api/preview/music/{filename}")
 def api_stream_music(filename: str):
-    cfg = load_config(CONFIG_PATH)
-    music_dir = PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music")
-    music_path = music_dir / filename
-    if not music_path.exists():
-        raise HTTPException(status_code=404, detail="Music file not found")
-    return FileResponse(music_path, media_type="audio/mpeg")
+    dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "music",
+        PROJECT_ROOT / "assets" / "music",
+    ]
+    for d in dirs:
+        p = d / filename
+        if p.exists():
+            return FileResponse(p, media_type="audio/mpeg")
+    raise HTTPException(status_code=404, detail="Music file not found")
 
 
 @app.get("/api/video/rendered/{filename}")
-def api_get_rendered_video(filename: str):
+def api_get_rendered_video(filename: str, download: int = Query(0)):
     rendered_dir = PROJECT_ROOT / "data" / "rendered"
     v_path = rendered_dir / filename
     if not v_path.exists():
         raise HTTPException(status_code=404, detail="Rendered video not found")
-    return FileResponse(v_path, media_type="video/mp4")
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return FileResponse(v_path, media_type="video/mp4", headers=headers)
 
 
 @app.post("/api/render-preview")
@@ -566,6 +657,7 @@ async def api_render_preview(account: str = Query("acc1")):
     """Executes a real test render with the current configuration of the account profile."""
     from scripts.test_render import run_test_render
     try:
+        cleanup_old_test_renders(PROJECT_ROOT / "data" / "rendered", keep_count=3)
         loop = asyncio.get_event_loop()
         rendered_path = await loop.run_in_executor(None, run_test_render, account)
         if not rendered_path or not rendered_path.exists():
@@ -573,6 +665,7 @@ async def api_render_preview(account: str = Query("acc1")):
 
         # QA check
         qa = review_video(rendered_path)
+        cleanup_old_test_renders(PROJECT_ROOT / "data" / "rendered", keep_count=3)
         return {
             "status": "ok",
             "video_url": f"/api/video/rendered/{rendered_path.name}",
@@ -2004,6 +2097,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="btn-secondary" id="exitVideoBtn" style="display: none;" onclick="exitVideoPreview()">
             <span>✕ Редактор</span>
           </button>
+          <a id="downloadVideoBtn" class="btn-secondary" style="display: none; text-decoration: none; justify-content: center; align-items: center; background: rgba(48, 209, 88, 0.15); border-color: rgba(48, 209, 88, 0.4); color: #30D158;" href="#" download="reel_preview.mp4">
+            <span>⬇️ Скачать MP4</span>
+          </a>
           <button class="btn-render-action" onclick="triggerRenderPreview()">
             <span>▶️ Рендер MP4</span>
           </button>
@@ -3114,6 +3210,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           player.src = data.video_url;
           player.style.display = "block";
           exitBtn.style.display = "inline-flex";
+          const dlBtn = document.getElementById("downloadVideoBtn");
+          if (dlBtn) {
+            dlBtn.href = data.video_url + (data.video_url.includes("?") ? "&" : "?") + "download=1";
+            dlBtn.style.display = "inline-flex";
+          }
           player.play();
           showToast("Рендер готов! Воспроизведение...");
         } else {
@@ -3131,6 +3232,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       player.pause();
       player.style.display = "none";
       document.getElementById("exitVideoBtn").style.display = "none";
+      const dlBtn = document.getElementById("downloadVideoBtn");
+      if (dlBtn) dlBtn.style.display = "none";
     }
 
     // --- Settings Saving ---

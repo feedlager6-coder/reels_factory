@@ -263,7 +263,7 @@ def main():
     if args.output:
         out_path = Path(args.output)
     else:
-        out_path = PROJECT_ROOT / paths.get("banner_alpha", "assets/banner_alpha.mov")
+        out_path = PROJECT_ROOT / paths.get("banner_alpha", "data/banner_alpha.mov")
 
     prep_banner(
         input_banner=in_path,

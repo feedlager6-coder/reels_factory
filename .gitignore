@@ -20,8 +20,12 @@ data/studio_cache/
 data/raw/
 data/rendered/
 data/logs/
+data/uploads/
 data/state.db
 data/state.db*
+data/banner_alpha.*
+data/config.yaml
+
 *.session
 *.session-journal
 
@@ -29,6 +33,8 @@ data/state.db*
 .env
 .env.*
 !.env.example
+data/.env
+data/.env.*
 
 # Python cache
 __pycache__/
@@ -41,4 +47,6 @@ __pycache__/
 !assets/banner_green.mp4
 !assets/backgrounds/
 !assets/music/
+!assets/samples/
+!assets/samples/**
 !data/input_local/

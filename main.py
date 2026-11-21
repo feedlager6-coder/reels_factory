@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import os
 import random
 import sys
@@ -14,7 +15,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from modules.bot_control import get_bot, is_bot_configured, send_video_for_review, start_bot_polling
 from modules.collector import is_telethon_configured, scan_input_local, start_collector_userbot
-from modules.config import get_ffmpeg_bin, get_ffprobe_bin, get_logger, load_config
+from modules.config import ensure_data_dirs, get_ffmpeg_bin, get_ffprobe_bin, get_logger, load_config
 from modules.database import (
     get_account_state,
     get_due_approved_videos,
@@ -26,9 +27,20 @@ from modules.database import (
 from modules.publisher import check_and_refresh_token, publish_due_video, schedule_video_time
 from modules.renderer import get_duration, render_reel
 from modules.reviewer import review_video
-from modules.studio_ui import app as studio_app
+from modules.studio_ui import app as studio_app, cleanup_old_test_renders
 
 logger = get_logger("main")
+
+
+def compute_banner_hash() -> str:
+    """Computes SHA256 of banner_green.mp4 + prep_banner.py to avoid rebuilding on every restart."""
+    hasher = hashlib.sha256()
+    for p in (PROJECT_ROOT / "assets" / "banner_green.mp4", PROJECT_ROOT / "scripts" / "prep_banner.py"):
+        if p.exists():
+            with open(p, "rb") as f:
+                while chunk := f.read(65536):
+                    hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 # --- Background Worker 1: Video Rendering (Strictly 1 at a time) ---
@@ -69,43 +81,64 @@ async def render_worker_loop():
 
             # Resolve account profile configuration
             acc_cfg = cfg.get("accounts", {}).get(acc_name, {})
-            bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{acc_name}")
-            bg_dir = PROJECT_ROOT / bg_dir_rel
+            bg_dirs = [
+                PROJECT_ROOT / "data" / "uploads" / "backgrounds" / acc_name,
+                PROJECT_ROOT / acc_cfg.get("bg_dir", f"assets/backgrounds/{acc_name}"),
+                PROJECT_ROOT / "assets" / "backgrounds" / acc_name,
+            ]
+            bg_candidates = []
+            for d in bg_dirs:
+                if d.exists():
+                    bg_candidates.extend(list(d.glob("*.mp4")) + list(d.glob("*.mov")))
 
-            bg_candidates = list(bg_dir.glob("*.mp4")) + list(bg_dir.glob("*.mov"))
             if not bg_candidates:
                 # Fallback to any background in assets/backgrounds
                 fallback_bgs = list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mp4")) + list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mov"))
                 if fallback_bgs:
                     bg_candidates = fallback_bgs
                 else:
-                    logger.error(f"❌ No background video found in {bg_dir}. Video #{vid_id} paused.")
-                    update_video(vid_id, status="FAILED", error_msg=f"No background video found in {bg_dir}")
+                    logger.error(f"❌ No background video found for {acc_name}. Video #{vid_id} paused.")
+                    update_video(vid_id, status="FAILED", error_msg=f"No background video found for {acc_name}")
                     await asyncio.sleep(5)
                     continue
 
             bg_path = random.choice(bg_candidates)
 
-            # Banner Alpha
-            banner_alpha_rel = cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
-            banner_alpha_path = PROJECT_ROOT / banner_alpha_rel
+            # Banner Alpha (Volume data/ first, then config/assets)
+            banner_alpha_path = PROJECT_ROOT / "data" / "banner_alpha.mov"
+            if not banner_alpha_path.exists():
+                banner_alpha_cfg = PROJECT_ROOT / cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
+                if banner_alpha_cfg.exists():
+                    banner_alpha_path = banner_alpha_cfg
+                else:
+                    banner_alpha_path = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+
             if not banner_alpha_path.exists():
                 logger.error(f"❌ Alpha banner {banner_alpha_path} missing! Run scripts/prep_banner.py first.")
                 update_video(vid_id, status="FAILED", error_msg="Banner alpha file missing")
                 await asyncio.sleep(5)
                 continue
 
-            # Music
-            music_dir_rel = cfg.get("paths", {}).get("music_dir", "assets/music")
-            music_dir = PROJECT_ROOT / music_dir_rel
-            music_candidates = list(music_dir.glob("*.mp3")) + list(music_dir.glob("*.wav"))
-            if not music_candidates:
-                logger.error(f"❌ No music files found in {music_dir}!")
-                update_video(vid_id, status="FAILED", error_msg="No music files found")
-                await asyncio.sleep(5)
-                continue
+            # Music (Volume data/ first, then config/assets)
+            music_vol = float(acc_cfg.get("music_volume", 0.25))
+            music_path = None
+            if music_vol > 0.0:
+                music_dirs = [
+                    PROJECT_ROOT / "data" / "uploads" / "music",
+                    PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music"),
+                    PROJECT_ROOT / "assets" / "music",
+                ]
+                music_candidates = []
+                for md in music_dirs:
+                    if md.exists():
+                        music_candidates.extend(list(md.glob("*.mp3")) + list(md.glob("*.wav")))
 
-            music_path = random.choice(music_candidates)
+                if music_candidates:
+                    music_path = random.choice(music_candidates)
+                else:
+                    logger.info(f"ℹ️ No music files found; Video #{vid_id} rendering with voice audio only.")
+            else:
+                logger.info(f"🔇 Music disabled (volume={music_vol}); Video #{vid_id} rendering voice audio only.")
 
             # Output path
             timestamp_str = int(time.time())
@@ -260,17 +293,36 @@ async def local_scanner_loop():
 
 
 async def ensure_banner_prepared():
-    """Asynchronously checks and prepares banner alpha MOV without blocking server startup."""
-    banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+    """Checks and prepares banner alpha MOV on persistent Volume if missing or source hash changed."""
+    banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
+    hash_file = PROJECT_ROOT / "data" / "banner_alpha.hash"
     banner_green = PROJECT_ROOT / "assets" / "banner_green.mp4"
-    if not banner_alpha.exists() and banner_green.exists():
-        logger.info("🎬 [Background Worker] assets/banner_alpha.mov not found. Starting banner preparation...")
+
+    if not banner_green.exists():
+        logger.warning(f"⚠️ Source banner file not found at {banner_green}")
+        return
+
+    current_hash = compute_banner_hash()
+    cached_hash = ""
+    if hash_file.exists():
+        try:
+            cached_hash = hash_file.read_text(encoding="utf-8").strip()
+        except Exception:
+            cached_hash = ""
+
+    needs_rebuild = (not banner_alpha.exists()) or (cached_hash != current_hash)
+    if needs_rebuild:
+        logger.info(f"🎬 Preparing alpha banner on Volume -> {banner_alpha} ...")
         try:
             from scripts.prep_banner import prep_banner
+            banner_alpha.parent.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(prep_banner, input_banner=banner_green, output_alpha=banner_alpha, test_frame=False)
-            logger.info("✅ [Background Worker] assets/banner_alpha.mov created successfully!")
+            hash_file.write_text(current_hash, encoding="utf-8")
+            logger.info("✅ Alpha banner created and cached successfully on Volume!")
         except Exception as e:
-            logger.error(f"❌ [Background Worker] Failed to prepare banner: {e}")
+            logger.error(f"❌ Failed to prepare banner: {e}")
+    else:
+        logger.info("✨ Cached banner_alpha.mov is up to date (hash match).")
 
 
 # --- Main Application Orchestrator ---
@@ -278,6 +330,9 @@ async def main():
     logger.info("=" * 60)
     logger.info("🚀 REELS FACTORY — High-Performance Automation Farm")
     logger.info("=" * 60)
+
+    # 0. Ensure persistent volume directories exist
+    ensure_data_dirs()
 
     # 1. Verify binaries
     try:

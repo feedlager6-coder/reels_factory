@@ -9,6 +9,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from modules.config import load_config
 from modules.renderer import crop_white_borders_if_needed, ensure_mask, render_reel
 from modules.reviewer import review_video
+from modules.studio_ui import cleanup_old_test_renders, get_test_circle_path
 
 
 def run_test_render(account_name: str = "acc1"):
@@ -16,33 +17,48 @@ def run_test_render(account_name: str = "acc1"):
     paths = cfg.get("paths", {})
     acc_cfg = cfg.get("accounts", {}).get(account_name, {})
 
-    # 1. Circle path
-    circle_dir = PROJECT_ROOT / paths.get("input_local", "data/input_local")
-    circle_files = list(circle_dir.glob("*.mp4")) + list(circle_dir.glob("*.mov"))
-    if not circle_files:
-        print(f"❌ No circle video found in {circle_dir}")
-        print("Please place a video file (e.g. test_circle.mp4) into data/input_local/")
+    # 1. Circle path via get_test_circle_path (supports fallback to assets/samples/test_circle.mp4)
+    circle_path = get_test_circle_path()
+    if not circle_path.exists():
+        print(f"❌ No circle video found: {circle_path}")
         return None
 
-    circle_path = circle_files[0]
     print(f"🟡 Using circle: {circle_path}")
 
     # 2. Check and crop white borders if needed
     circle_path = crop_white_borders_if_needed(circle_path)
 
-    # 3. Background path
-    bg_dir_rel = acc_cfg.get("bg_dir", f"assets/backgrounds/{account_name}")
-    bg_dir = PROJECT_ROOT / bg_dir_rel
-    bg_files = list(bg_dir.glob("*.mov")) + list(bg_dir.glob("*.mp4"))
-    if not bg_files:
-        print(f"❌ No background video found in {bg_dir}")
+    # 3. Background path (check data/uploads/ and assets/)
+    bg_candidates = []
+    bg_dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account_name,
+        PROJECT_ROOT / acc_cfg.get("bg_dir", f"assets/backgrounds/{account_name}"),
+        PROJECT_ROOT / "assets" / "backgrounds" / account_name,
+    ]
+    for d in bg_dirs:
+        if d.exists():
+            bg_candidates.extend(list(d.glob("*.mov")) + list(d.glob("*.mp4")))
+
+    if not bg_candidates:
+        # Fallback to any background in assets/backgrounds
+        bg_candidates = list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mp4")) + list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mov"))
+
+    if not bg_candidates:
+        print(f"❌ No background video found in {[str(d) for d in bg_dirs]}")
         return None
 
-    bg_path = bg_files[0]
+    bg_path = bg_candidates[0]
     print(f"🏖 Using background: {bg_path}")
 
-    # 4. Banner alpha path
-    banner_alpha = PROJECT_ROOT / paths.get("banner_alpha", "assets/banner_alpha.mov")
+    # 4. Banner alpha path (Volume data/ first, then config/assets)
+    banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
+    if not banner_alpha.exists():
+        cfg_banner = PROJECT_ROOT / paths.get("banner_alpha", "assets/banner_alpha.mov")
+        if cfg_banner.exists():
+            banner_alpha = cfg_banner
+        else:
+            banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+
     if not banner_alpha.exists():
         print(f"❌ Banner alpha not found: {banner_alpha}")
         print("Please run scripts/prep_banner.py first!")
@@ -50,15 +66,28 @@ def run_test_render(account_name: str = "acc1"):
 
     print(f"🎬 Using alpha banner: {banner_alpha}")
 
-    # 5. Music path
-    music_dir = PROJECT_ROOT / paths.get("music_dir", "assets/music")
-    music_files = list(music_dir.glob("*.mp3")) + list(music_dir.glob("*.wav"))
-    if not music_files:
-        print(f"❌ No music found in {music_dir}")
-        return None
+    # 5. Music path (check data/uploads/music and assets/music)
+    music_vol = float(acc_cfg.get("music_volume", 0.25))
+    music_path = None
 
-    music_path = music_files[0]
-    print(f"🎵 Using music: {music_path}")
+    if music_vol > 0.0:
+        music_candidates = []
+        music_dirs = [
+            PROJECT_ROOT / "data" / "uploads" / "music",
+            PROJECT_ROOT / paths.get("music_dir", "assets/music"),
+            PROJECT_ROOT / "assets" / "music",
+        ]
+        for md in music_dirs:
+            if md.exists():
+                music_candidates.extend(list(md.glob("*.mp3")) + list(md.glob("*.wav")))
+
+        if music_candidates:
+            music_path = music_candidates[0]
+            print(f"🎵 Using music: {music_path} (volume={music_vol})")
+        else:
+            print(f"⚠️ No music files found; proceeding with voice audio only.")
+    else:
+        print(f"🔇 Music disabled (volume={music_vol}); rendering voice audio only.")
 
     # 6. Mask
     circle_size = acc_cfg.get("circle_size", 800)
@@ -69,9 +98,10 @@ def run_test_render(account_name: str = "acc1"):
     ensure_mask(mask_path, shape=shape, size=circle_size, radius=corner_radius)
     print(f"⚪ Mask ready: {mask_path}")
 
-    # 7. Output path
+    # 7. Output path & Volume protection cleanup
     rendered_dir = PROJECT_ROOT / paths.get("rendered_dir", "data/rendered")
     rendered_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_old_test_renders(rendered_dir, keep_count=3)
     out_path = rendered_dir / f"test_reel_{int(time.time())}.mp4"
 
     # Profile parameters
@@ -85,15 +115,14 @@ def run_test_render(account_name: str = "acc1"):
     bg_dim = float(acc_cfg.get("bg_dim", 0.15))
     bg_blur = int(acc_cfg.get("bg_blur", 0))
     trim_start_silence = bool(acc_cfg.get("trim_start_silence", True))
-    music_vol = float(acc_cfg.get("music_volume", 0.25))
     ducking_strength = int(acc_cfg.get("ducking_strength", 4))
     end_fade_video = float(acc_cfg.get("end_fade_video", 0.0))
     end_fade_audio = float(acc_cfg.get("end_fade_audio", 0.4))
     uniquify_enabled = bool(acc_cfg.get("uniquify_enabled", True))
 
     print(f"\n🚀 Starting FFmpeg Reel Render for profile [{account_name}]...")
-    print(f"   Banner: y={banner_y}, scale={banner_scale}")
-    print(f"   Circle: size={circle_size}, y={circle_y}, shape={shape}, border={circle_border_px}px, shadow={circle_shadow}")
+    print(f"   Banner: y={banner_y}, scale={banner_scale}, offset_x={banner_x_offset}")
+    print(f"   Circle: size={circle_size}, y={circle_y}, offset_x={circle_x_offset}, shape={shape}, border={circle_border_px}px, shadow={circle_shadow}")
     print(f"   Background: dim={bg_dim}, blur={bg_blur}")
     print(f"   Audio: music_vol={music_vol}, ducking={ducking_strength}:1, trim_silence={trim_start_silence}")
     print(f"   Fades: video_fade={end_fade_video}s, audio_fade={end_fade_audio}s")
@@ -126,6 +155,7 @@ def run_test_render(account_name: str = "acc1"):
         uniquify_enabled=uniquify_enabled,
     )
     t_dur = time.time() - t0
+    cleanup_old_test_renders(rendered_dir, keep_count=3)
     print(f"✅ Render finished in {t_dur:.1f}s: {rendered}")
 
     # 8. Run Reviewer QA
