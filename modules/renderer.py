@@ -426,36 +426,35 @@ def render_reel(
         f"[c_vid][mask]alphamerge[c_raw];"
     )
 
-    # 3. Pre-composite circle component (Shadow -> Video -> Border) at circle resolution
-    # This reduces 1080x1920 full-canvas overlays from 4 down to 2, cutting peak RAM from 592 MB to <190 MB.
-    curr_c = "c_raw"
-    c_pad = 0
+    # 3. Canvas overlays in strict timeline order:
+    # Shadow (repeated onto bg) -> Circle Video (advances timeline, shortest=1) -> Border -> Banner
+    overlay_chain = ""
+    current_bg = "bg"
 
     if shadow_input_idx is not None:
         c_pad = 60
-        c_vid_chain += (
+        shadow_x = circle_x - c_pad
+        shadow_y = circle_y - c_pad
+        overlay_chain += (
             f"[{shadow_input_idx}:v]format=yuva420p[c_sh];"
-            f"[c_sh][{curr_c}]overlay=x={c_pad}:y={c_pad}:shortest=1[c_with_sh];"
+            f"[{current_bg}][c_sh]overlay=x={shadow_x}:y={shadow_y}:eof_action=repeat[bg_sh];"
         )
-        curr_c = "c_with_sh"
+        current_bg = "bg_sh"
 
-    if border_input_idx is not None:
-        c_vid_chain += (
-            f"[{border_input_idx}:v]format=yuva420p[c_brd];"
-            f"[{curr_c}][c_brd]overlay=x={c_pad}:y={c_pad}:shortest=1[c_with_brd];"
-        )
-        curr_c = "c_with_brd"
-
-    # 4. Canvas overlays: Background + Pre-composited Circle + Banner (only 2 full-frame overlays!)
-    circ_final_x = circle_x - c_pad
-    circ_final_y = circle_y - c_pad
-
-    overlay_chain = (
-        f"[bg][{curr_c}]overlay=x={circ_final_x}:y={circ_final_y}:shortest=1[bg_c];"
+    # Circle video overlaid onto running background, shortest=1 terminates when circle ends
+    overlay_chain += (
+        f"[{current_bg}][c_raw]overlay=x={circle_x}:y={circle_y}:shortest=1[bg_c];"
     )
     current_bg = "bg_c"
 
-    # 5. Banner overlay
+    if border_input_idx is not None:
+        overlay_chain += (
+            f"[{border_input_idx}:v]format=yuva420p[c_brd];"
+            f"[{current_bg}][c_brd]overlay=x={circle_x}:y={circle_y}:eof_action=repeat[bg_cb];"
+        )
+        current_bg = "bg_cb"
+
+    # 4. Banner overlay
     banner_w = max(2, (int(1080 * banner_scale) // 2) * 2)
     banner_x = (1080 - banner_w) // 2 + banner_x_offset
     if abs(banner_scale - 1.0) > 0.01:
