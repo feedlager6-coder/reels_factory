@@ -15,7 +15,15 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from modules.bot_control import get_bot, is_bot_configured, send_video_for_review, start_bot_polling
 from modules.collector import is_telethon_configured, scan_input_local, start_collector_userbot
-from modules.config import ensure_data_dirs, get_ffmpeg_bin, get_ffprobe_bin, get_logger, load_config
+from modules.config import (
+    cleanup_volume_storage,
+    ensure_data_dirs,
+    get_ffmpeg_bin,
+    get_ffprobe_bin,
+    get_logger,
+    get_volume_stats,
+    load_config,
+)
 from modules.database import (
     get_account_state,
     get_due_approved_videos,
@@ -329,8 +337,14 @@ async def main():
     logger.info("🚀 REELS FACTORY — High-Performance Automation Farm")
     logger.info("=" * 60)
 
-    # 0. Ensure persistent volume directories exist
+    # 0. Ensure persistent volume directories exist and purge heavy volume files
     ensure_data_dirs()
+    clean_res = cleanup_volume_storage()
+    if clean_res.get("freed_mb", 0) > 0:
+        logger.info(f"🧹 Volume cleaned on startup: freed {clean_res['freed_mb']} MB ({len(clean_res.get('cleaned_files', []))} files)")
+    vol_stats = get_volume_stats()
+    for p, s in vol_stats.items():
+        logger.info(f"💾 Storage [{p}]: {s['used_mb']} / {s['total_mb']} MB ({s['used_pct']}%)")
 
     # 1. Verify binaries
     try:

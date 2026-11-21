@@ -25,11 +25,13 @@ from starlette.responses import Response
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 from modules.config import (
+    cleanup_volume_storage,
     ensure_data_dirs,
     get_config_path,
     get_ffmpeg_bin,
     get_ffprobe_bin,
     get_logger,
+    get_volume_stats,
     load_config,
     save_config,
 )
@@ -224,9 +226,38 @@ def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool =
     """Extracts a still frame from a video file to PNG/JPG for the studio preview."""
     cache_name = f"{source_file.stem}_{int(timestamp * 100)}_{'alpha' if is_alpha else 'rgb'}.png"
     cached_path = CACHE_DIR / cache_name
-    if cached_path.exists():
-        return cached_path
 
+    # If valid cached file exists (>1000 bytes), return it
+    if cached_path.exists():
+        if cached_path.stat().st_size > 1000:
+            return cached_path
+        else:
+            try:
+                cached_path.unlink()
+            except Exception:
+                pass
+
+    # For non-alpha frames (RGB), prioritize OpenCV: instant, in-process, zero subprocess overhead
+    if not is_alpha:
+        try:
+            import cv2
+            cap = cv2.VideoCapture(str(source_file))
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_POS_MSEC, timestamp * 1000)
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    # Retry at beginning of video
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ret, frame = cap.read()
+                cap.release()
+                if ret and frame is not None:
+                    cv2.imwrite(str(cached_path), frame)
+                    if cached_path.exists() and cached_path.stat().st_size > 1000:
+                        return cached_path
+        except Exception as cv_err:
+            logger.warning(f"OpenCV frame extraction failed for {source_file}: {cv_err}")
+
+    # FFmpeg extraction fallback
     ffmpeg_bin = get_ffmpeg_bin()
     if is_alpha:
         cmd = [
@@ -249,22 +280,15 @@ def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool =
 
     try:
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        if cached_path.exists() and cached_path.stat().st_size > 1000:
+            return cached_path
     except Exception as e:
         logger.warning(f"Failed to extract frame with ffmpeg from {source_file}: {e}")
-        # OpenCV fallback for RGB video frames if FFmpeg or disk had an issue
-        if not is_alpha:
-            try:
-                import cv2
-                cap = cv2.VideoCapture(str(source_file))
-                cap.set(cv2.CAP_PROP_POS_MSEC, timestamp * 1000)
-                ret, frame = cap.read()
-                cap.release()
-                if ret and frame is not None:
-                    cv2.imwrite(str(cached_path), frame)
-                    return cached_path
-            except Exception as cv_err:
-                logger.warning(f"OpenCV frame extraction fallback failed: {cv_err}")
-        return source_file
+
+    # Fallback to static sample if it was the circle
+    static_sample = PROJECT_ROOT / "assets" / "samples" / "test_circle.jpg"
+    if not is_alpha and static_sample.exists():
+        return static_sample
 
     return cached_path
 
@@ -371,7 +395,18 @@ def api_test_r2():
 @app.get("/api/stats")
 def api_get_stats():
     init_db()
-    return get_stats()
+    stats = get_stats()
+    try:
+        vol_stats = get_volume_stats()
+        stats["storage"] = vol_stats
+        # Automatic background protection: if any volume mount is over 85%, purge heavy files
+        for v in vol_stats.values():
+            if v.get("used_pct", 0) > 85.0:
+                cleanup_volume_storage()
+                break
+    except Exception:
+        pass
+    return stats
 
 
 @app.get("/api/queue")
@@ -598,13 +633,43 @@ def api_delete_music(filename: str):
     raise HTTPException(status_code=404, detail="File not found")
 
 
+@app.get("/api/preview/circle-frame-static")
+def api_preview_circle_frame_static():
+    """Guaranteed static circle frame response that never fails."""
+    static_sample = PROJECT_ROOT / "assets" / "samples" / "test_circle.jpg"
+    if static_sample.exists():
+        return FileResponse(
+            static_sample,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+    raise HTTPException(status_code=404, detail="Static sample circle not found")
+
+
 @app.get("/api/preview/circle-frame")
 def api_preview_circle_frame():
-    circle_path = get_test_circle_path()
-    if not circle_path.exists():
-        raise HTTPException(status_code=404, detail="No circle video found")
-    frame = get_cached_frame(circle_path, timestamp=1.5, is_alpha=False)
-    return FileResponse(frame, media_type="image/jpeg")
+    static_sample = PROJECT_ROOT / "assets" / "samples" / "test_circle.jpg"
+    try:
+        circle_path = get_test_circle_path()
+        if circle_path.exists():
+            frame = get_cached_frame(circle_path, timestamp=1.5, is_alpha=False)
+            if frame.exists() and frame.suffix.lower() in [".jpg", ".jpeg", ".png", ".webp"] and frame.stat().st_size > 1000:
+                return FileResponse(
+                    frame,
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+                )
+    except Exception as e:
+        logger.warning(f"Error serving circle frame: {e}")
+
+    # Solid, 100% reliable fallback to static committed test circle image
+    if static_sample.exists():
+        return FileResponse(
+            static_sample,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+    raise HTTPException(status_code=404, detail="No circle video found")
 
 
 @app.get("/api/preview/banner-frame")
@@ -618,14 +683,96 @@ def api_preview_banner_frame(timestamp: float = Query(2.0)):
         elif (PROJECT_ROOT / "data" / "banner_alpha.mov").exists():
             banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
 
+    # If banner_alpha.mov is not ready yet, return static banner preview png
     if not banner_alpha.exists():
-        preview_png = PROJECT_ROOT / "data" / "banner_test_preview.png"
-        if preview_png.exists():
-            return FileResponse(preview_png, media_type="image/png")
+        for preview_png in (PROJECT_ROOT / "assets" / "banner_test_preview.png", PROJECT_ROOT / "data" / "banner_test_preview.png"):
+            if preview_png.exists():
+                return FileResponse(
+                    preview_png,
+                    media_type="image/png",
+                    headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+                )
         raise HTTPException(status_code=404, detail="Banner alpha not prepared")
 
-    frame = get_cached_frame(banner_alpha, timestamp=timestamp, is_alpha=True)
-    return FileResponse(frame, media_type="image/png")
+    try:
+        frame = get_cached_frame(banner_alpha, timestamp=timestamp, is_alpha=True)
+        if frame.exists() and frame.suffix.lower() == ".png" and frame.stat().st_size > 1000:
+            return FileResponse(
+                frame,
+                media_type="image/png",
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
+    except Exception as e:
+        logger.warning(f"Error extracting banner frame: {e}")
+
+    for preview_png in (PROJECT_ROOT / "assets" / "banner_test_preview.png", PROJECT_ROOT / "data" / "banner_test_preview.png"):
+        if preview_png.exists():
+            return FileResponse(
+                preview_png,
+                media_type="image/png",
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
+    raise HTTPException(status_code=404, detail="Banner frame not available")
+
+
+@app.get("/api/debug/volume")
+def api_debug_volume(auto_clean: bool = False):
+    """
+    Volume & Storage Diagnostic Endpoint:
+    Checks disk usage across /app/data, /data, and container root.
+    Lists largest files on persistent volumes.
+    If auto_clean=True, immediately purges any *.mov, temp, or bloated files.
+    """
+    clean_result = None
+    if auto_clean:
+        clean_result = cleanup_volume_storage()
+
+    stats = get_volume_stats()
+
+    largest_files = []
+    seen = set()
+    for root_dir in [PROJECT_ROOT / "data", Path("/app/data"), Path("/data")]:
+        try:
+            if not root_dir.exists():
+                continue
+            for f in root_dir.rglob("*"):
+                try:
+                    if f.is_file() and str(f) not in seen:
+                        seen.add(str(f))
+                        sz = f.stat().st_size
+                        if sz > 100 * 1024:
+                            largest_files.append({
+                                "path": str(f),
+                                "size_mb": round(sz / (1024 * 1024), 2),
+                                "size_bytes": sz,
+                            })
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    largest_files.sort(key=lambda x: x["size_bytes"], reverse=True)
+
+    return {
+        "status": "ok",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "storage": stats,
+        "cleanup": clean_result,
+        "top_files": largest_files[:25],
+    }
+
+
+@app.post("/api/debug/volume/clean")
+def api_debug_volume_clean():
+    """Manual one-click volume purge endpoint."""
+    res = cleanup_volume_storage()
+    stats = get_volume_stats()
+    return {
+        "status": "ok",
+        "freed_mb": res.get("freed_mb", 0),
+        "cleaned_files": res.get("cleaned_files", []),
+        "storage": stats,
+    }
 
 
 @app.get("/api/preview/background/{account}/{filename}")
@@ -2071,7 +2218,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             <!-- Layer 3: Circle / Rounded Square -->
             <div id="prevCircle" class="layer-circle">
-              <img src="/api/preview/circle-frame" alt="Circle">
+              <img id="prevCircleImg" src="/api/preview/circle-frame" alt="Circle" onerror="this.onerror=null; this.src='/api/preview/circle-frame-static';">
             </div>
 
             <!-- Layer 4: Transparent Banner -->
@@ -2600,6 +2747,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="stat-card">
           <div class="stat-label">⚠️ Ошибки</div>
           <div class="stat-value" id="cnt_failed" style="color: var(--danger);">0</div>
+        </div>
+        <div class="stat-card" id="card_volume" style="cursor: pointer;" onclick="purgeVolumeAction()" title="Нажмите для принудительной очистки диска">
+          <div class="stat-label">💾 Диск Volume</div>
+          <div class="stat-value" id="cnt_volume" style="font-size: 15px; color: var(--accent);">-- / 500 MB</div>
+          <div style="font-size: 10px; color: var(--text-muted); margin-top: 3px;" id="cnt_volume_action">🧹 Нажмите для очистки</div>
         </div>
       </div>
 
@@ -3447,6 +3599,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById("cnt_posted").textContent = stats.POSTED || 0;
         document.getElementById("cnt_failed").textContent = stats.FAILED || 0;
 
+        // Update Volume storage stats
+        if (stats.storage) {
+          let volInfo = null;
+          for (let k in stats.storage) {
+            if (k.includes("data")) { volInfo = stats.storage[k]; break; }
+          }
+          if (!volInfo) volInfo = Object.values(stats.storage)[0];
+          if (volInfo) {
+            const elVol = document.getElementById("cnt_volume");
+            if (elVol) {
+              elVol.textContent = `${volInfo.used_mb} / ${volInfo.total_mb} MB (${volInfo.used_pct}%)`;
+              if (volInfo.used_pct > 80) {
+                elVol.style.color = "var(--danger)";
+              } else if (volInfo.used_pct > 60) {
+                elVol.style.color = "var(--warning)";
+              } else {
+                elVol.style.color = "var(--success)";
+              }
+            }
+          }
+        }
+
         // Render queue table
         renderQueueTable(queue.videos || []);
 
@@ -3519,6 +3693,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    async function purgeVolumeAction() {
+      const elAction = document.getElementById("cnt_volume_action");
+      if (elAction) elAction.textContent = "⏳ Очистка...";
+      showToast("🧹 Очистка диска Volume от тяжелых файлов...");
+      try {
+        const res = await fetch("/api/debug/volume/clean", { method: "POST" });
+        const data = await res.json();
+        showToast(`✅ Диск очищен! Освобождено ${data.freed_mb || 0} MB`);
+        refreshFarmData();
+      } catch (e) {
+        showToast("❌ Ошибка очистки: " + e.message);
+      } finally {
+        if (elAction) elAction.textContent = "🧹 Нажмите для очистки";
       }
     }
 

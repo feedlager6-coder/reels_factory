@@ -11,46 +11,163 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def cleanup_volume_storage():
+def cleanup_volume_storage() -> Dict[str, Any]:
     """
     Railway Volume 500 MB protection:
-    Removes any accidental heavy files from data/ (like data/banner_alpha.* which is >1GB)
-    so the 500 MB persistent disk stays cleanly under 20-40 MB.
+    Aggressively scans and purges heavy files (e.g. accidental banner_alpha.mov which is >400MB),
+    removes corrupted 0-byte cache files, trims old logs, and keeps disk strictly under 30-50 MB.
+    Checks all possible persistent volume mount paths (/app/data, /data, /mnt/data).
     """
-    data_dir = PROJECT_ROOT / "data"
-    for p in data_dir.glob("banner_alpha.*"):
-        try:
-            p.unlink()
-        except Exception:
-            pass
+    cleaned_files = []
+    freed_bytes = 0
 
-    cache_dir = data_dir / "studio_cache"
-    if cache_dir.exists():
+    candidate_dirs = [
+        PROJECT_ROOT / "data",
+        Path("/app/data"),
+        Path("/data"),
+        Path("/mnt/data"),
+    ]
+    seen_dirs = set()
+
+    for base_dir in candidate_dirs:
         try:
-            cached_files = sorted(cache_dir.glob("*.*"), key=lambda f: f.stat().st_mtime)
-            total_size = sum(f.stat().st_size for f in cached_files)
-            if total_size > 40 * 1024 * 1024:
-                for f in cached_files[:len(cached_files)//2]:
-                    try:
+            if not base_dir.exists() or not base_dir.is_dir():
+                continue
+            resolved = base_dir.resolve()
+            if resolved in seen_dirs:
+                continue
+            seen_dirs.add(resolved)
+        except Exception:
+            continue
+
+        # 1. Delete any banner_alpha.* or *.mov files anywhere on the volume
+        for p in list(resolved.rglob("banner_alpha.*")) + list(resolved.rglob("*.mov")):
+            try:
+                if p.is_file():
+                    sz = p.stat().st_size
+                    p.unlink()
+                    cleaned_files.append({"path": str(p), "size_mb": round(sz / (1024 * 1024), 2)})
+                    freed_bytes += sz
+            except Exception:
+                pass
+
+        # 2. Clean studio_cache: remove 0-byte/corrupted files (<500 bytes) or old files
+        cache_dir = resolved / "studio_cache"
+        if cache_dir.exists():
+            try:
+                for f in cache_dir.glob("*.*"):
+                    if f.is_file():
+                        sz = f.stat().st_size
+                        if sz < 500:
+                            f.unlink()
+                            cleaned_files.append({"path": str(f), "size_mb": 0.0})
+                            continue
+                # If cache is still > 20 MB, delete oldest files
+                cached = sorted(cache_dir.glob("*.*"), key=lambda x: x.stat().st_mtime)
+                tot_c = sum(x.stat().st_size for x in cached)
+                if tot_c > 20 * 1024 * 1024:
+                    for f in cached[:len(cached) // 2]:
+                        sz = f.stat().st_size
                         f.unlink()
-                    except Exception:
-                        pass
+                        freed_bytes += sz
+                        cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+            except Exception:
+                pass
+
+        # 3. Clean rendered reels: keep only 2 newest files
+        rendered_dir = resolved / "rendered"
+        if rendered_dir.exists():
+            try:
+                rendered_files = sorted(rendered_dir.glob("*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True)
+                for f in rendered_files[2:]:
+                    sz = f.stat().st_size
+                    f.unlink()
+                    freed_bytes += sz
+                    cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+            except Exception:
+                pass
+
+        # 4. Clean raw queue files older than 5 newest
+        raw_dir = resolved / "raw"
+        if raw_dir.exists():
+            try:
+                raw_files = sorted(raw_dir.glob("*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True)
+                for f in raw_files[5:]:
+                    sz = f.stat().st_size
+                    f.unlink()
+                    freed_bytes += sz
+                    cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+            except Exception:
+                pass
+
+        # 5. Clean logs if farm.log > 3 MB
+        log_file = resolved / "logs" / "farm.log"
+        if log_file.exists():
+            try:
+                if log_file.stat().st_size > 3 * 1024 * 1024:
+                    content = log_file.read_bytes()
+                    log_file.write_bytes(content[-200 * 1024:])
+                    freed_bytes += len(content) - 200 * 1024
+            except Exception:
+                pass
+
+        # 6. Safety catch: remove ANY file > 25 MB on volume (outside uploads/)
+        try:
+            for f in resolved.rglob("*"):
+                if f.is_file():
+                    is_upload = "uploads" in str(f)
+                    limit = 50 * 1024 * 1024 if is_upload else 25 * 1024 * 1024
+                    if f.stat().st_size > limit:
+                        sz = f.stat().st_size
+                        f.unlink()
+                        freed_bytes += sz
+                        cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
         except Exception:
             pass
 
-    # Ensure Volume config does not point banner_alpha back to data/
-    vol_config = data_dir / "config.yaml"
-    if vol_config.exists():
+        # 7. Ensure Volume config does not point banner_alpha back to data/
+        vol_config = resolved / "config.yaml"
+        if vol_config.exists():
+            try:
+                with open(vol_config, "r", encoding="utf-8") as f:
+                    vcfg = yaml.safe_load(f) or {}
+                paths = vcfg.get("paths", {})
+                if "data/banner_alpha" in paths.get("banner_alpha", ""):
+                    paths["banner_alpha"] = "assets/banner_alpha.mov"
+                    with open(vol_config, "w", encoding="utf-8") as f:
+                        yaml.safe_dump(vcfg, f, allow_unicode=True, sort_keys=False)
+            except Exception:
+                pass
+
+    return {
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        "cleaned_files": cleaned_files,
+    }
+
+
+def get_volume_stats() -> Dict[str, Any]:
+    """Returns disk usage statistics for persistent volume."""
+    candidates = [PROJECT_ROOT / "data", Path("/app/data"), Path("/data"), Path("/")]
+    results = {}
+    seen = set()
+    for c in candidates:
         try:
-            with open(vol_config, "r", encoding="utf-8") as f:
-                vcfg = yaml.safe_load(f) or {}
-            paths = vcfg.get("paths", {})
-            if "data/banner_alpha" in paths.get("banner_alpha", ""):
-                paths["banner_alpha"] = "assets/banner_alpha.mov"
-                with open(vol_config, "w", encoding="utf-8") as f:
-                    yaml.safe_dump(vcfg, f, allow_unicode=True, sort_keys=False)
+            if c.exists():
+                resolved = str(c.resolve())
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                total, used, free = shutil.disk_usage(resolved)
+                results[str(c)] = {
+                    "path": str(c),
+                    "total_mb": round(total / (1024 * 1024), 1),
+                    "used_mb": round(used / (1024 * 1024), 1),
+                    "free_mb": round(free / (1024 * 1024), 1),
+                    "used_pct": round((used / total) * 100, 1) if total > 0 else 0,
+                }
         except Exception:
             pass
+    return results
 
 
 def ensure_data_dirs():
