@@ -54,34 +54,65 @@ logger = get_logger("studio_ui")
 ensure_data_dirs()
 
 
+def is_valid_video_file(file_path: Path) -> bool:
+    """Verifies that a video file exists, is non-empty, and can actually be decoded."""
+    try:
+        if not file_path.exists() or file_path.stat().st_size < 10000:
+            return False
+        import cv2
+        cap = cv2.VideoCapture(str(file_path))
+        if not cap.isOpened():
+            return False
+        ret, frame = cap.read()
+        cap.release()
+        return bool(ret and frame is not None)
+    except Exception:
+        return False
+
+
 def get_test_circle_path() -> Path:
     """
-    Returns path to a test circle video.
-    Checks data/input_local/ first. If empty or invalid, falls back to assets/samples/test_circle.mp4,
-    copying it to data/input_local/test_circle.mp4 so it persists on Railway Volume.
+    Returns path to a valid test circle video.
+    Validates files rigorously to prevent using truncated or corrupted files from Volume.
     """
     input_local = PROJECT_ROOT / "data" / "input_local"
     input_local.mkdir(parents=True, exist_ok=True)
     sample_file = PROJECT_ROOT / "assets" / "samples" / "test_circle.mp4"
 
     local_test = input_local / "test_circle.mp4"
-    if local_test.exists() and local_test.stat().st_size > 1000:
-        return local_test
 
-    local_files = [p for p in (list(input_local.glob("*.mp4")) + list(input_local.glob("*.mov"))) if p.stat().st_size > 1000]
+    # If local_test exists, verify it is completely valid and not truncated
+    if local_test.exists():
+        if sample_file.exists() and local_test.stat().st_size != sample_file.stat().st_size:
+            # Corrupted / partially written copy from full volume
+            try:
+                local_test.unlink()
+            except Exception:
+                pass
+        elif is_valid_video_file(local_test):
+            return local_test
+        else:
+            try:
+                local_test.unlink()
+            except Exception:
+                pass
+
+    # Check any other user-uploaded videos in input_local
+    local_files = [p for p in (list(input_local.glob("*.mp4")) + list(input_local.glob("*.mov"))) if is_valid_video_file(p)]
     if local_files:
         return local_files[0]
 
-    if sample_file.exists():
+    # Re-copy sample_file to input_local if sample is valid
+    if sample_file.exists() and is_valid_video_file(sample_file):
         try:
             shutil.copy2(sample_file, local_test)
-            if local_test.exists() and local_test.stat().st_size > 1000:
+            if is_valid_video_file(local_test):
                 return local_test
         except Exception as e:
             logger.warning(f"Could not copy sample circle to input_local: {e}")
         return sample_file
 
-    raw_files = [p for p in (PROJECT_ROOT / "data" / "raw").glob("*.mp4") if p.stat().st_size > 1000]
+    raw_files = [p for p in (PROJECT_ROOT / "data" / "raw").glob("*.mp4") if is_valid_video_file(p)]
     if raw_files:
         return raw_files[0]
 

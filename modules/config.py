@@ -51,6 +51,21 @@ def cleanup_volume_storage() -> Dict[str, Any]:
             except Exception:
                 pass
 
+        # 1b. Delete any corrupted test_circle.mp4 in input_local/
+        clean_sample = PROJECT_ROOT / "assets" / "samples" / "test_circle.mp4"
+        sample_size = clean_sample.stat().st_size if clean_sample.exists() else 0
+        input_local_dir = resolved / "input_local"
+        if input_local_dir.exists() and sample_size > 0:
+            for p in input_local_dir.glob("test_circle.mp4"):
+                try:
+                    if p.is_file() and p.stat().st_size != sample_size:
+                        sz = p.stat().st_size
+                        p.unlink()
+                        cleaned_files.append({"path": str(p), "size_mb": round(sz / (1024 * 1024), 2)})
+                        freed_bytes += sz
+                except Exception:
+                    pass
+
         # 2. Clean studio_cache: remove 0-byte/corrupted files (<500 bytes) or old files
         cache_dir = resolved / "studio_cache"
         if cache_dir.exists():

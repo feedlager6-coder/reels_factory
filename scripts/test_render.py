@@ -19,9 +19,13 @@ def run_test_render(account_name: str = "acc1"):
 
     # 1. Circle path via get_test_circle_path (supports fallback to assets/samples/test_circle.mp4)
     circle_path = get_test_circle_path()
+    sample_file = PROJECT_ROOT / "assets" / "samples" / "test_circle.mp4"
     if not circle_path.exists():
-        print(f"❌ No circle video found: {circle_path}")
-        return None
+        if sample_file.exists():
+            circle_path = sample_file
+        else:
+            print(f"❌ No circle video found: {circle_path}")
+            return None
 
     print(f"🟡 Using circle: {circle_path}")
 
@@ -60,9 +64,18 @@ def run_test_render(account_name: str = "acc1"):
             banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
 
     if not banner_alpha.exists():
-        print(f"❌ Banner alpha not found: {banner_alpha}")
-        print("Please run scripts/prep_banner.py first!")
-        return None
+        print(f"🎬 Banner alpha not found at {banner_alpha}. Preparing on the fly...")
+        banner_green = PROJECT_ROOT / paths.get("banner_green", "assets/banner_green.mp4")
+        if banner_green.exists():
+            try:
+                from scripts.prep_banner import prep_banner
+                prep_banner(input_banner=banner_green, output_alpha=banner_alpha, test_frame=False, duration=14.0)
+            except Exception as e:
+                print(f"❌ Failed to prepare banner on the fly: {e}")
+                return None
+        else:
+            print(f"❌ Source banner_green not found at {banner_green}")
+            return None
 
     print(f"🎬 Using alpha banner: {banner_alpha}")
 
