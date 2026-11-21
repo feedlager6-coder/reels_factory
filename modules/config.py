@@ -11,6 +11,48 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
+def cleanup_volume_storage():
+    """
+    Railway Volume 500 MB protection:
+    Removes any accidental heavy files from data/ (like data/banner_alpha.* which is >1GB)
+    so the 500 MB persistent disk stays cleanly under 20-40 MB.
+    """
+    data_dir = PROJECT_ROOT / "data"
+    for p in data_dir.glob("banner_alpha.*"):
+        try:
+            p.unlink()
+        except Exception:
+            pass
+
+    cache_dir = data_dir / "studio_cache"
+    if cache_dir.exists():
+        try:
+            cached_files = sorted(cache_dir.glob("*.*"), key=lambda f: f.stat().st_mtime)
+            total_size = sum(f.stat().st_size for f in cached_files)
+            if total_size > 40 * 1024 * 1024:
+                for f in cached_files[:len(cached_files)//2]:
+                    try:
+                        f.unlink()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    # Ensure Volume config does not point banner_alpha back to data/
+    vol_config = data_dir / "config.yaml"
+    if vol_config.exists():
+        try:
+            with open(vol_config, "r", encoding="utf-8") as f:
+                vcfg = yaml.safe_load(f) or {}
+            paths = vcfg.get("paths", {})
+            if "data/banner_alpha" in paths.get("banner_alpha", ""):
+                paths["banner_alpha"] = "assets/banner_alpha.mov"
+                with open(vol_config, "w", encoding="utf-8") as f:
+                    yaml.safe_dump(vcfg, f, allow_unicode=True, sort_keys=False)
+        except Exception:
+            pass
+
+
 def ensure_data_dirs():
     """Ensures all required persistent directories inside data/ and assets/ exist."""
     dirs = [
@@ -25,6 +67,8 @@ def ensure_data_dirs():
     ]
     for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
+
+    cleanup_volume_storage()
 
 
 # Ensure directories exist on module import

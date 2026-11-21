@@ -50,14 +50,14 @@ def run_test_render(account_name: str = "acc1"):
     bg_path = bg_candidates[0]
     print(f"🏖 Using background: {bg_path}")
 
-    # 4. Banner alpha path (Volume data/ first, then config/assets)
-    banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
+    # 4. Banner alpha path (assets/ first, container storage)
+    banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
     if not banner_alpha.exists():
         cfg_banner = PROJECT_ROOT / paths.get("banner_alpha", "assets/banner_alpha.mov")
         if cfg_banner.exists():
             banner_alpha = cfg_banner
-        else:
-            banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+        elif (PROJECT_ROOT / "data" / "banner_alpha.mov").exists():
+            banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
 
     if not banner_alpha.exists():
         print(f"❌ Banner alpha not found: {banner_alpha}")

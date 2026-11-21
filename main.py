@@ -104,14 +104,12 @@ async def render_worker_loop():
 
             bg_path = random.choice(bg_candidates)
 
-            # Banner Alpha (Volume data/ first, then config/assets)
-            banner_alpha_path = PROJECT_ROOT / "data" / "banner_alpha.mov"
+            # Banner Alpha (assets/ first, container storage, not on 500MB Volume)
+            banner_alpha_path = PROJECT_ROOT / "assets" / "banner_alpha.mov"
             if not banner_alpha_path.exists():
                 banner_alpha_cfg = PROJECT_ROOT / cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
                 if banner_alpha_cfg.exists():
                     banner_alpha_path = banner_alpha_cfg
-                else:
-                    banner_alpha_path = PROJECT_ROOT / "assets" / "banner_alpha.mov"
 
             if not banner_alpha_path.exists():
                 logger.error(f"❌ Alpha banner {banner_alpha_path} missing! Run scripts/prep_banner.py first.")
@@ -293,9 +291,9 @@ async def local_scanner_loop():
 
 
 async def ensure_banner_prepared():
-    """Checks and prepares banner alpha MOV on persistent Volume if missing or source hash changed."""
-    banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
-    hash_file = PROJECT_ROOT / "data" / "banner_alpha.hash"
+    """Checks and prepares banner alpha MOV in container filesystem (assets/) without exhausting 500 MB Volume."""
+    banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+    hash_file = PROJECT_ROOT / "assets" / "banner_alpha.hash"
     banner_green = PROJECT_ROOT / "assets" / "banner_green.mp4"
 
     if not banner_green.exists():
@@ -312,13 +310,13 @@ async def ensure_banner_prepared():
 
     needs_rebuild = (not banner_alpha.exists()) or (cached_hash != current_hash)
     if needs_rebuild:
-        logger.info(f"🎬 Preparing alpha banner on Volume -> {banner_alpha} ...")
+        logger.info(f"🎬 Preparing alpha banner (container disk) -> {banner_alpha} ...")
         try:
             from scripts.prep_banner import prep_banner
             banner_alpha.parent.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(prep_banner, input_banner=banner_green, output_alpha=banner_alpha, test_frame=False)
+            await asyncio.to_thread(prep_banner, input_banner=banner_green, output_alpha=banner_alpha, test_frame=False, duration=14.0)
             hash_file.write_text(current_hash, encoding="utf-8")
-            logger.info("✅ Alpha banner created and cached successfully on Volume!")
+            logger.info("✅ Alpha banner created and cached successfully!")
         except Exception as e:
             logger.error(f"❌ Failed to prepare banner: {e}")
     else:

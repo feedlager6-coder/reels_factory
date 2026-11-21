@@ -120,6 +120,7 @@ def prep_banner(
     crop_height: int = 0,
     test_frame: bool = False,
     preview_path: Path = PROJECT_ROOT / "data" / "banner_test_preview.png",
+    duration: float = 14.0,
 ) -> None:
     ffmpeg_bin = get_ffmpeg_bin()
 
@@ -145,12 +146,17 @@ def prep_banner(
         key_color = color
 
     print(f"🎬 Preparing banner (RGB colorkey): {input_banner} -> {output_alpha}")
-    print(f"   Color: {key_color}, Similarity: {similarity}, Blend: {blend}, Crop height: {crop_height}px")
+    print(f"   Color: {key_color}, Similarity: {similarity}, Blend: {blend}, Crop height: {crop_height}px, Duration: {duration}s")
 
     cmd = [
         ffmpeg_bin, "-y",
         "-threads", "1",
         "-filter_threads", "1",
+    ]
+    if duration > 0:
+        cmd.extend(["-t", f"{duration:.2f}"])
+
+    cmd.extend([
         "-i", str(input_banner),
         "-vf", (
             f"fps=30,"
@@ -167,7 +173,7 @@ def prep_banner(
         "-r", "30",
         "-an",
         str(output_alpha),
-    ]
+    ])
 
     subprocess.run(cmd, check=True)
     print(f"✅ Transparent banner created: {output_alpha}")
@@ -263,7 +269,7 @@ def main():
     if args.output:
         out_path = Path(args.output)
     else:
-        out_path = PROJECT_ROOT / paths.get("banner_alpha", "data/banner_alpha.mov")
+        out_path = PROJECT_ROOT / paths.get("banner_alpha", "assets/banner_alpha.mov")
 
     prep_banner(
         input_banner=in_path,

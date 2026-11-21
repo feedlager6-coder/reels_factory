@@ -7,6 +7,7 @@ env/
 bin/
 
 # Temporary generated banner & masks
+assets/banner_alpha.*
 assets/banner_alpha.mov
 assets/banner_green.mov
 assets/masks/

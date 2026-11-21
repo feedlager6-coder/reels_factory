@@ -55,33 +55,35 @@ ensure_data_dirs()
 def get_test_circle_path() -> Path:
     """
     Returns path to a test circle video.
-    Checks data/input_local/ first. If empty, falls back to assets/samples/test_circle.mp4,
+    Checks data/input_local/ first. If empty or invalid, falls back to assets/samples/test_circle.mp4,
     copying it to data/input_local/test_circle.mp4 so it persists on Railway Volume.
     """
     input_local = PROJECT_ROOT / "data" / "input_local"
     input_local.mkdir(parents=True, exist_ok=True)
+    sample_file = PROJECT_ROOT / "assets" / "samples" / "test_circle.mp4"
 
     local_test = input_local / "test_circle.mp4"
-    if local_test.exists():
+    if local_test.exists() and local_test.stat().st_size > 1000:
         return local_test
 
-    local_files = list(input_local.glob("*.mp4")) + list(input_local.glob("*.mov"))
+    local_files = [p for p in (list(input_local.glob("*.mp4")) + list(input_local.glob("*.mov"))) if p.stat().st_size > 1000]
     if local_files:
         return local_files[0]
 
-    sample_file = PROJECT_ROOT / "assets" / "samples" / "test_circle.mp4"
     if sample_file.exists():
         try:
             shutil.copy2(sample_file, local_test)
-            return local_test
-        except Exception:
-            return sample_file
+            if local_test.exists() and local_test.stat().st_size > 1000:
+                return local_test
+        except Exception as e:
+            logger.warning(f"Could not copy sample circle to input_local: {e}")
+        return sample_file
 
-    raw_files = list((PROJECT_ROOT / "data" / "raw").glob("*.mp4"))
+    raw_files = [p for p in (PROJECT_ROOT / "data" / "raw").glob("*.mp4") if p.stat().st_size > 1000]
     if raw_files:
         return raw_files[0]
 
-    return local_test
+    return sample_file
 
 
 def cleanup_old_test_renders(rendered_dir: Path, keep_count: int = 3) -> None:
@@ -248,7 +250,20 @@ def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool =
     try:
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     except Exception as e:
-        logger.warning(f"Failed to extract frame from {source_file}: {e}")
+        logger.warning(f"Failed to extract frame with ffmpeg from {source_file}: {e}")
+        # OpenCV fallback for RGB video frames if FFmpeg or disk had an issue
+        if not is_alpha:
+            try:
+                import cv2
+                cap = cv2.VideoCapture(str(source_file))
+                cap.set(cv2.CAP_PROP_POS_MSEC, timestamp * 1000)
+                ret, frame = cap.read()
+                cap.release()
+                if ret and frame is not None:
+                    cv2.imwrite(str(cached_path), frame)
+                    return cached_path
+            except Exception as cv_err:
+                logger.warning(f"OpenCV frame extraction fallback failed: {cv_err}")
         return source_file
 
     return cached_path
@@ -595,13 +610,13 @@ def api_preview_circle_frame():
 @app.get("/api/preview/banner-frame")
 def api_preview_banner_frame(timestamp: float = Query(2.0)):
     cfg = load_config()
-    banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
+    banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
     if not banner_alpha.exists():
         banner_alpha_cfg = PROJECT_ROOT / cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
         if banner_alpha_cfg.exists():
             banner_alpha = banner_alpha_cfg
-        else:
-            banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+        elif (PROJECT_ROOT / "data" / "banner_alpha.mov").exists():
+            banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
 
     if not banner_alpha.exists():
         preview_png = PROJECT_ROOT / "data" / "banner_test_preview.png"
