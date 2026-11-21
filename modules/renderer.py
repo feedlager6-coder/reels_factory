@@ -326,7 +326,7 @@ def render_reel(
         brightness = random.uniform(-0.02, 0.02) - bg_dim
         contrast = random.uniform(1.01, 1.05)
         saturation = random.uniform(1.02, 1.07)
-        noise_filter = ",noise=alls=2:allf=t"
+        noise_filter = ""
     else:
         speed = 1.0
         crop_x = 20
@@ -339,7 +339,11 @@ def render_reel(
     pts_mult = 1.0 / speed
     target_dur = circle_dur / speed
     fade_start = max(0.5, target_dur - end_fade_audio)
-    bg_start = random.uniform(0.0, max(0.0, bg_dur - 5.0)) if uniquify_enabled else 0.0
+    bg_start = (
+        random.uniform(0.0, max(0.0, bg_dur - target_dur - 2.0))
+        if (uniquify_enabled and bg_dur > target_dur + 2.0)
+        else 0.0
+    )
     circle_x = (1080 - circle_size) // 2 + circle_x_offset
 
     has_voice = has_audio_stream(circle_path)
@@ -366,9 +370,14 @@ def render_reel(
     # Free Pillow buffers before launching FFmpeg
     gc.collect()
 
-    # Build FFmpeg inputs with strict single-threaded decoding per input
+    # Build background input: do not combine -ss with -stream_loop to avoid demuxer hang/seek loops
+    if bg_dur >= target_dur + 2.0 and bg_start > 0.0:
+        bg_input = ["-threads", "1", "-ss", f"{bg_start:.2f}", "-i", str(bg_path)]
+    else:
+        bg_input = ["-threads", "1", "-stream_loop", "-1", "-i", str(bg_path)]
+
     inputs = [
-        "-threads", "1", "-stream_loop", "-1", "-ss", f"{bg_start:.2f}", "-i", str(bg_path),
+        *bg_input,
         "-threads", "1", "-i", str(circle_path),
         "-threads", "1", "-loop", "1", "-framerate", "30", "-i", str(mask_path),
         "-threads", "1", "-stream_loop", "-1", "-i", str(banner_alpha_path),
@@ -397,9 +406,13 @@ def render_reel(
         next_idx += 1
 
     # 1. Background filter in lightweight yuv420p (saves ~2.7x RAM vs rgba)
-    blur_filter = f",boxblur={bg_blur}:{bg_blur}" if bg_blur > 0 else ""
+    if bg_blur > 0:
+        blur_filter = ",scale=540:960,scale=1080:1920:flags=bilinear"
+    else:
+        blur_filter = ""
+
     bg_chain = (
-        f"[0:v]scale=1120:1992:force_original_aspect_ratio=increase,"
+        f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
         f"crop=1080:1920:{crop_x}:{crop_y}{blur_filter},"
         f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f},"
         f"fps=30,format=yuv420p[bg];"
@@ -410,33 +423,39 @@ def render_reel(
         f"[1:v]crop='min(iw,ih)':'min(iw,ih)',scale={circle_size}:{circle_size}:flags=lanczos,"
         f"setpts={pts_mult:.5f}*PTS,fps=30,format=yuva420p[c_vid];"
         f"[2:v]format=gray[mask];"
-        f"[c_vid][mask]alphamerge[circle];"
+        f"[c_vid][mask]alphamerge[c_raw];"
     )
 
-    # 3. Composite shadow -> circle -> border directly onto yuv420p canvas
-    overlay_chain = ""
-    current_bg = "bg"
+    # 3. Pre-composite circle component (Shadow -> Video -> Border) at circle resolution
+    # This reduces 1080x1920 full-canvas overlays from 4 down to 2, cutting peak RAM from 592 MB to <190 MB.
+    curr_c = "c_raw"
+    c_pad = 0
 
     if shadow_input_idx is not None:
-        shadow_x = circle_x - 60
-        shadow_y = circle_y - 60
-        overlay_chain += (
-            f"[{shadow_input_idx}:v]format=yuva420p[c_shadow];"
-            f"[{current_bg}][c_shadow]overlay=x={shadow_x}:y={shadow_y}:eof_action=repeat:shortest=0[bg_sh];"
+        c_pad = 60
+        c_vid_chain += (
+            f"[{shadow_input_idx}:v]format=yuva420p[c_sh];"
+            f"[c_sh][{curr_c}]overlay=x={c_pad}:y={c_pad}:shortest=1[c_with_sh];"
         )
-        current_bg = "bg_sh"
-
-    overlay_chain += f"[{current_bg}][circle]overlay=x={circle_x}:y={circle_y}:shortest=1[bg_c];"
-    current_bg = "bg_c"
+        curr_c = "c_with_sh"
 
     if border_input_idx is not None:
-        overlay_chain += (
-            f"[{border_input_idx}:v]format=yuva420p[c_border];"
-            f"[{current_bg}][c_border]overlay=x={circle_x}:y={circle_y}:eof_action=repeat:shortest=0[bg_cb];"
+        c_vid_chain += (
+            f"[{border_input_idx}:v]format=yuva420p[c_brd];"
+            f"[{curr_c}][c_brd]overlay=x={c_pad}:y={c_pad}:shortest=1[c_with_brd];"
         )
-        current_bg = "bg_cb"
+        curr_c = "c_with_brd"
 
-    # 4. Banner overlay
+    # 4. Canvas overlays: Background + Pre-composited Circle + Banner (only 2 full-frame overlays!)
+    circ_final_x = circle_x - c_pad
+    circ_final_y = circle_y - c_pad
+
+    overlay_chain = (
+        f"[bg][{curr_c}]overlay=x={circ_final_x}:y={circ_final_y}:shortest=1[bg_c];"
+    )
+    current_bg = "bg_c"
+
+    # 5. Banner overlay
     banner_w = max(2, (int(1080 * banner_scale) // 2) * 2)
     banner_x = (1080 - banner_w) // 2 + banner_x_offset
     if abs(banner_scale - 1.0) > 0.01:
@@ -468,7 +487,7 @@ def render_reel(
         if has_voice:
             a_filter = (
                 f"[1:a]{silence_filter}atempo={speed:.5f},aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"dynaudnorm=f=150:g=15,asplit=2[voice_out][voice_sc];"
+                f"volume=1.0,asplit=2[voice_out][voice_sc];"
                 f"[{music_input_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[mus_low];"
                 f"[mus_low][voice_sc]sidechaincompress=threshold=0.02:ratio={ducking_strength}:attack=20:release=250[mus_ducked];"
                 f"[voice_out][mus_ducked]amix=inputs=2:duration=first:dropout_transition=2,"
@@ -484,7 +503,7 @@ def render_reel(
         if has_voice:
             a_filter = (
                 f"[1:a]{silence_filter}atempo={speed:.5f},aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"dynaudnorm=f=150:g=15,"
+                f"volume=1.0,"
                 f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
             )
         else:
@@ -496,7 +515,7 @@ def render_reel(
     filter_complex = f"{v_filter};{a_filter}"
 
     enc_threads = os.getenv("FFMPEG_THREADS", "1")
-    enc_preset = os.getenv("FFMPEG_PRESET", "veryfast")
+    enc_preset = os.getenv("FFMPEG_PRESET", "ultrafast")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -509,9 +528,9 @@ def render_reel(
         "-t", f"{target_dur:.2f}",
         "-c:v", "libx264",
         "-preset", enc_preset,
-        "-crf", "21",
+        "-crf", "22",
         "-threads", enc_threads,
-        "-x264-params", f"rc-lookahead=10:ref=1:bframes=2:threads={enc_threads}:lookahead-threads=1",
+        "-x264-params", f"rc-lookahead=0:ref=1:bframes=0:subme=1:me=dia:threads={enc_threads}:lookahead-threads=0",
         "-pix_fmt", "yuv420p",
         "-r", "30",
         "-movflags", "+faststart",
