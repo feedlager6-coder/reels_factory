@@ -12,6 +12,8 @@ import requests
 from modules.config import load_config
 from modules.database import (
     get_account_state,
+    get_daily_posted_count,
+    get_db_connection,
     get_due_approved_videos,
     init_account,
     set_account_paused,
@@ -120,45 +122,104 @@ def check_and_refresh_token(account_name: str) -> Optional[str]:
 
 def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None) -> str:
     """
-    Computes scheduled_at ISO UTC time based on active hours, posts_per_day and jitter.
+    Computes scheduled_at ISO UTC time based on active hours, posts_per_day,
+    existing approved schedule for this account, and jitter.
+    Guarantees natural, evenly spaced publications across active hours without collisions.
     """
     if cfg is None:
         cfg = load_config()
     acc_cfg = cfg.get("accounts", {}).get(account_name, {})
     hours_str = acc_cfg.get("active_hours", "09:00-23:00")
-    jitter_min = acc_cfg.get("jitter_minutes", 25)
+    jitter_min = int(acc_cfg.get("jitter_minutes", 20))
+    posts_per_day = max(1, int(acc_cfg.get("posts_per_day", 3)))
 
     try:
         start_h, end_h = [int(x.split(":")[0]) for x in hours_str.split("-")]
     except Exception:
         start_h, end_h = 9, 23
 
-    now = datetime.datetime.now(timezone.utc)
-    target_date = now.date()
+    # Calculate optimal interval between posts in minutes
+    total_active_minutes = max(60, (end_h - start_h) * 60)
+    interval_minutes = max(10, total_active_minutes // posts_per_day)
 
-    # If current hour is past active hours, schedule for tomorrow
-    if now.hour >= end_h:
-        target_date += datetime.timedelta(days=1)
-        sched_hour = start_h
-    elif now.hour < start_h:
-        sched_hour = start_h
+    now_utc = datetime.datetime.now(timezone.utc)
+
+    # 1. Query the latest scheduled video for this account
+    latest_sched_dt = None
+    with get_db_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT scheduled_at FROM videos 
+            WHERE status = 'APPROVED' 
+              AND account_name = ? 
+              AND scheduled_at IS NOT NULL
+            ORDER BY scheduled_at DESC LIMIT 1
+            """,
+            (account_name,),
+        ).fetchone()
+        if row and row["scheduled_at"]:
+            try:
+                dt = datetime.datetime.fromisoformat(row["scheduled_at"])
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                latest_sched_dt = dt
+            except Exception:
+                latest_sched_dt = None
+
+    # 2. Determine target scheduled time
+    if latest_sched_dt and latest_sched_dt > now_utc:
+        # Schedule after the last scheduled video
+        max_j = min(jitter_min, max(3, interval_minutes // 4))
+        jitter = random.randint(-max_j, max_j)
+        target_dt = latest_sched_dt + datetime.timedelta(minutes=interval_minutes + jitter)
     else:
-        sched_hour = now.hour + 1
+        # No upcoming approved videos in queue. Check today's posts count.
+        today_posted = get_daily_posted_count(account_name=account_name)
+        if today_posted >= posts_per_day or now_utc.hour >= end_h:
+            # Daily quota reached or active window ended -> schedule for tomorrow
+            tomorrow = now_utc.date() + datetime.timedelta(days=1)
+            target_dt = datetime.datetime(
+                year=tomorrow.year,
+                month=tomorrow.month,
+                day=tomorrow.day,
+                hour=start_h,
+                minute=random.randint(5, 25),
+                tzinfo=timezone.utc,
+            )
+        elif now_utc.hour < start_h:
+            # Before active hours -> start today at start_h
+            target_dt = datetime.datetime(
+                year=now_utc.year,
+                month=now_utc.month,
+                day=now_utc.day,
+                hour=start_h,
+                minute=random.randint(5, 25),
+                tzinfo=timezone.utc,
+            )
+        else:
+            # Active hours right now: schedule for now + interval or quick lead-in (10-25 min)
+            lead = max(10, min(interval_minutes, 30))
+            target_dt = now_utc + datetime.timedelta(minutes=lead + random.randint(-3, 8))
 
-    jitter = random.randint(-jitter_min, jitter_min)
-    sched_dt = datetime.datetime(
-        year=target_date.year,
-        month=target_date.month,
-        day=target_date.day,
-        hour=sched_hour,
-        minute=random.randint(0, 59),
-        tzinfo=timezone.utc,
-    ) + datetime.timedelta(minutes=jitter)
+    # 3. Check if target_dt is past end_h of that day
+    if target_dt.hour >= end_h:
+        next_day = target_dt.date() + datetime.timedelta(days=1)
+        target_dt = datetime.datetime(
+            year=next_day.year,
+            month=next_day.month,
+            day=next_day.day,
+            hour=start_h,
+            minute=random.randint(5, 25),
+            tzinfo=timezone.utc,
+        )
+    elif target_dt.hour < start_h:
+        target_dt = target_dt.replace(hour=start_h, minute=random.randint(5, 25))
 
-    if sched_dt <= now:
-        sched_dt = now + datetime.timedelta(minutes=random.randint(15, 60))
+    # 4. Final safety guard: ensure target_dt is in the future
+    if target_dt <= now_utc:
+        target_dt = now_utc + datetime.timedelta(minutes=5)
 
-    return sched_dt.isoformat()
+    return target_dt.isoformat()
 
 
 async def send_telegram_alert(message: str, parse_mode: Optional[str] = "HTML", is_alert: bool = False):

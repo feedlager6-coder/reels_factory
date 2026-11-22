@@ -304,7 +304,11 @@ def collect_from_all_channels(limit_batch: Optional[int] = None, return_details:
 
     tg_cfg = cfg.get("telegram", {})
     channels = tg_cfg.get("channels", [])
-    max_queue_buffer = int(tg_cfg.get("max_queue_buffer", 10))
+    configured_buffer = int(tg_cfg.get("max_queue_buffer", 10))
+    accounts = cfg.get("accounts", {})
+    total_ppd = sum(int(a.get("posts_per_day", 3)) for a in accounts.values()) if accounts else 3
+    # Dynamic buffer: at least configured_buffer, scales with total daily target up to safe 25 limit (~125 MB)
+    max_queue_buffer = max(configured_buffer, min(25, total_ppd))
     min_dur = int(tg_cfg.get("min_duration", 6))
     max_dur = int(tg_cfg.get("max_duration", 58))
 

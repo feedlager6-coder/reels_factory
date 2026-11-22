@@ -349,8 +349,9 @@ async def show_posts_menu(target: types.Message | types.CallbackQuery):
     accounts = sync_and_get_accounts(cfg)
 
     text = (
-        "⚙️ <b>Лимит постов в день на аккаунт:</b>\n\n"
-        "Выберите аккаунт и число публикаций в сутки (от 1 до 10):\n"
+        "⚙️ <b>Количество публикаций в день:</b>\n\n"
+        "Настройте суточную норму для каждого аккаунта кнопками или установите любое число командой:\n"
+        "<code>/set_posts &lt;acc&gt; &lt;число&gt;</code> (без ограничений, например <code>/set_posts acc1 15</code>)\n\n"
     )
     buttons = []
     for a in accounts:
@@ -358,9 +359,10 @@ async def show_posts_menu(target: types.Message | types.CallbackQuery):
         ppd = a["posts_per_day"]
         text += f"• <code>{html.escape(acc)}</code>: <b>{ppd}</b> постов/день\n"
         buttons.append([
-            InlineKeyboardButton(text=f"{acc}: ➖", callback_data=f"ppd_{acc}_{max(1, ppd - 1)}"),
-            InlineKeyboardButton(text=f"{acc}: {ppd}/день", callback_data="noop"),
-            InlineKeyboardButton(text=f"{acc}: ➕", callback_data=f"ppd_{acc}_{min(10, ppd + 1)}"),
+            InlineKeyboardButton(text=f"{acc}: -1", callback_data=f"ppd_{acc}_{max(1, ppd - 1)}"),
+            InlineKeyboardButton(text=f"{ppd}/день", callback_data="noop"),
+            InlineKeyboardButton(text="+1", callback_data=f"ppd_{acc}_{ppd + 1}"),
+            InlineKeyboardButton(text="+5", callback_data=f"ppd_{acc}_{ppd + 5}"),
         ])
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)

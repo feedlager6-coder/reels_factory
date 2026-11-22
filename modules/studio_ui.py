@@ -3846,8 +3846,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <input type="text" id="ig_userid_${accKey}" class="text-input" value="${acc.instagram_account_id || envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || ''}" placeholder="Заполнится автоматически при проверке" onchange="config.accounts['${accKey}'].instagram_account_id = this.value.trim(); envVars['IG_${accKey.toUpperCase()}_USER_ID'] = this.value.trim()">
             </div>
             <div class="input-group">
-              <div class="input-label">Постов в день (лимит расписания)</div>
-              <input type="number" class="text-input" min="1" max="10" value="${acc.posts_per_day || 3}" onchange="config.accounts['${accKey}'].posts_per_day = parseInt(this.value)">
+              <div class="input-label">Постов в день (суточная норма)</div>
+              <input type="number" class="text-input" min="1" max="100" value="${acc.posts_per_day || 3}" onchange="config.accounts['${accKey}'].posts_per_day = parseInt(this.value); saveConfigSilently();">
             </div>
           </div>
 
