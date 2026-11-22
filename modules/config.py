@@ -665,3 +665,50 @@ def cleanup_temporary_files() -> Dict[str, Any]:
         "freed_mb": freed_mb,
         "cleaned_count": len(cleaned_items) + len(vol_res.get("cleaned_files", [])),
     }
+
+
+def get_effective_cover_path(
+    video_record: Optional[Dict[str, Any]] = None,
+    account_name: Optional[str] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
+    """
+    Finds the cover image path for a video:
+    1. Video-specific cover (from video_record["cover_path"])
+    2. Account-specific cover (from cfg["accounts"][acc]["cover_path"])
+    3. Global default cover (from cfg["default_cover"] or cfg["paths"]["default_cover"])
+    Returns resolved Path if file exists on disk, otherwise None.
+    """
+    if cfg is None:
+        cfg = load_config()
+
+    candidates = []
+
+    # 1. Video-specific
+    if video_record and video_record.get("cover_path"):
+        candidates.append(video_record["cover_path"])
+
+    # 2. Account-specific
+    acc = account_name or (video_record.get("account_name") if video_record else None)
+    if acc:
+        acc_cfg = cfg.get("accounts", {}).get(acc, {})
+        if acc_cfg.get("cover_path"):
+            candidates.append(acc_cfg["cover_path"])
+
+    # 3. Global default cover
+    if cfg.get("default_cover"):
+        candidates.append(cfg["default_cover"])
+    paths_dict = cfg.get("paths", {})
+    if paths_dict.get("default_cover"):
+        candidates.append(paths_dict["default_cover"])
+
+    for c in candidates:
+        if not c:
+            continue
+        p = Path(c)
+        if not p.is_absolute():
+            p = PROJECT_ROOT / p
+        if p.exists() and p.is_file():
+            return p
+
+    return None

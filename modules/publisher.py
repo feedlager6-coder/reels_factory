@@ -40,24 +40,35 @@ def get_graph_base_url(access_token: str) -> str:
     return "https://graph.instagram.com/v24.0"
 
 
-def publish_reel(ig_user_id: str, access_token: str, video_public_url: str, caption: str) -> str:
+def publish_reel(
+    ig_user_id: str,
+    access_token: str,
+    video_public_url: str,
+    caption: str,
+    cover_public_url: Optional[str] = None,
+) -> str:
     """
     Official 3-step Reels publishing.
     Supports both Instagram Login tokens (graph.instagram.com)
     and Meta Unified Login / System User tokens (graph.facebook.com).
+    Optionally accepts cover_public_url for custom Reel cover thumbnail.
     """
     base_url = get_graph_base_url(access_token)
 
     # Step 1: Create media container
+    payload = {
+        "media_type": "REELS",
+        "video_url": video_public_url,
+        "caption": caption,
+        "share_to_feed": "true",
+        "access_token": access_token,
+    }
+    if cover_public_url:
+        payload["cover_url"] = cover_public_url
+
     r1 = requests.post(
         f"{base_url}/{ig_user_id}/media",
-        data={
-            "media_type": "REELS",
-            "video_url": video_public_url,
-            "caption": caption,
-            "share_to_feed": "true",
-            "access_token": access_token,
-        },
+        data=payload,
         timeout=30,
     )
     d1 = r1.json()
@@ -303,6 +314,35 @@ def temp_public_video_url(local_path: Path) -> Generator[str, None, None]:
             unregister_public_media(token)
 
 
+@contextmanager
+def temp_public_cover_url(local_path: Path) -> Generator[str, None, None]:
+    """
+    Yields a public URL for a cover image:
+    - If Cloudflare R2 is configured, uploads to R2 and auto-deletes.
+    - Otherwise, registers with local Railway direct serving via PUBLIC_BASE_URL/public_media/{token}.jpg
+      and auto-unregisters.
+    """
+    if is_r2_configured():
+        with temp_r2_upload(local_path, content_type="image/jpeg") as (public_url, obj_key):
+            yield public_url
+    else:
+        public_base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        if not public_base:
+            raise ValueError(
+                "Neither Cloudflare R2 nor PUBLIC_BASE_URL is configured in .env for direct media serving."
+            )
+        from modules.studio_ui import register_public_media, unregister_public_media
+
+        token = uuid.uuid4().hex
+        register_public_media(token, local_path)
+        ext = local_path.suffix.lower() if local_path.suffix.lower() in (".jpg", ".jpeg", ".png") else ".jpg"
+        public_url = f"{public_base}/public_media/{token}{ext}"
+        try:
+            yield public_url
+        finally:
+            unregister_public_media(token)
+
+
 async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     """
     Publishes a single due video:
@@ -345,18 +385,34 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
         print(f"⚠️ Neither Cloudflare R2 nor PUBLIC_BASE_URL configured, cannot publish video ID {vid_id}")
         return False
 
+    # Check if a custom cover is available (video-specific -> account-specific -> global default)
+    from modules.config import get_effective_cover_path
+    effective_cover = get_effective_cover_path(video_record, account_name, cfg)
+
     print(f"📤 [Publisher] Starting publish flow for video ID {vid_id} -> {account_name}...")
 
     try:
         # Context manager guarantees cleanup in finally block
         with temp_public_video_url(rendered_path) as public_url:
             print(f"   Public Video URL: {public_url}")
-            media_id = publish_reel(
-                ig_user_id=ig_user_id,
-                access_token=access_token,
-                video_public_url=public_url,
-                caption=caption,
-            )
+            if effective_cover and effective_cover.exists():
+                print(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name}")
+                with temp_public_cover_url(effective_cover) as public_cover_url:
+                    print(f"   Public Cover URL: {public_cover_url}")
+                    media_id = publish_reel(
+                        ig_user_id=ig_user_id,
+                        access_token=access_token,
+                        video_public_url=public_url,
+                        caption=caption,
+                        cover_public_url=public_cover_url,
+                    )
+            else:
+                media_id = publish_reel(
+                    ig_user_id=ig_user_id,
+                    access_token=access_token,
+                    video_public_url=public_url,
+                    caption=caption,
+                )
 
         now_str = datetime.datetime.now(timezone.utc).isoformat()
         update_video(vid_id, status="POSTED", ig_media_id=media_id)
@@ -371,10 +427,11 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
             from modules.database import get_daily_posted_count
             posted_today = get_daily_posted_count(account_name=account_name)
             target_ppd = int(cfg.get("accounts", {}).get(account_name, {}).get("posts_per_day", 3))
+            cover_info = f"\n🖼️ Обложка: <code>{effective_cover.name}</code>" if (effective_cover and effective_cover.exists()) else ""
             alert_text = (
                 f"🎬 <b>Новый Reel #{vid_id} опубликован!</b>\n"
                 f"Профиль: <code>{account_name}</code>\n"
-                f"IG Media ID: <code>{media_id}</code>\n\n"
+                f"IG Media ID: <code>{media_id}</code>{cover_info}\n\n"
                 f"📊 <b>Выложено сегодня:</b> {posted_today} из {target_ppd} роликов."
             )
             if posted_today >= target_ppd:

@@ -67,11 +67,14 @@ default_captions:
 - Делись с друзьями прямо сейчас! 🚀
 - А что вы думаете по этому поводу? Пишите в комменты 👇
 - Каждый день новый контент — подпишись! ✨
+default_cover: ''
 paths:
   banner_raw: assets/banner_green.mp4
   banner_alpha: assets/banner_alpha.mov
   music_dir: assets/music
   masks_dir: assets/masks
+  covers_dir: data/uploads/covers
+  default_cover: ''
   input_local: data/input_local
   rendered_dir: data/rendered
   raw_dir: data/raw

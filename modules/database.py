@@ -37,13 +37,14 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 ig_media_id TEXT,
                 qa_score REAL,
                 duration REAL,
+                cover_path TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
             """
         )
         # Migrate columns if DB existed earlier without them
-        for col, col_type in [("qa_score", "REAL"), ("duration", "REAL")]:
+        for col, col_type in [("qa_score", "REAL"), ("duration", "REAL"), ("cover_path", "TEXT")]:
             try:
                 conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {col_type};")
             except sqlite3.OperationalError:
@@ -86,6 +87,7 @@ def add_video(
     status: str = "NEW",
     duration: Optional[float] = None,
     qa_score: Optional[float] = None,
+    cover_path: Optional[str] = None,
     db_path: Optional[Path] = None,
 ) -> Optional[int]:
     """Adds a new video record or ignores if duplicate source_key."""
@@ -96,9 +98,9 @@ def add_video(
                 """
                 INSERT INTO videos (
                     source_key, account_name, raw_path, caption, status,
-                    duration, qa_score, created_at, updated_at
+                    duration, qa_score, cover_path, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     source_key,
@@ -108,6 +110,7 @@ def add_video(
                     status,
                     duration,
                     qa_score,
+                    cover_path,
                     now,
                     now,
                 ),
@@ -212,6 +215,7 @@ def update_video(
     account_name: Optional[str] = None,
     qa_score: Optional[float] = None,
     duration: Optional[float] = None,
+    cover_path: Optional[str] = None,
     db_path: Optional[Path] = None,
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()
@@ -245,6 +249,9 @@ def update_video(
     if duration is not None:
         updates.append("duration = ?")
         params.append(duration)
+    if cover_path is not None:
+        updates.append("cover_path = ?")
+        params.append(cover_path)
 
     params.append(video_id)
     query = f"UPDATE videos SET {', '.join(updates)} WHERE id = ?"

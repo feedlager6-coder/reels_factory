@@ -54,9 +54,9 @@ def test_r2_connection() -> Tuple[bool, str]:
         return False, f"Ошибка подключения к R2: {e}"
 
 
-def upload_to_r2(local_path: Path, key: Optional[str] = None) -> Tuple[str, str]:
+def upload_to_r2(local_path: Path, key: Optional[str] = None, content_type: Optional[str] = None) -> Tuple[str, str]:
     """
-    Uploads a video file to Cloudflare R2 with ContentType="video/mp4".
+    Uploads a video or image file to Cloudflare R2.
     Returns: (public_url, key)
     """
     if not local_path.exists():
@@ -69,12 +69,21 @@ def upload_to_r2(local_path: Path, key: Optional[str] = None) -> Tuple[str, str]
     if not key:
         key = f"reels/{uuid.uuid4().hex}_{local_path.name}"
 
+    if not content_type:
+        ext = local_path.suffix.lower()
+        if ext in (".jpg", ".jpeg"):
+            content_type = "image/jpeg"
+        elif ext == ".png":
+            content_type = "image/png"
+        else:
+            content_type = "video/mp4"
+
     with open(local_path, "rb") as f:
         client.put_object(
             Bucket=bucket_name,
             Key=key,
             Body=f,
-            ContentType="video/mp4",
+            ContentType=content_type,
         )
 
     public_url = f"{public_base}/{key}" if public_base else f"https://{bucket_name}.r2.cloudflarestorage.com/{key}"
@@ -94,12 +103,12 @@ def delete_from_r2(key: str) -> bool:
 
 
 @contextmanager
-def temp_r2_upload(local_path: Path, key: Optional[str] = None) -> Generator[Tuple[str, str], None, None]:
+def temp_r2_upload(local_path: Path, key: Optional[str] = None, content_type: Optional[str] = None) -> Generator[Tuple[str, str], None, None]:
     """
-    Context manager that uploads an MP4 to R2, yields (public_url, key),
+    Context manager that uploads a file to R2, yields (public_url, key),
     and guarantees deletion of the R2 object in the finally block.
     """
-    public_url, obj_key = upload_to_r2(local_path, key=key)
+    public_url, obj_key = upload_to_r2(local_path, key=key, content_type=content_type)
     try:
         yield public_url, obj_key
     finally:

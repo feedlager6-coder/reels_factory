@@ -1317,33 +1317,41 @@ async def send_video_for_review(bot: Bot, video_record: dict):
         ]
     )
 
+    from modules.config import get_effective_cover_path
+    effective_cover = get_effective_cover_path(video_record, acc, cfg)
+    cover_line = f"\n🖼️ <b>Обложка:</b> <code>{html.escape(effective_cover.name)}</code>" if (effective_cover and effective_cover.exists()) else ""
+
     caption_text = (
         f"🎬 <b>Новый Reel готов к проверке</b>\n"
         f"Профиль: <code>{html.escape(str(acc))}</code> (ID #{vid_id})\n"
-        f"Подпись: {html.escape(str(caption))}\n\n"
+        f"Подпись: {html.escape(str(caption))}"
+        f"{cover_line}\n\n"
         f"<i>💡 Чтобы сменить описание, нажмите «✏️ Изменить описание» или просто ответьте на это видео текстом.</i>"
     )
 
-    # Generate crisp vertical 9:16 thumbnail (360x640) for perfect Telegram mobile presentation
-    thumb_path = rendered_path.with_suffix(".thumb.jpg")
-    if not thumb_path.exists():
-        try:
-            subprocess.run(
-                [
-                    get_ffmpeg_bin(), "-y",
-                    "-ss", "00:00:01",
-                    "-i", str(rendered_path),
-                    "-vframes", "1",
-                    "-vf", "scale=360:640:force_original_aspect_ratio=decrease,pad=360:640:(ow-iw)/2:(oh-ih)/2",
-                    "-q:v", "3",
-                    str(thumb_path),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-        except Exception as e:
-            logger.warning(f"Failed to generate thumbnail for {rendered_path}: {e}")
+    # Use custom cover for thumbnail or generate crisp vertical 9:16 thumbnail (360x640)
+    if effective_cover and effective_cover.exists():
+        thumb_path = effective_cover
+    else:
+        thumb_path = rendered_path.with_suffix(".thumb.jpg")
+        if not thumb_path.exists():
+            try:
+                subprocess.run(
+                    [
+                        get_ffmpeg_bin(), "-y",
+                        "-ss", "00:00:01",
+                        "-i", str(rendered_path),
+                        "-vframes", "1",
+                        "-vf", "scale=360:640:force_original_aspect_ratio=decrease,pad=360:640:(ow-iw)/2:(oh-ih)/2",
+                        "-q:v", "3",
+                        str(thumb_path),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to generate thumbnail for {rendered_path}: {e}")
 
     video_file = FSInputFile(str(rendered_path))
     thumb_file = FSInputFile(str(thumb_path)) if thumb_path.exists() else None

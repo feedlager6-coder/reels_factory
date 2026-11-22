@@ -250,21 +250,30 @@ def health_check():
     return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
 
 
-@app.api_route("/public_media/{token}.mp4", methods=["GET", "HEAD"])
-def serve_public_media(token: str):
+@app.api_route("/public_media/{token_name}", methods=["GET", "HEAD"])
+def serve_public_media(token_name: str):
     """
-    Publicly serves rendered Reels for Instagram Graph API download
+    Publicly serves rendered Reels and covers for Instagram Graph API download
     with full HTTP Range request support. Does not require authentication.
     """
+    token = token_name.split(".")[0]
     if token not in PUBLIC_MEDIA_TOKENS:
         raise HTTPException(status_code=404, detail="Media token not found or expired")
     file_path = PUBLIC_MEDIA_TOKENS[token]
     if not file_path.exists():
         PUBLIC_MEDIA_TOKENS.pop(token, None)
         raise HTTPException(status_code=404, detail="Media file missing")
+
+    ext = file_path.suffix.lower()
+    media_type = "video/mp4"
+    if ext in (".jpg", ".jpeg"):
+        media_type = "image/jpeg"
+    elif ext == ".png":
+        media_type = "image/png"
+
     return FileResponse(
         file_path,
-        media_type="video/mp4",
+        media_type=media_type,
         headers={
             "Accept-Ranges": "bytes",
             "Content-Disposition": f'inline; filename="{file_path.name}"',
@@ -755,6 +764,180 @@ def api_delete_music(filename: str):
             pass
 
     return {"status": "ok"}
+
+
+class SetDefaultCoverRequest(BaseModel):
+    cover_path: Optional[str] = ""
+
+
+class SetVideoCoverRequest(BaseModel):
+    cover_path: Optional[str] = None
+
+
+@app.get("/api/assets/covers")
+def api_get_covers():
+    """Returns available video cover images and current default cover."""
+    covers_dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "covers",
+        PROJECT_ROOT / "assets" / "covers",
+    ]
+    covers = []
+    seen = set()
+    for cdir in covers_dirs:
+        if cdir.exists():
+            for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
+                for p in cdir.glob(ext):
+                    if p.name not in seen:
+                        seen.add(p.name)
+                        rel_path = str(p.relative_to(PROJECT_ROOT)).replace("\\", "/")
+                        covers.append({
+                            "name": p.name,
+                            "rel_path": rel_path,
+                            "size_kb": round(p.stat().st_size / 1024, 1),
+                            "url": f"/api/preview/cover/{p.name}",
+                        })
+    cfg = load_config(CONFIG_PATH)
+    default_cover = cfg.get("default_cover") or cfg.get("paths", {}).get("default_cover", "")
+    return {
+        "covers": covers,
+        "default_cover": default_cover,
+        "default_cover_url": f"/api/preview/cover/{Path(default_cover).name}" if default_cover else None,
+    }
+
+
+@app.get("/api/preview/cover/{filename}")
+def api_preview_cover(filename: str):
+    """Serves a cover image for preview."""
+    for cdir in [PROJECT_ROOT / "data" / "uploads" / "covers", PROJECT_ROOT / "assets" / "covers"]:
+        p = cdir / filename
+        if p.exists() and p.is_file():
+            ext = p.suffix.lower()
+            media_type = "image/jpeg" if ext in (".jpg", ".jpeg") else f"image/{ext.lstrip('.')}"
+            return FileResponse(p, media_type=media_type)
+    raise HTTPException(status_code=404, detail="Cover file not found")
+
+
+@app.post("/api/assets/covers/upload")
+async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = Query(True)):
+    """Uploads a cover image, automatically converts/optimizes to standard RGB JPEG for Meta Reels."""
+    upload_dir = PROJECT_ROOT / "data" / "uploads" / "covers"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+    stem = Path(file.filename).stem
+    safe_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in stem)
+    target_filename = f"{safe_stem}.jpg"
+    target_path = upload_dir / target_filename
+
+    try:
+        import io
+        from PIL import Image
+        img = Image.open(io.BytesIO(raw_bytes))
+        if img.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", img.size, (0, 0, 0))
+            bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
+            img = bg
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+        img.save(target_path, "JPEG", quality=95, optimize=True)
+    except Exception:
+        with open(target_path, "wb") as f:
+            f.write(raw_bytes)
+
+    rel_path = str(target_path.relative_to(PROJECT_ROOT)).replace("\\", "/")
+
+    if set_as_default:
+        cfg = load_config(CONFIG_PATH)
+        cfg["default_cover"] = rel_path
+        if "paths" not in cfg:
+            cfg["paths"] = {}
+        cfg["paths"]["default_cover"] = rel_path
+        save_config(cfg, CONFIG_PATH)
+
+        root_cfg = PROJECT_ROOT / "config.yaml"
+        if root_cfg.exists() and root_cfg != CONFIG_PATH:
+            try:
+                rcfg = load_config(root_cfg)
+                rcfg["default_cover"] = rel_path
+                save_config(rcfg, root_cfg)
+            except Exception:
+                pass
+
+    return {
+        "status": "ok",
+        "filename": target_filename,
+        "rel_path": rel_path,
+        "url": f"/api/preview/cover/{target_filename}",
+        "set_as_default": set_as_default,
+    }
+
+
+@app.post("/api/settings/default-cover")
+def api_set_default_cover(payload: SetDefaultCoverRequest):
+    """Sets or clears global default cover for all published Reels."""
+    cover_path = payload.cover_path.strip() if payload.cover_path else ""
+    cfg = load_config(CONFIG_PATH)
+    cfg["default_cover"] = cover_path
+    if "paths" not in cfg:
+        cfg["paths"] = {}
+    cfg["paths"]["default_cover"] = cover_path
+    save_config(cfg, CONFIG_PATH)
+
+    root_cfg = PROJECT_ROOT / "config.yaml"
+    if root_cfg.exists() and root_cfg != CONFIG_PATH:
+        try:
+            rcfg = load_config(root_cfg)
+            rcfg["default_cover"] = cover_path
+            save_config(rcfg, root_cfg)
+        except Exception:
+            pass
+
+    return {"status": "ok", "default_cover": cover_path}
+
+
+@app.delete("/api/assets/covers/{filename}")
+def api_delete_cover(filename: str):
+    """Deletes an uploaded cover image file."""
+    for cdir in [PROJECT_ROOT / "data" / "uploads" / "covers", PROJECT_ROOT / "assets" / "covers"]:
+        p = cdir / filename
+        if p.exists() and p.is_file():
+            try:
+                p.unlink()
+            except Exception as e:
+                logger.warning(f"Failed to delete cover {p}: {e}")
+
+    # If it was default_cover, clear it
+    cfg = load_config(CONFIG_PATH)
+    default_cover = cfg.get("default_cover", "")
+    if filename in default_cover:
+        cfg["default_cover"] = ""
+        if "paths" in cfg and "default_cover" in cfg["paths"]:
+            cfg["paths"]["default_cover"] = ""
+        save_config(cfg, CONFIG_PATH)
+        root_cfg = PROJECT_ROOT / "config.yaml"
+        if root_cfg.exists() and root_cfg != CONFIG_PATH:
+            try:
+                rcfg = load_config(root_cfg)
+                rcfg["default_cover"] = ""
+                save_config(rcfg, root_cfg)
+            except Exception:
+                pass
+
+    return {"status": "ok"}
+
+
+@app.post("/api/queue/{video_id}/cover")
+def api_set_video_cover(video_id: int, payload: SetVideoCoverRequest):
+    """Sets or clears custom cover for a specific video in the queue."""
+    video = get_video_by_id(video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+    cpath = payload.cover_path.strip() if payload.cover_path else None
+    update_video(video_id=video_id, cover_path=cpath)
+    return {"status": "ok", "video_id": video_id, "cover_path": cpath}
 
 
 @app.get("/api/volume-disk-usage")
@@ -3066,6 +3249,44 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
+      <!-- Section: Video Cover for all videos -->
+      <div class="section-card">
+        <div class="section-title">
+          <span>🖼️ Обложка для видео (Reels Cover / Thumbnail)</span>
+          <span class="section-badge">Для всех видео</span>
+        </div>
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px;">
+          Установите единую обложку для всех публикуемых Reels. При постинге обложка автоматически передаётся в Instagram API (параметр <code>cover_url</code>). Если обложка не задана, Instagram использует стандартный первый кадр видео.
+        </div>
+
+        <div id="defaultCoverPreviewWrap" style="display: flex; gap: 20px; align-items: flex-start;">
+          <div id="defaultCoverImgContainer" style="width: 120px; height: 213px; background: rgba(0,0,0,0.35); border-radius: 12px; border: 1px dashed var(--border); display: flex; align-items: center; justify-content: center; overflow: hidden; flex-shrink: 0; box-shadow: 0 4px 12px rgba(0,0,0,0.2);">
+            <span id="defaultCoverEmptyText" style="font-size: 11px; color: var(--text-muted); text-align: center; padding: 10px;">Нет активной обложки</span>
+            <img id="defaultCoverImg" src="" style="width: 100%; height: 100%; object-fit: cover; display: none;">
+          </div>
+
+          <div style="flex: 1; display: flex; flex-direction: column; gap: 8px;">
+            <div id="defaultCoverInfo" style="font-size: 13px; color: var(--text);">
+              <b>Статус:</b> <span id="defaultCoverStatusText" style="color: var(--text-muted);">Не установлена (Instagram использует первый кадр)</span>
+            </div>
+            <div id="defaultCoverPathText" style="font-size: 12px; color: var(--text-muted); font-family: monospace;"></div>
+
+            <div style="display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap;">
+              <input type="file" id="coverFileInput" accept="image/jpeg,image/png,image/webp" style="display: none;" onchange="uploadCoverFile(this)">
+              <button type="button" class="btn-primary" style="padding: 7px 16px; font-size: 13px;" onclick="document.getElementById('coverFileInput').click()">
+                📁 Загрузить обложку для всех видео
+              </button>
+              <button type="button" id="btnDeleteCover" class="btn-secondary" style="color: var(--danger); padding: 7px 14px; font-size: 13px; display: none;" onclick="removeDefaultCover()">
+                🗑️ Удалить обложку
+              </button>
+            </div>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 6px; line-height: 1.5;">
+              💡 <b>Рекомендация:</b> Загружайте вертикальное изображение с соотношением сторон <b>9:16 (1080x1920)</b>. Поддерживаются JPG, PNG, WEBP — система автоматически конвертирует и оптимизирует изображение в чистый JPEG для Meta Reels API.
+            </div>
+          </div>
+        </div>
+      </div>
+
     </div>
   </div>
 
@@ -3283,6 +3504,116 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       renderTelegramChannelsUI();
       renderInstagramAccountsConfig();
+      loadCoversUI();
+    }
+
+    // --- Video Cover Management ---
+    async function loadCoversUI() {
+      try {
+        const res = await fetch("/api/assets/covers");
+        const data = await res.json();
+        const defCover = data.default_cover || "";
+        const imgEl = document.getElementById("defaultCoverImg");
+        const emptyEl = document.getElementById("defaultCoverEmptyText");
+        const statusEl = document.getElementById("defaultCoverStatusText");
+        const pathEl = document.getElementById("defaultCoverPathText");
+        const btnDelete = document.getElementById("btnDeleteCover");
+
+        if (defCover && data.default_cover_url) {
+          if (imgEl) {
+            imgEl.src = data.default_cover_url + "?t=" + Date.now();
+            imgEl.style.display = "block";
+          }
+          if (emptyEl) emptyEl.style.display = "none";
+          if (statusEl) {
+            statusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">✅ Установлена для всех видео</span>`;
+          }
+          if (pathEl) {
+            pathEl.textContent = `Файл: ${defCover}`;
+          }
+          if (btnDelete) btnDelete.style.display = "inline-flex";
+        } else {
+          if (imgEl) {
+            imgEl.src = "";
+            imgEl.style.display = "none";
+          }
+          if (emptyEl) emptyEl.style.display = "block";
+          if (statusEl) {
+            statusEl.innerHTML = `<span style="color: var(--text-muted);">Не установлена (Instagram использует первый кадр)</span>`;
+          }
+          if (pathEl) pathEl.textContent = "";
+          if (btnDelete) btnDelete.style.display = "none";
+        }
+      } catch (e) {
+        console.error("Failed to load covers:", e);
+      }
+    }
+
+    async function uploadCoverFile(input) {
+      if (!input.files || input.files.length === 0) return;
+      const file = input.files[0];
+      const formData = new FormData();
+      formData.append("file", file);
+
+      showToast("⏳ Загрузка и оптимизация обложки...");
+      try {
+        const res = await fetch("/api/assets/covers/upload?set_as_default=true", {
+          method: "POST",
+          body: formData,
+        });
+        const data = await res.json();
+        if (data.status === "ok") {
+          showToast(`✅ Обложка «${data.filename}» установлена для всех видео!`);
+          loadCoversUI();
+        } else {
+          showToast("❌ Ошибка загрузки обложки");
+        }
+      } catch (e) {
+        showToast(`❌ Ошибка сети: ${e}`);
+      } finally {
+        input.value = "";
+      }
+    }
+
+    async function removeDefaultCover() {
+      if (!confirm("Удалить обложку по умолчанию? Reels будут публиковаться со стандартным первым кадром.")) return;
+      try {
+        const res = await fetch("/api/settings/default-cover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cover_path: "" }),
+        });
+        const data = await res.json();
+        if (data.status === "ok") {
+          showToast("Обложка по умолчанию отключена");
+          loadCoversUI();
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    async function changeVideoCoverPrompt(videoId, currentCover) {
+      const choice = prompt(
+        `Обложка для видео #${videoId}:\n` +
+        `• Укажите путь к файлу (например: data/uploads/covers/my_cover.jpg)\n` +
+        `• Или оставьте пустым, чтобы использовать обложку по умолчанию:`,
+        currentCover || ""
+      );
+      if (choice === null) return;
+      try {
+        const res = await fetch(`/api/queue/${videoId}/cover`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cover_path: choice.trim() }),
+        });
+        if (res.ok) {
+          showToast(choice.trim() ? `Обложка видео #${videoId} обновлена` : `Видео #${videoId} использует общую обложку`);
+          refreshFarmData();
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
     }
 
     // --- Profile Tabs ---
@@ -4179,11 +4510,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const durText = v.duration ? `${v.duration.toFixed(1)}с` : "—";
         const scoreText = v.qa_score ? `${v.qa_score.toFixed(1)} / 10` : "OK";
         const timeText = v.scheduled_at ? new Date(v.scheduled_at).toLocaleTimeString() : (v.created_at ? new Date(v.created_at).toLocaleTimeString() : "—");
+        const hasCover = !!v.cover_path;
 
         tr.innerHTML = `
           <td>
-            <div class="thumb-cell">
+            <div class="thumb-cell" style="position: relative;">
               <img src="/api/video/thumb/${v.id}" alt="Thumb" onerror="this.src='/api/preview/circle-frame'">
+              ${hasCover ? `<span title="Своя обложка: ${v.cover_path}" style="position: absolute; bottom: 2px; right: 2px; background: rgba(0,0,0,0.8); border-radius: 4px; font-size: 10px; padding: 1px 3px;">🖼️</span>` : ''}
             </div>
           </td>
           <td style="font-weight: 600;">#${v.id} <span style="font-size: 11px; color: var(--text-muted);">${v.source_key || ''}</span></td>
@@ -4194,6 +4527,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <td style="font-size: 12px; color: var(--text-muted);">${timeText}</td>
           <td style="text-align: right;">
             ${v.status === 'NEEDS_REVIEW' ? `<button class="btn-secondary" style="color: var(--success); margin-right: 6px;" onclick="approveVideo(${v.id})">✅ Одобрить</button>` : ''}
+            <button class="btn-secondary" style="margin-right: 6px;" title="Задать обложку" onclick="changeVideoCoverPrompt(${v.id}, '${v.cover_path || ''}')">🖼️</button>
             <button class="btn-secondary" style="margin-right: 6px;" onclick="previewQueueVideo('${v.rendered_path}')">👁️</button>
             <button class="btn-secondary" style="color: var(--danger);" onclick="deleteQueueVideo(${v.id})">🗑️</button>
           </td>
