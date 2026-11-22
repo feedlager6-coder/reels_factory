@@ -10,6 +10,8 @@ from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarku
 
 from modules.config import PROJECT_ROOT, get_logger, load_config, save_config
 from modules.database import (
+    add_video,
+    exists_source_key,
     get_account_state,
     get_db_connection,
     get_video_by_id,
@@ -21,6 +23,7 @@ from modules.publisher import schedule_video_time
 
 logger = get_logger("bot_control")
 dp = Dispatcher()
+RAW_DIR = PROJECT_ROOT / "data" / "raw"
 
 
 def is_admin(user_id: int) -> bool:
@@ -86,7 +89,110 @@ async def cmd_start(message: types.Message):
         "⚡ <code>/autopilot on</code> или <code>/autopilot off</code> — режим автопостинга\n"
         "⏸️ <code>/pause &lt;acc&gt;</code> — приостановить постинг аккаунта\n"
         "▶️ <code>/resume &lt;acc&gt;</code> — возобновить постинг аккаунта\n"
-        "📥 <code>/backfill &lt;N&gt;</code> — скачать N кружков из каналов\n",
+        "📥 <code>/collect</code> — запустить сбор кружков из Telegram-каналов\n\n"
+        "💡 <b>Приём кружков:</b> просто перешлите сюда кружок (video_note) или короткое видео из любого канала или чата, и оно сразу отправится в рендер!",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("collect"))
+async def cmd_collect(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    try:
+        await message.answer("📥 Запускаю сбор новых кружков из настроенных Telegram-каналов...")
+        from modules.collector import collect_from_all_channels
+        count = await asyncio.to_thread(collect_from_all_channels)
+        await message.answer(f"✅ Сбор завершён. Добавлено новых кружков: <b>{count}</b>", parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in /collect command: {e}", exc_info=True)
+        await message.answer(f"⚠️ Ошибка запуска сбора: {html.escape(str(e))}", parse_mode="HTML")
+
+
+@dp.message(F.video_note)
+async def handle_forwarded_circle(message: types.Message):
+    """Handles forwarded or sent Telegram round video notes (video_note)."""
+    if not is_admin(message.from_user.id):
+        return
+
+    vn = message.video_note
+    if not vn:
+        return
+
+    dur = vn.duration
+    if dur < 4 or dur > 60:
+        await message.reply(f"⚠️ Длительность {dur}с вне лимита (4–60с).")
+        return
+
+    source_key = f"fwd_{vn.file_unique_id}"
+    if exists_source_key(source_key):
+        await message.reply("♻️ Этот кружок уже был в базе (дубликат пропущен).")
+        return
+
+    dest = RAW_DIR / f"{source_key}.mp4"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    await message.bot.download(vn, destination=dest)
+
+    from modules.collector import pick_next_account
+    cfg = load_config()
+    account_name = pick_next_account(cfg)
+    vid_id = add_video(
+        source_key=source_key,
+        account_name=account_name,
+        raw_path=str(dest),
+        duration=float(dur),
+    )
+    await message.reply(
+        f"✅ Кружок <b>#{vid_id}</b> принят для профиля <code>{html.escape(account_name)}</code> ({dur}с). Отправлен в рендер!",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(F.video)
+async def handle_forwarded_video(message: types.Message):
+    """Handles forwarded short videos (e.g. cropped square clips)."""
+    if not is_admin(message.from_user.id):
+        return
+
+    v = message.video
+    if not v:
+        return
+
+    dur = v.duration
+    if dur < 4 or dur > 60:
+        await message.reply(f"⚠️ Длительность {dur}с вне лимита (4–60с).")
+        return
+
+    source_key = f"fwd_{v.file_unique_id}"
+    if exists_source_key(source_key):
+        await message.reply("♻️ Это видео уже было в базе (дубликат пропущен).")
+        return
+
+    dest = RAW_DIR / f"{source_key}.mp4"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    await message.bot.download(v, destination=dest)
+
+    # Preprocess: crop white borders if 9:16
+    try:
+        from modules.renderer import crop_white_borders_if_needed
+        processed = crop_white_borders_if_needed(dest, temp_dir=RAW_DIR)
+        if processed != dest and processed.exists():
+            processed.rename(dest)
+    except Exception as e:
+        logger.warning(f"Error checking white borders on video: {e}")
+
+    from modules.collector import pick_next_account
+    cfg = load_config()
+    account_name = pick_next_account(cfg)
+    vid_id = add_video(
+        source_key=source_key,
+        account_name=account_name,
+        raw_path=str(dest),
+        duration=float(dur),
+    )
+    await message.reply(
+        f"✅ Видео <b>#{vid_id}</b> принято для профиля <code>{html.escape(account_name)}</code> ({dur}с). Отправлено в рендер!",
         parse_mode="HTML",
     )
 

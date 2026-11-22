@@ -12,8 +12,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import requests
 import uvicorn
 import yaml
+from pydantic import BaseModel
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -25,22 +27,30 @@ from starlette.responses import Response
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 from modules.config import (
+    add_hidden_asset,
+    cleanup_temporary_files,
     cleanup_volume_storage,
     ensure_data_dirs,
+    get_available_backgrounds,
+    get_available_music,
     get_config_path,
+    get_data_dir_stats,
     get_ffmpeg_bin,
     get_ffprobe_bin,
     get_logger,
     get_volume_stats,
+    is_asset_hidden,
     load_config,
     save_config,
 )
 from modules.database import (
+    count_active_queue,
     delete_video,
     get_account_state,
     get_latest_videos,
     get_stats,
     get_video_by_id,
+    init_account,
     init_db,
     update_account_state,
     update_video,
@@ -407,10 +417,17 @@ async def api_save_env(data: Dict[str, Any]):
         with open(ENV_PATH, "w", encoding="utf-8") as f:
             f.writelines(new_lines)
 
-        return {"status": "ok", "message": "Секреты успешно сохранены в data/.env"}
+        # Also persist Instagram tokens into accounts_state in SQLite on Volume
+        for k, v in incoming.items():
+            if k.startswith("IG_") and k.endswith("_ACCESS_TOKEN") and v:
+                acc_name = k[3:-13].lower()
+                now_str = datetime.now(timezone.utc).isoformat()
+                init_account(acc_name, access_token=str(v))
+                update_account_state(acc_name, access_token=str(v), token_updated_at=now_str)
+
+        return {"status": "ok", "message": "Секреты успешно сохранены в data/.env и базе данных"}
     except Exception as e:
         logger.error(f"Error saving data/.env: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -562,24 +579,15 @@ def api_set_autopilot(data: Dict[str, Any]):
 
 @app.get("/api/assets/backgrounds/{account}")
 def api_get_backgrounds(account: str):
-    dirs = [
-        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account,
-        PROJECT_ROOT / "assets" / "backgrounds" / account,
-    ]
-    seen = set()
+    """Returns available backgrounds for account, excluding hidden_assets."""
+    bg_list = get_available_backgrounds(account)
     files = []
-    for d in dirs:
-        if not d.exists():
-            continue
-        for ext in ("*.mp4", "*.mov"):
-            for p in d.glob(ext):
-                if p.name not in seen:
-                    seen.add(p.name)
-                    files.append({
-                        "name": p.name,
-                        "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
-                        "url": f"/api/preview/background/{account}/{p.name}",
-                    })
+    for p in bg_list:
+        files.append({
+            "name": p.name,
+            "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+            "url": f"/api/preview/background/{account}/{p.name}",
+        })
     return {"backgrounds": files}
 
 
@@ -597,41 +605,39 @@ async def api_upload_background(account: str, file: UploadFile = File(...)):
 
 @app.delete("/api/assets/backgrounds/{account}/{filename}")
 def api_delete_background(account: str, filename: str):
-    dirs = [
-        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account,
-        PROJECT_ROOT / "assets" / "backgrounds" / account,
-    ]
-    deleted = False
-    for d in dirs:
-        p = d / filename
-        if p.exists():
-            p.unlink()
-            deleted = True
-    if deleted:
-        return {"status": "ok"}
-    raise HTTPException(status_code=404, detail="File not found")
+    """Deletes uploaded background physically, or adds assets/... background to hidden_assets."""
+    upload_file = PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account / filename
+    if upload_file.exists():
+        try:
+            upload_file.unlink()
+        except Exception as e:
+            logger.warning(f"Failed deleting uploaded background {upload_file}: {e}")
+
+    # Mark as hidden in data/config.yaml for assets/...
+    asset_rel = f"assets/backgrounds/{account}/{filename}"
+    asset_file = PROJECT_ROOT / asset_rel
+    add_hidden_asset("backgrounds", asset_rel)
+    add_hidden_asset("backgrounds", filename)
+    if asset_file.exists():
+        try:
+            asset_file.unlink()
+        except Exception:
+            pass
+
+    return {"status": "ok"}
 
 
 @app.get("/api/assets/music")
 def api_get_music():
-    dirs = [
-        PROJECT_ROOT / "data" / "uploads" / "music",
-        PROJECT_ROOT / "assets" / "music",
-    ]
-    seen = set()
+    """Returns available music audio tracks, excluding hidden_assets."""
+    music_list = get_available_music()
     tracks = []
-    for d in dirs:
-        if not d.exists():
-            continue
-        for ext in ("*.mp3", "*.wav"):
-            for p in d.glob(ext):
-                if p.name not in seen:
-                    seen.add(p.name)
-                    tracks.append({
-                        "name": p.name,
-                        "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
-                        "url": f"/api/preview/music/{p.name}",
-                    })
+    for p in music_list:
+        tracks.append({
+            "name": p.name,
+            "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+            "url": f"/api/preview/music/{p.name}",
+        })
     return {"tracks": tracks}
 
 
@@ -649,19 +655,126 @@ async def api_upload_music(file: UploadFile = File(...)):
 
 @app.delete("/api/assets/music/{filename}")
 def api_delete_music(filename: str):
-    dirs = [
-        PROJECT_ROOT / "data" / "uploads" / "music",
-        PROJECT_ROOT / "assets" / "music",
-    ]
-    deleted = False
-    for d in dirs:
-        p = d / filename
-        if p.exists():
-            p.unlink()
-            deleted = True
-    if deleted:
-        return {"status": "ok"}
-    raise HTTPException(status_code=404, detail="File not found")
+    """Deletes uploaded music physically, or adds assets/... music to hidden_assets."""
+    upload_file = PROJECT_ROOT / "data" / "uploads" / "music" / filename
+    if upload_file.exists():
+        try:
+            upload_file.unlink()
+        except Exception as e:
+            logger.warning(f"Failed deleting uploaded music {upload_file}: {e}")
+
+    # Mark as hidden in data/config.yaml for assets/...
+    asset_rel = f"assets/music/{filename}"
+    asset_file = PROJECT_ROOT / asset_rel
+    add_hidden_asset("music", asset_rel)
+    add_hidden_asset("music", filename)
+    if asset_file.exists():
+        try:
+            asset_file.unlink()
+        except Exception:
+            pass
+
+    return {"status": "ok"}
+
+
+@app.get("/api/volume-disk-usage")
+def api_volume_disk_usage():
+    """Returns disk statistics for persistent Volume (/app/data, 500 MB limit)."""
+    return get_data_dir_stats()
+
+
+@app.post("/api/cleanup-temp-files")
+def api_cleanup_temp_files():
+    """Purges temporary test renders and failed/rejected files to free Volume space."""
+    res = cleanup_temporary_files()
+    return {"status": "ok", **res}
+
+
+@app.post("/api/collector/run")
+def api_collector_run():
+    """Triggers one-time Telegram public channel scraper."""
+    from modules.collector import collect_from_all_channels
+    count = collect_from_all_channels()
+    return {"status": "ok", "collected": count, "active_queue": count_active_queue()}
+
+
+class VerifyTokenRequest(BaseModel):
+    account: str = "acc1"
+    token: Optional[str] = None
+
+
+@app.post("/api/instagram/verify-token")
+def api_verify_instagram_token(payload: VerifyTokenRequest):
+    """
+    Verifies Instagram Graph API token via GET https://graph.instagram.com/v24.0/me?fields=id,username,account_type&access_token={token}.
+    Auto-detects username, account_type, and user_id, warning if not BUSINESS/MEDIA_CREATOR.
+    """
+    acc = payload.account
+    token = payload.token.strip() if payload.token else ""
+
+    if not token:
+        # Load from DB or env
+        acc_state = get_account_state(acc)
+        if acc_state and acc_state.get("access_token"):
+            token = acc_state["access_token"]
+        else:
+            token = os.getenv(f"IG_{acc.upper()}_ACCESS_TOKEN", "").strip()
+
+    if not token:
+        return {"status": "error", "message": "Токен не указан. Введите токен и нажмите «Проверить токен»."}
+
+    try:
+        url = "https://graph.instagram.com/v24.0/me"
+        resp = requests.get(
+            url,
+            params={
+                "fields": "id,username,account_type",
+                "access_token": token,
+            },
+            timeout=15,
+        )
+        data = resp.json()
+        if not resp.ok or "id" not in data:
+            err = data.get("error", {})
+            err_msg = err.get("message") or str(data)
+            return {"status": "error", "message": f"Ошибка Meta API: {err_msg}"}
+
+        ig_id = str(data.get("id"))
+        username = data.get("username", "")
+        acc_type = data.get("account_type", "UNKNOWN")
+
+        # Auto-update in DB
+        now_str = datetime.now(timezone.utc).isoformat()
+        init_account(acc, access_token=token)
+        update_account_state(acc, access_token=token, token_updated_at=now_str)
+
+        # Check days remaining
+        acc_state = get_account_state(acc)
+        updated_at_str = acc_state.get("token_updated_at") if acc_state else None
+        days_left = 60
+        if updated_at_str:
+            try:
+                dt = datetime.fromisoformat(updated_at_str)
+                days_passed = (datetime.now(timezone.utc) - dt).total_seconds() / 86400
+                days_left = max(0, int(60 - days_passed))
+            except Exception:
+                pass
+
+        warning = None
+        if acc_type.upper() not in ("BUSINESS", "MEDIA_CREATOR"):
+            warning = f"Тип аккаунта: {acc_type}. Для публикации Reels через официальный API Meta рекомендует профессиональный аккаунт (Business или Creator)."
+
+        return {
+            "status": "ok",
+            "ig_user_id": ig_id,
+            "username": username,
+            "account_type": acc_type,
+            "days_left": days_left,
+            "warning": warning,
+            "message": f"Токен валиден! Пользователь: @{username} (ID: {ig_id}, тип: {acc_type}).",
+        }
+    except Exception as e:
+        return {"status": "error", "message": f"Не удалось подключиться к Meta API: {e}"}
 
 
 @app.get("/api/preview/circle-frame-static")
@@ -2570,26 +2683,49 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       <div class="config-grid">
 
-        <!-- Card: Telegram API -->
+        <!-- Card: Telegram Donor Channels -->
         <div class="section-card">
           <div class="section-title">
-            <span>Telegram API & Бот</span>
-            <span class="section-badge">Telethon + aiogram</span>
+            <span>📡 Каналы-доноры Telegram (@channel)</span>
+            <span class="section-badge">Парсер t.me/s/ (без ключей)</span>
           </div>
 
-          <div class="input-group">
-            <div class="input-label">TELEGRAM_API_ID (my.telegram.org)</div>
-            <div class="text-input-wrap">
-              <input type="text" id="env_TELEGRAM_API_ID" class="text-input" placeholder="Например: 24519283">
-            </div>
+          <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px;">
+            Кружки автоматически собираются раз в 15 минут через веб-интерфейс без необходимости регистрировать API ID и Hash.
           </div>
 
-          <div class="input-group">
-            <div class="input-label">TELEGRAM_API_HASH</div>
-            <div class="text-input-wrap">
-              <input type="password" id="env_TELEGRAM_API_HASH" class="text-input" placeholder="32-значный хэш">
-              <button class="btn-toggle-eye" onclick="toggleSecret('env_TELEGRAM_API_HASH')">👁️</button>
+          <div id="tgChannelsContainer" style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px;"></div>
+
+          <div style="display: flex; gap: 8px; margin-bottom: 16px;">
+            <button type="button" class="btn-secondary" style="font-size: 12px; padding: 6px 12px;" onclick="addTelegramChannelUI()">+ Добавить канал</button>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="input-group">
+              <div class="input-label">Буфер очереди (макс. роликов)</div>
+              <input type="number" id="cfg_tg_max_queue_buffer" class="text-input" min="1" max="50" value="10">
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">Защита 500 МБ Volume (пауза при заполнении)</div>
             </div>
+            <div class="input-group">
+              <div class="input-label">Длительность (мин–макс сек)</div>
+              <div style="display: flex; gap: 8px;">
+                <input type="number" id="cfg_tg_min_dur" class="text-input" min="3" max="60" value="6" placeholder="Мин: 6">
+                <input type="number" id="cfg_tg_max_dur" class="text-input" min="5" max="120" value="58" placeholder="Макс: 58">
+              </div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">Фильтрация ДО скачивания видео</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Card: Telegram Bot Control -->
+        <div class="section-card">
+          <div class="section-title">
+            <span>🤖 Управление Telegram-ботом</span>
+            <span class="section-badge">aiogram 3.x</span>
+          </div>
+
+          <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px;">
+            Бот отправляет ролики на модерацию и принимает кружки <b>пересылкой из любых закрытых каналов</b>.
           </div>
 
           <div class="input-group">
@@ -2607,16 +2743,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </div>
 
-          <div class="input-group">
-            <div class="input-label">TG_SESSION_STRING (StringSession для Railway/VPS)</div>
-            <div class="text-input-wrap">
-              <input type="password" id="env_TG_SESSION_STRING" class="text-input" placeholder="1BVts... (python scripts/make_tg_session.py)">
-              <button class="btn-toggle-eye" onclick="toggleSecret('env_TG_SESSION_STRING')">👁️</button>
+          <details style="margin-top: 10px; font-size: 12px; color: var(--text-muted);">
+            <summary style="cursor: pointer; padding: 4px 0; color: var(--accent);">⚙️ Дополнительно: Устаревший Telethon API (не требуется)</summary>
+            <div style="padding-top: 10px; display: flex; flex-direction: column; gap: 8px;">
+              <input type="text" id="env_TELEGRAM_API_ID" class="text-input" placeholder="TELEGRAM_API_ID">
+              <input type="password" id="env_TELEGRAM_API_HASH" class="text-input" placeholder="TELEGRAM_API_HASH">
+              <input type="password" id="env_TG_SESSION_STRING" class="text-input" placeholder="TG_SESSION_STRING">
             </div>
-            <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">
-              Позволяет запускать Userbot в облаке без интерактивного ввода СМС-кода.
-            </div>
-          </div>
+          </details>
         </div>
 
         <!-- Card: Security & Railway Direct Hosting -->
@@ -2725,19 +2859,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- Card: Telegram Channels -->
-        <div class="section-card">
-          <div class="section-title">
-            <span>Мониторинг Telegram-каналов</span>
-            <span class="section-badge">Userbot</span>
-          </div>
-
-          <div class="input-group">
-            <div class="input-label">Список каналов (по одному на строку)</div>
-            <textarea id="cfg_tg_channels" class="text-input" style="height: 110px; resize: vertical;" placeholder="@durov&#10;@telegram&#10;t.me/example_channel"></textarea>
-          </div>
-        </div>
-
       </div>
 
       <!-- Section: Instagram Accounts -->
@@ -2801,9 +2922,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div style="display: flex; gap: 10px;">
-          <button class="btn-secondary" onclick="triggerBackfillTelegram()">
-            <span>📥 Собрать из Telegram</span>
+        <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+          <button class="btn-secondary" onclick="triggerCollectorRun()">
+            <span>📥 Забрать порцию из ТГ</span>
+          </button>
+          <button class="btn-secondary" onclick="triggerCleanupTempFiles()">
+            <span>🧹 Очистить временные файлы</span>
           </button>
           <button class="btn-secondary" onclick="triggerScanInput()">
             <span>📁 Сканировать input_local</span>
@@ -2958,9 +3082,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (config.ai_reviewer) {
         document.getElementById("cfg_ai_enabled").checked = !!config.ai_reviewer.enabled;
       }
-      if (config.telegram && config.telegram.channels) {
-        document.getElementById("cfg_tg_channels").value = config.telegram.channels.join("\n");
-      }
+      renderTelegramChannelsUI();
       renderInstagramAccountsConfig();
     }
 
@@ -3483,10 +3605,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (el) newEnv[k] = el.value.trim();
       });
 
-      const channelsText = document.getElementById("cfg_tg_channels").value;
-      const channels = channelsText.split("\n").map(c => c.trim()).filter(c => c.length > 0);
+      // Save telegram channels and limits
       if (!config.telegram) config.telegram = {};
-      config.telegram.channels = channels;
+      const bufInput = document.getElementById("cfg_tg_max_queue_buffer");
+      if (bufInput) config.telegram.max_queue_buffer = parseInt(bufInput.value) || 10;
+      const minDurInput = document.getElementById("cfg_tg_min_dur");
+      if (minDurInput) config.telegram.min_duration = parseInt(minDurInput.value) || 6;
+      const maxDurInput = document.getElementById("cfg_tg_max_dur");
+      if (maxDurInput) config.telegram.max_duration = parseInt(maxDurInput.value) || 58;
+
+      if (config.telegram.channels) {
+        config.telegram.channels = config.telegram.channels.map(c => c.trim()).filter(c => c.length > 0);
+      }
 
       if (!config.ai_reviewer) config.ai_reviewer = {};
       config.ai_reviewer.enabled = document.getElementById("cfg_ai_enabled").checked;
@@ -3547,39 +3677,159 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    // --- Dynamic Telegram Donor Channels UI ---
+    function renderTelegramChannelsUI() {
+      const container = document.getElementById("tgChannelsContainer");
+      if (!container) return;
+      container.innerHTML = "";
+
+      const channels = (config.telegram && config.telegram.channels) || [];
+      if (channels.length === 0) {
+        container.innerHTML = `<div style="font-size: 12px; color: var(--text-muted); padding: 8px 0;">Каналы пока не добавлены. Нажмите «+ Добавить канал».</div>`;
+      } else {
+        channels.forEach((ch, idx) => {
+          const row = document.createElement("div");
+          row.style.display = "flex";
+          row.style.gap = "8px";
+          row.style.alignItems = "center";
+          row.innerHTML = `
+            <input type="text" class="text-input" style="flex: 1;" value="${ch}" placeholder="@channel" onchange="updateTelegramChannel(${idx}, this.value)">
+            <button type="button" class="btn-secondary" style="color: var(--danger); padding: 6px 12px;" onclick="removeTelegramChannel(${idx})">✕</button>
+          `;
+          container.appendChild(row);
+        });
+      }
+
+      // Populate buffer & duration
+      const tg = config.telegram || {};
+      const bufEl = document.getElementById("cfg_tg_max_queue_buffer");
+      if (bufEl) bufEl.value = tg.max_queue_buffer || 10;
+      const minEl = document.getElementById("cfg_tg_min_dur");
+      if (minEl) minEl.value = tg.min_duration || 6;
+      const maxEl = document.getElementById("cfg_tg_max_dur");
+      if (maxEl) maxEl.value = tg.max_duration || 58;
+    }
+
+    function addTelegramChannelUI() {
+      if (!config.telegram) config.telegram = {};
+      if (!config.telegram.channels) config.telegram.channels = [];
+      config.telegram.channels.push("");
+      renderTelegramChannelsUI();
+    }
+
+    function removeTelegramChannel(idx) {
+      if (config.telegram && config.telegram.channels) {
+        config.telegram.channels.splice(idx, 1);
+        renderTelegramChannelsUI();
+      }
+    }
+
+    function updateTelegramChannel(idx, val) {
+      if (config.telegram && config.telegram.channels) {
+        config.telegram.channels[idx] = val.trim();
+      }
+    }
+
     // --- Instagram Accounts UI in Config Tab ---
     function renderInstagramAccountsConfig() {
       const container = document.getElementById("igAccountsContainer");
+      if (!container) return;
       container.innerHTML = "";
 
       Object.entries(config.accounts || {}).forEach(([accKey, acc]) => {
+        const tokenKey = 'IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN';
+        const currentToken = envVars[tokenKey] || '';
         const card = document.createElement("div");
         card.className = "ig-acc-card";
         card.innerHTML = `
-          <div class="ig-acc-header">
-            <span style="font-weight: 700; font-size: 14px;">Профиль: ${accKey}</span>
-            <button class="btn-secondary" style="color: var(--danger); font-size: 11px;" onclick="deleteInstagramAccountUI('${accKey}')">Удалить</button>
+          <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span style="font-weight: 700; font-size: 15px;">Профиль: <code>${accKey}</code></span>
+              <span class="section-badge" style="background: rgba(10, 132, 255, 0.15); color: var(--accent); padding: 2px 8px; border-radius: 6px; font-size: 11px;">Instagram Graph API v24.0</span>
+            </div>
+            <button class="btn-secondary" style="color: var(--danger); font-size: 11px; padding: 4px 8px;" onclick="deleteInstagramAccountUI('${accKey}')">✕ Удалить профиль</button>
           </div>
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
             <div class="input-group">
-              <div class="input-label">Instagram Account ID</div>
-              <input type="text" class="text-input" value="${acc.instagram_account_id || ''}" onchange="config.accounts['${accKey}'].instagram_account_id = this.value.trim()">
+              <div class="input-label">Instagram User ID (числовой)</div>
+              <input type="text" id="ig_userid_${accKey}" class="text-input" value="${acc.instagram_account_id || envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || ''}" placeholder="Заполнится автоматически при проверке" onchange="config.accounts['${accKey}'].instagram_account_id = this.value.trim(); envVars['IG_${accKey.toUpperCase()}_USER_ID'] = this.value.trim()">
             </div>
             <div class="input-group">
-              <div class="input-label">Постов в день</div>
+              <div class="input-label">Постов в день (лимит расписания)</div>
               <input type="number" class="text-input" min="1" max="10" value="${acc.posts_per_day || 3}" onchange="config.accounts['${accKey}'].posts_per_day = parseInt(this.value)">
             </div>
           </div>
-          <div class="input-group">
-            <div class="input-label">Long-lived Access Token</div>
+
+          <div class="input-group" style="margin-bottom: 12px;">
+            <div class="input-label">Long-lived Access Token (Meta Graph API)</div>
             <div class="text-input-wrap">
-              <input type="password" id="ig_token_${accKey}" class="text-input" value="${envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || ''}" onchange="envVars['IG_${accKey.toUpperCase()}_ACCESS_TOKEN'] = this.value.trim()">
+              <input type="password" id="ig_token_${accKey}" class="text-input" value="${currentToken}" placeholder="EAAB..." onchange="envVars['${tokenKey}'] = this.value.trim()">
               <button class="btn-toggle-eye" onclick="toggleSecret('ig_token_${accKey}')">👁️</button>
             </div>
+          </div>
+
+          <div style="display: flex; align-items: center; gap: 10px; margin-top: 8px;">
+            <button type="button" class="btn-secondary" id="btn_verify_${accKey}" style="font-weight: 600;" onclick="verifyInstagramToken('${accKey}')">
+              <span>🧪 Проверить токен</span>
+            </button>
+            <div id="ig_verify_status_${accKey}" style="font-size: 12px;"></div>
           </div>
         `;
         container.appendChild(card);
       });
+    }
+
+    async function verifyInstagramToken(accKey) {
+      const statusEl = document.getElementById(`ig_verify_status_${accKey}`);
+      const btn = document.getElementById(`btn_verify_${accKey}`);
+      const tokenInput = document.getElementById(`ig_token_${accKey}`);
+      const tokenVal = tokenInput ? tokenInput.value.trim() : (envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || '');
+
+      if (!tokenVal) {
+        statusEl.innerHTML = `<span style="color: var(--danger);">⚠️ Введите токен перед проверкой!</span>`;
+        return;
+      }
+
+      statusEl.innerHTML = `<span style="color: var(--text-muted);">⏳ Проверка токена в Meta Graph API...</span>`;
+      btn.disabled = true;
+
+      try {
+        const resp = await fetch("/api/instagram/verify-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account: accKey, token: tokenVal }),
+        });
+        const res = await resp.json();
+
+        if (res.status === "ok") {
+          let warnHtml = res.warning ? `<div style="color: var(--warning); margin-top: 3px;">⚠️ ${res.warning}</div>` : '';
+          statusEl.innerHTML = `
+            <div style="color: var(--success); font-weight: 600;">✅ ${res.message}</div>
+            <div style="color: var(--text-muted); font-size: 11px;">⏳ До автообновления: <b>${res.days_left} дн.</b></div>
+            ${warnHtml}
+          `;
+
+          // Auto-fill user ID
+          if (res.ig_user_id) {
+            const uidInput = document.getElementById(`ig_userid_${accKey}`);
+            if (uidInput && !uidInput.value.trim()) {
+              uidInput.value = res.ig_user_id;
+            }
+            if (config.accounts && config.accounts[accKey]) {
+              config.accounts[accKey].instagram_account_id = res.ig_user_id;
+            }
+            envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] = res.ig_user_id;
+          }
+          showToast(`Токен ${accKey} подтверждён: @${res.username}`);
+        } else {
+          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${res.message}</span>`;
+        }
+      } catch (e) {
+        statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${e}</span>`;
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     function addInstagramAccountUI() {
@@ -3610,7 +3860,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       showToast(`Аккаунт ${accKey} удалён`);
     }
 
-    // --- Tab 3: Farm & Queue Refresh ---
+    // --- Actions for Farm tab: Collector & Cleanup ---
+    async function triggerCollectorRun() {
+      showToast("Запущен сбор кружков из Telegram...");
+      try {
+        const resp = await fetch("/api/collector/run", { method: "POST" });
+        const res = await resp.json();
+        showToast(`Сбор завершён: получено ${res.collected} новых кружков`);
+        await refreshFarmData();
+      } catch (e) {
+        showToast(`Ошибка сбора: ${e}`);
+      }
+    }
+
+    async function triggerCleanupTempFiles() {
+      if (!confirm("Очистить старые тестовые превью, временные кэши и отклоненные/ошибочные файлы?")) return;
+      try {
+        const resp = await fetch("/api/cleanup-temp-files", { method: "POST" });
+        const res = await resp.json();
+        showToast(`Очищено: ${res.cleaned_count} файлов (освобождено ${res.freed_mb} МБ)`);
+        await refreshFarmData();
+      } catch (e) {
+        showToast(`Ошибка очистки: ${e}`);
+      }
+    }
     async function refreshFarmData() {
       try {
         const [rStats, rQueue, rLogs] = await Promise.all([
@@ -3631,22 +3904,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById("cnt_failed").textContent = stats.FAILED || 0;
 
         // Update Volume storage stats
-        if (stats.storage) {
-          let volInfo = null;
-          for (let k in stats.storage) {
-            if (k.includes("data")) { volInfo = stats.storage[k]; break; }
+        try {
+          const rVol = await fetch("/api/volume-disk-usage");
+          const volData = await rVol.json();
+          const elVol = document.getElementById("cnt_volume");
+          if (elVol && volData) {
+            elVol.textContent = `${volData.used_mb} / ${volData.limit_mb} МБ (${volData.percent}%)`;
+            if (volData.percent >= 80) {
+              elVol.style.color = "var(--danger)";
+            } else if (volData.percent >= 60) {
+              elVol.style.color = "var(--warning)";
+            } else {
+              elVol.style.color = "var(--accent)";
+            }
           }
-          if (!volInfo) volInfo = Object.values(stats.storage)[0];
-          if (volInfo) {
-            const elVol = document.getElementById("cnt_volume");
-            if (elVol) {
-              elVol.textContent = `${volInfo.used_mb} / ${volInfo.total_mb} MB (${volInfo.used_pct}%)`;
-              if (volInfo.used_pct > 80) {
-                elVol.style.color = "var(--danger)";
-              } else if (volInfo.used_pct > 60) {
-                elVol.style.color = "var(--warning)";
-              } else {
-                elVol.style.color = "var(--success)";
+        } catch (e) {
+          if (stats.storage) {
+            let volInfo = null;
+            for (let k in stats.storage) {
+              if (k.includes("data")) { volInfo = stats.storage[k]; break; }
+            }
+            if (!volInfo) volInfo = Object.values(stats.storage)[0];
+            if (volInfo) {
+              const elVol = document.getElementById("cnt_volume");
+              if (elVol) {
+                elVol.textContent = `${volInfo.used_mb} / ${volInfo.total_mb} MB (${volInfo.used_pct}%)`;
               }
             }
           }

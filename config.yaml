@@ -50,7 +50,13 @@ accounts:
 telegram:
   channels:
   - example_channel_1
+  max_queue_buffer: 10
+  min_duration: 6
+  max_duration: 58
   autopilot: false
+hidden_assets:
+  backgrounds: []
+  music: []
 ai_reviewer:
   enabled: false
   model: gemini-2.5-flash

@@ -255,6 +255,9 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
         update_video(vid_id, status="POSTED", ig_media_id=media_id)
         update_account_state(account_name, last_post_at=now_str)
         print(f"🎉 Successfully published Reel! IG Media ID: {media_id}")
+
+        # Immediately delete rendered_path to save 500 MB Volume space
+        rendered_path.unlink(missing_ok=True)
         return True
 
     except InstagramPublishError as e:
@@ -272,11 +275,8 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
         err_msg = str(e)
         print(f"❌ [Publisher] Unexpected error: {err_msg}")
         update_video(vid_id, status="FAILED", error_msg=err_msg)
-        return False
-
-    finally:
-        # Cleanup local rendered file to save disk space
         rendered_path.unlink(missing_ok=True)
+        return False
 
 
 async def run_publisher_tick():

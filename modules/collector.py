@@ -1,55 +1,334 @@
 import argparse
-import asyncio
 import hashlib
+import logging
 import os
+import re
+import shutil
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
-from telethon import TelegramClient, events
-from telethon.tl.types import DocumentAttributeVideo
+import requests
+from bs4 import BeautifulSoup
 
 # Add project root to path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from modules.config import load_config
-from modules.database import add_video, get_db_connection, get_video_by_source_key, init_db
+from modules.config import get_logger, load_config
+from modules.database import (
+    add_video,
+    count_active_queue,
+    exists_source_key,
+    get_channel_cursor,
+    init_db,
+    update_channel_cursor,
+)
 from modules.renderer import crop_white_borders_if_needed
 
-SESSION_PATH = PROJECT_ROOT / "data" / "userbot"
+logger = get_logger("collector")
+
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 INPUT_LOCAL_DIR = PROJECT_ROOT / "data" / "input_local"
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+}
 
 _rr_index = 0
 
 
-def get_next_account(accounts: List[str]) -> str:
+def pick_next_account(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Returns next account name in round-robin order."""
     global _rr_index
-    if not accounts:
-        return "acc1"
+    if cfg is None:
+        cfg = load_config()
+    accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
     acc = accounts[_rr_index % len(accounts)]
     _rr_index += 1
     return acc
 
 
-def is_telethon_configured() -> bool:
-    api_id = os.getenv("TELEGRAM_API_ID", "").strip()
-    api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
-    return bool(api_id and api_hash and api_id.isdigit())
+def normalize_channel(raw: str) -> str:
+    """Cleans '@channel' or 'https://t.me/s/channel' into a bare channel username."""
+    s = raw.strip()
+    s = re.sub(r"^https?://(t\.me|telegram\.me)/(s/)?", "", s)
+    s = s.lstrip("@").split("/")[0].split("?")[0]
+    return s.strip()
 
 
-def get_telethon_client() -> TelegramClient:
-    api_id = int(os.getenv("TELEGRAM_API_ID", "0"))
-    api_hash = os.getenv("TELEGRAM_API_HASH", "")
-    session_string = os.getenv("TG_SESSION_STRING", "").strip()
+def parse_duration_sec(text: str) -> Optional[int]:
+    """Parses duration string like '0:15' or '1:02' into seconds."""
+    if not text:
+        return None
+    parts = text.strip().split(":")
+    try:
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    except ValueError:
+        return None
+    return None
 
-    if session_string:
-        from telethon.sessions import StringSession
-        return TelegramClient(StringSession(session_string), api_id, api_hash)
 
-    SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
-    return TelegramClient(str(SESSION_PATH), api_id, api_hash)
+def fetch_channel_page(channel: str, before_id: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Scrapes https://t.me/s/{channel} (or ?before={before_id}) and extracts
+    round videos (video_note) with their post_id, mp4 URL and duration.
+    """
+    ch = normalize_channel(channel)
+    url = f"https://t.me/s/{ch}"
+    if before_id and before_id > 0:
+        url += f"?before={before_id}"
+
+    resp = requests.get(url, headers=HEADERS, timeout=20)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    messages = soup.select("div.tgme_widget_message[data-post]")
+    if not messages:
+        # Either private channel (no web preview) or end of history
+        return {"channel": ch, "items": [], "min_id": None, "max_id": None, "empty": True}
+
+    all_ids: List[int] = []
+    items: List[Dict[str, Any]] = []
+
+    for msg in messages:
+        data_post = msg.get("data-post", "")
+        if "/" not in data_post:
+            continue
+        try:
+            msg_id = int(data_post.rsplit("/", 1)[1])
+        except ValueError:
+            continue
+        all_ids.append(msg_id)
+
+        # Look specifically for Telegram round videos (video_note)
+        video_el = msg.select_one("video.tgme_widget_message_roundvideo")
+        if not video_el:
+            continue
+
+        video_url = video_el.get("src")
+        if not video_url:
+            source_el = video_el.find("source")
+            if source_el:
+                video_url = source_el.get("src")
+        if not video_url:
+            continue
+
+        dur_el = msg.select_one("time.tgme_widget_message_roundvideo_duration")
+        duration = parse_duration_sec(dur_el.get_text(strip=True)) if dur_el else None
+
+        items.append({
+            "channel": ch,
+            "msg_id": msg_id,
+            "source_key": f"tg_{ch}_{msg_id}",
+            "video_url": video_url,
+            "duration": duration,
+        })
+
+    return {
+        "channel": ch,
+        "items": items,
+        "min_id": min(all_ids) if all_ids else None,
+        "max_id": max(all_ids) if all_ids else None,
+        "empty": False,
+    }
+
+
+def download_mp4(url: str, dest: Path, max_size_mb: int = 25) -> Path:
+    """Streams and saves MP4 file, enforcing maximum file size limit."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with requests.get(url, headers=HEADERS, stream=True, timeout=30) as r:
+        r.raise_for_status()
+        total = 0
+        limit = max_size_mb * 1024 * 1024
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(chunk_size=65536):
+                if chunk:
+                    total += len(chunk)
+                    if total > limit:
+                        raise ValueError(f"File exceeds {max_size_mb} MB limit")
+                    f.write(chunk)
+    return dest
+
+
+def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> int:
+    """
+    Collects up to max_needed round videos from a specific public channel:
+    1. Checks latest page https://t.me/s/{channel}.
+    2. If needed and channel history is not exhausted, walks back via ?before={oldest_id}.
+    3. Filters duration (6..58s default) before downloading.
+    4. Downloads, deduplicates, and adds to DB.
+    """
+    if max_needed <= 0:
+        return 0
+
+    ch = normalize_channel(channel)
+    if not ch:
+        return 0
+
+    tg_cfg = cfg.get("telegram", {})
+    min_dur = int(tg_cfg.get("min_duration", 6))
+    max_dur = int(tg_cfg.get("max_duration", 58))
+
+    cursor = get_channel_cursor(ch)
+    downloaded_count = 0
+
+    # 1. Fetch fresh page
+    try:
+        res = fetch_channel_page(ch)
+    except Exception as e:
+        logger.warning(f"Ошибка запроса канала @{ch}: {e}")
+        return 0
+
+    if res.get("empty"):
+        if cursor.get("newest_id", 0) == 0:
+            logger.warning(f"⚠️ Канал @{ch} закрытый (нет web-превью) — пересылайте кружки из него напрямую боту.")
+        update_channel_cursor(ch)
+        return 0
+
+    # Update newest_id and oldest_id
+    page_min = res.get("min_id")
+    page_max = res.get("max_id")
+    if page_max:
+        update_channel_cursor(ch, newest_id=page_max)
+    if page_min and (cursor.get("oldest_id", 0) == 0 or page_min < cursor["oldest_id"]):
+        update_channel_cursor(ch, oldest_id=page_min)
+        cursor["oldest_id"] = page_min
+
+    # Filter items
+    fresh_items = res.get("items", [])
+    for item in fresh_items:
+        if downloaded_count >= max_needed:
+            break
+        dur = item.get("duration")
+        if dur is not None and (dur < min_dur or dur > max_dur):
+            continue
+        if exists_source_key(item["source_key"]):
+            continue
+
+        # Download
+        dest = RAW_DIR / f"{item['source_key']}.mp4"
+        try:
+            download_mp4(item["video_url"], dest)
+            acc = pick_next_account(cfg)
+            vid_id = add_video(
+                source_key=item["source_key"],
+                raw_path=str(dest),
+                account_name=acc,
+                status="NEW",
+                duration=float(dur) if dur is not None else None,
+            )
+            if vid_id:
+                logger.info(f"📥 [Collector] @{ch} #{item['msg_id']} ({dur}с) -> ID #{vid_id} [{acc}]")
+                downloaded_count += 1
+        except Exception as e:
+            logger.warning(f"Не удалось скачать кружок {item['source_key']}: {e}")
+
+    # 2. If we still need more circles, walk back in history (?before={oldest_id})
+    cursor = get_channel_cursor(ch)
+    history_exhausted = cursor.get("history_exhausted", 0)
+    current_oldest = cursor.get("oldest_id", 0)
+
+    max_history_steps = 5  # limit paginations per tick to avoid hanging
+    steps = 0
+    while downloaded_count < max_needed and not history_exhausted and current_oldest > 0 and steps < max_history_steps:
+        steps += 1
+        try:
+            res_hist = fetch_channel_page(ch, before_id=current_oldest)
+        except Exception as e:
+            logger.warning(f"Ошибка пагинации канала @{ch} (before={current_oldest}): {e}")
+            break
+
+        if res_hist.get("empty") or not res_hist.get("min_id"):
+            logger.info(f"📜 История канала @{ch} исчерпана.")
+            update_channel_cursor(ch, history_exhausted=1)
+            break
+
+        hist_min = res_hist["min_id"]
+        if hist_min >= current_oldest:
+            # No older messages returned
+            update_channel_cursor(ch, history_exhausted=1)
+            break
+
+        current_oldest = hist_min
+        update_channel_cursor(ch, oldest_id=current_oldest)
+
+        for item in res_hist.get("items", []):
+            if downloaded_count >= max_needed:
+                break
+            dur = item.get("duration")
+            if dur is not None and (dur < min_dur or dur > max_dur):
+                continue
+            if exists_source_key(item["source_key"]):
+                continue
+
+            dest = RAW_DIR / f"{item['source_key']}.mp4"
+            try:
+                download_mp4(item["video_url"], dest)
+                acc = pick_next_account(cfg)
+                vid_id = add_video(
+                    source_key=item["source_key"],
+                    raw_path=str(dest),
+                    account_name=acc,
+                    status="NEW",
+                    duration=float(dur) if dur is not None else None,
+                )
+                if vid_id:
+                    logger.info(f"📥 [Collector Backfill] @{ch} #{item['msg_id']} ({dur}с) -> ID #{vid_id} [{acc}]")
+                    downloaded_count += 1
+            except Exception as e:
+                logger.warning(f"Не удалось скачать кружок {item['source_key']}: {e}")
+
+    return downloaded_count
+
+
+def collect_from_all_channels(limit_batch: Optional[int] = None) -> int:
+    """
+    Main collector trigger with smart queue buffer protection:
+    1. Checks count of active videos (NEW, RENDERED, QA_PASSED, NEEDS_REVIEW, APPROVED).
+    2. If active >= max_queue_buffer (default 10), skips collection to protect 500 MB volume.
+    3. Otherwise downloads only as many round videos as needed to fill the buffer.
+    """
+    init_db()
+    cfg = load_config()
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+
+    tg_cfg = cfg.get("telegram", {})
+    channels = tg_cfg.get("channels", [])
+    max_queue_buffer = int(tg_cfg.get("max_queue_buffer", 10))
+
+    active_count = count_active_queue()
+    if active_count >= max_queue_buffer:
+        logger.info(f"🛡️ Буфер очереди полон ({active_count}/{max_queue_buffer} активных роликов). Сбор пропущен.")
+        return 0
+
+    needed = max_queue_buffer - active_count
+    if limit_batch is not None and limit_batch > 0:
+        needed = min(needed, limit_batch)
+
+    if not channels:
+        logger.info("ℹ️ Нет настроенных каналов в config.yaml (telegram.channels).")
+        return 0
+
+    logger.info(f"🚀 Запуск сбора кружков из {len(channels)} каналов (нужно пополнить очередь на {needed} шт)...")
+    total_downloaded = 0
+    for ch in channels:
+        if total_downloaded >= needed:
+            break
+        to_fetch = needed - total_downloaded
+        downloaded = collect_from_channel(ch, cfg, max_needed=to_fetch)
+        total_downloaded += downloaded
+
+    logger.info(f"🎉 Сбор завершён: получено {total_downloaded} новых кружков (активная очередь: {count_active_queue()}/{max_queue_buffer}).")
+    return total_downloaded
 
 
 def scan_input_local() -> int:
@@ -62,8 +341,6 @@ def scan_input_local() -> int:
     INPUT_LOCAL_DIR.mkdir(parents=True, exist_ok=True)
 
     cfg = load_config()
-    accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
-
     count = 0
     for ext in ("*.mp4", "*.mov"):
         for filepath in INPUT_LOCAL_DIR.glob(ext):
@@ -73,8 +350,7 @@ def scan_input_local() -> int:
                     file_hash = hashlib.sha256(f.read(65536)).hexdigest()[:16]
 
                 source_key = f"local_{file_hash}"
-                existing = get_video_by_source_key(source_key)
-                if existing:
+                if exists_source_key(source_key):
                     continue
 
                 # Preprocess: crop white borders if needed
@@ -84,10 +360,9 @@ def scan_input_local() -> int:
                 if processed_path != filepath and processed_path.exists():
                     processed_path.rename(target_raw)
                 else:
-                    import shutil
                     shutil.copy2(filepath, target_raw)
 
-                assigned_acc = get_next_account(accounts)
+                assigned_acc = pick_next_account(cfg)
                 vid_id = add_video(
                     source_key=source_key,
                     raw_path=str(target_raw),
@@ -95,122 +370,18 @@ def scan_input_local() -> int:
                     status="NEW",
                 )
                 if vid_id:
-                    print(f"📥 [Input Local] Added video {filepath.name} -> ID {vid_id} (assigned to {assigned_acc})")
+                    logger.info(f"📥 [Input Local] Добавлено видео {filepath.name} -> ID #{vid_id} [{assigned_acc}]")
                     count += 1
             except Exception as e:
-                print(f"⚠️ Error processing {filepath}: {e}")
+                logger.warning(f"Ошибка обработки {filepath}: {e}")
 
     return count
 
 
-async def download_video_note(message, channel_id: int, accounts: List[str]) -> Optional[int]:
-    """Helper to download a video note message from Telethon."""
-    try:
-        # Check duration (6..58s)
-        duration = 0
-        if message.document:
-            for attr in message.document.attributes:
-                if isinstance(attr, DocumentAttributeVideo):
-                    duration = attr.duration
-                    break
-
-        if not (6 <= duration <= 58):
-            print(f"⏩ Skipped note from {channel_id}:{message.id} — duration {duration}s not in 6..58s")
-            return None
-
-        source_key = f"tg_{channel_id}_{message.id}"
-        if get_video_by_source_key(source_key):
-            return None
-
-        RAW_DIR.mkdir(parents=True, exist_ok=True)
-        raw_path = RAW_DIR / f"{source_key}.mp4"
-
-        print(f"⬇️ Downloading video note from {channel_id}:{message.id} ({duration}s)...")
-        await message.download_media(file=str(raw_path))
-
-        assigned_acc = get_next_account(accounts)
-        vid_id = add_video(
-            source_key=source_key,
-            raw_path=str(raw_path),
-            account_name=assigned_acc,
-            status="NEW",
-        )
-        print(f"✅ Downloaded {source_key} -> ID {vid_id} (assigned to {assigned_acc})")
-        return vid_id
-    except Exception as e:
-        print(f"⚠️ Error downloading message {message.id}: {e}")
-        return None
-
-
-async def run_backfill(limit: int = 50):
-    """Backfills up to `limit` historical video notes from monitored channels."""
-    if not is_telethon_configured():
-        print("❌ Telethon is not configured in .env (TELEGRAM_API_ID, TELEGRAM_API_HASH)")
-        return
-
-    init_db()
-    cfg = load_config()
-    channels = cfg.get("telegram", {}).get("channels", [])
-    accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
-
-    if not channels:
-        print("⚠️ No channels configured in config.yaml (telegram.channels)")
-        return
-
-    client = get_telethon_client()
-    await client.start()
-    print(f"🚀 Starting backfill (target: {limit} video notes from {len(channels)} channels)...")
-
-    total_downloaded = 0
-    for ch in channels:
-        if total_downloaded >= limit:
-            break
-        print(f"🔍 Scanning channel: {ch}")
-        try:
-            entity = await client.get_entity(ch)
-            channel_id = entity.id
-
-            async for msg in client.iter_messages(entity, limit=limit * 2):
-                if total_downloaded >= limit:
-                    break
-                if msg.video_note:
-                    vid_id = await download_video_note(msg, channel_id, accounts)
-                    if vid_id:
-                        total_downloaded += 1
-        except Exception as e:
-            print(f"⚠️ Error accessing channel {ch}: {e}")
-
-    print(f"🎉 Backfill finished: {total_downloaded} new video notes downloaded.")
-    await client.disconnect()
-
-
-async def start_collector_userbot():
-    """Starts continuous real-time listening for new video notes."""
-    if not is_telethon_configured():
-        print("ℹ️ Telethon keys not configured, collector userbot is idle.")
-        return
-
-    init_db()
-    cfg = load_config()
-    channels = cfg.get("telegram", {}).get("channels", [])
-    accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
-
-    client = get_telethon_client()
-    await client.start()
-    print(f"📡 Telethon Collector userbot listening to {len(channels)} channels in real-time...")
-
-    @client.on(events.NewMessage(chats=channels))
-    async def handler(event):
-        if event.message.video_note:
-            channel_id = event.chat_id
-            await download_video_note(event.message, channel_id, accounts)
-
-    await client.run_until_disconnected()
-
-
 def main():
-    parser = argparse.ArgumentParser(description="Collector for Reels Factory.")
-    parser.add_argument("--backfill", type=int, default=0, help="Download N historical video notes")
+    parser = argparse.ArgumentParser(description="Collector for Reels Factory (t.me/s/ web scraper).")
+    parser.add_argument("--channel", type=str, help="Single channel to test scraping")
+    parser.add_argument("--limit", type=int, default=10, help="Max videos to collect")
     parser.add_argument("--scan-local", action="store_true", help="Scan data/input_local/ directory")
     args = parser.parse_args()
 
@@ -219,15 +390,14 @@ def main():
         print(f"Local scan complete: {count} new videos queued.")
         return
 
-    if args.backfill > 0:
-        asyncio.run(run_backfill(limit=args.backfill))
+    if args.channel:
+        cfg = load_config()
+        downloaded = collect_from_channel(args.channel, cfg, max_needed=args.limit)
+        print(f"Collected {downloaded} videos from @{normalize_channel(args.channel)}")
     else:
-        # Default: scan local first, then start real-time listener if configured
         scan_input_local()
-        if is_telethon_configured():
-            asyncio.run(start_collector_userbot())
-        else:
-            print("Telethon is not configured. Run with --scan-local or configure TELEGRAM_API_ID/HASH in .env.")
+        count = collect_from_all_channels(limit_batch=args.limit)
+        print(f"Collection complete: {count} new videos queued.")
 
 
 if __name__ == "__main__":

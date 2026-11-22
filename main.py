@@ -14,10 +14,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from modules.bot_control import get_bot, is_bot_configured, send_video_for_review, start_bot_polling
-from modules.collector import is_telethon_configured, scan_input_local, start_collector_userbot
+from modules.collector import collect_from_all_channels, scan_input_local
 from modules.config import (
     cleanup_volume_storage,
     ensure_data_dirs,
+    get_available_backgrounds,
+    get_available_music,
     get_ffmpeg_bin,
     get_ffprobe_bin,
     get_logger,
@@ -89,26 +91,13 @@ async def render_worker_loop():
 
             # Resolve account profile configuration
             acc_cfg = cfg.get("accounts", {}).get(acc_name, {})
-            bg_dirs = [
-                PROJECT_ROOT / "data" / "uploads" / "backgrounds" / acc_name,
-                PROJECT_ROOT / acc_cfg.get("bg_dir", f"assets/backgrounds/{acc_name}"),
-                PROJECT_ROOT / "assets" / "backgrounds" / acc_name,
-            ]
-            bg_candidates = []
-            for d in bg_dirs:
-                if d.exists():
-                    bg_candidates.extend(list(d.glob("*.mp4")) + list(d.glob("*.mov")))
+            bg_candidates = get_available_backgrounds(acc_name, cfg)
 
             if not bg_candidates:
-                # Fallback to any background in assets/backgrounds
-                fallback_bgs = list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mp4")) + list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mov"))
-                if fallback_bgs:
-                    bg_candidates = fallback_bgs
-                else:
-                    logger.error(f"❌ No background video found for {acc_name}. Video #{vid_id} paused.")
-                    update_video(vid_id, status="FAILED", error_msg=f"No background video found for {acc_name}")
-                    await asyncio.sleep(5)
-                    continue
+                logger.error(f"❌ No background video found for {acc_name}. Video #{vid_id} paused.")
+                update_video(vid_id, status="FAILED", error_msg=f"No background video found for {acc_name}")
+                await asyncio.sleep(5)
+                continue
 
             bg_path = random.choice(bg_candidates)
 
@@ -125,20 +114,11 @@ async def render_worker_loop():
                 await asyncio.sleep(5)
                 continue
 
-            # Music (Volume data/ first, then config/assets)
+            # Music (Volume data/ first, then config/assets, excluding hidden_assets)
             music_vol = float(acc_cfg.get("music_volume", 0.25))
             music_path = None
             if music_vol > 0.0:
-                music_dirs = [
-                    PROJECT_ROOT / "data" / "uploads" / "music",
-                    PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music"),
-                    PROJECT_ROOT / "assets" / "music",
-                ]
-                music_candidates = []
-                for md in music_dirs:
-                    if md.exists():
-                        music_candidates.extend(list(md.glob("*.mp3")) + list(md.glob("*.wav")))
-
+                music_candidates = get_available_music(cfg)
                 if music_candidates:
                     music_path = random.choice(music_candidates)
                 else:
@@ -191,6 +171,14 @@ async def render_worker_loop():
             autopilot = cfg.get("autopilot", cfg.get("telegram", {}).get("autopilot", False))
 
             if qa.get("passed"):
+                # Clean up source raw file immediately after QA pass to protect 500 MB Volume
+                if raw_path and str(raw_path.resolve()).startswith(str((PROJECT_ROOT / "data" / "raw").resolve())):
+                    try:
+                        raw_path.unlink(missing_ok=True)
+                        logger.info(f"🧹 Cleaned up source raw file: {raw_path.name}")
+                    except Exception as e:
+                        logger.warning(f"Could not delete raw file {raw_path}: {e}")
+
                 caption = qa.get("caption") or "Новый Reel! 🔥"
                 if autopilot:
                     scheduled_at = schedule_video_time(acc_name, cfg)
@@ -332,6 +320,20 @@ async def ensure_banner_prepared():
 
 
 # --- Main Application Orchestrator ---
+async def collector_worker_loop():
+    """Background collector task running public channel collector every 15 minutes."""
+    await asyncio.sleep(10)
+    while True:
+        try:
+            logger.info("🔍 [Collector Task] Checking Telegram channels for new round videos...")
+            count = await asyncio.to_thread(collect_from_all_channels)
+            if count > 0:
+                logger.info(f"📥 [Collector Task] Successfully collected {count} new round videos.")
+        except Exception as e:
+            logger.error(f"Error in collector worker loop: {e}", exc_info=True)
+        await asyncio.sleep(15 * 60)
+
+
 async def main():
     logger.info("=" * 60)
     logger.info("🚀 REELS FACTORY — High-Performance Automation Farm")
@@ -393,12 +395,9 @@ async def main():
     else:
         logger.info("ℹ️ Telegram Bot token not configured in .env. Skipping bot polling.")
 
-    # 7. Telethon Userbot Collector
-    if is_telethon_configured():
-        logger.info("📡 Starting Telethon Telegram Collector userbot...")
-        tasks.append(asyncio.create_task(start_collector_userbot()))
-    else:
-        logger.info("ℹ️ Telethon API keys not configured in .env. Skipping Telegram channel listener.")
+    # 7. Telegram Web Scraper Collector (every 15 min, smart buffer protection)
+    logger.info("📡 Starting Telegram Collector worker (web scraper without keys, 15m interval)...")
+    tasks.append(asyncio.create_task(collector_worker_loop()))
 
     logger.info("✅ All Reels Factory services are running smoothly.")
 

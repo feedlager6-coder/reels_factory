@@ -4,6 +4,7 @@ PyYAML
 python-dotenv
 requests
 boto3
+beautifulsoup4
 telethon
 aiogram>=3.0
 google-genai

@@ -3,7 +3,7 @@ import os
 import shutil
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import yaml
 from dotenv import load_dotenv
 
@@ -393,3 +393,199 @@ def get_env_var(key: str, default: Optional[str] = None, required: bool = False)
     if required and (val is None or val == ""):
         raise ValueError(f"Required environment variable '{key}' is not set in .env")
     return val or ""
+
+
+def get_hidden_assets(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, list]:
+    """Returns dictionary with lists of hidden backgrounds and music."""
+    if cfg is None:
+        cfg = load_config()
+    ha = cfg.get("hidden_assets", {})
+    if not isinstance(ha, dict):
+        ha = {}
+    return {
+        "backgrounds": list(ha.get("backgrounds", [])),
+        "music": list(ha.get("music", [])),
+    }
+
+
+def add_hidden_asset(asset_type: str, asset_identifier: str) -> None:
+    """
+    Adds relative path or filename (e.g. 'assets/backgrounds/acc1/bg_beach.mp4')
+    to hidden_assets in data/config.yaml (persistent Volume), so it never appears again across redeploys.
+    """
+    cfg = load_config()
+    if "hidden_assets" not in cfg or not isinstance(cfg["hidden_assets"], dict):
+        cfg["hidden_assets"] = {"backgrounds": [], "music": []}
+    if asset_type not in cfg["hidden_assets"]:
+        cfg["hidden_assets"][asset_type] = []
+
+    norm_path = asset_identifier.replace("\\", "/").strip()
+    if norm_path not in cfg["hidden_assets"][asset_type]:
+        cfg["hidden_assets"][asset_type].append(norm_path)
+        save_config(cfg)
+
+
+def is_asset_hidden(asset_type: str, path: Path, cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """Checks if an asset file is marked as hidden in config."""
+    ha = get_hidden_assets(cfg)
+    hidden_list = ha.get(asset_type, [])
+    if not hidden_list:
+        return False
+
+    name = path.name
+    try:
+        rel = path.relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        rel = path.as_posix()
+
+    return rel in hidden_list or name in hidden_list
+
+
+def get_available_backgrounds(account_name: str, cfg: Optional[Dict[str, Any]] = None) -> List[Path]:
+    """
+    Returns available background video files for an account:
+    (assets/... + data/uploads/...) MINUS hidden_assets.
+    """
+    if cfg is None:
+        cfg = load_config()
+
+    acc_cfg = cfg.get("accounts", {}).get(account_name, {})
+    dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account_name,
+        PROJECT_ROOT / acc_cfg.get("bg_dir", f"assets/backgrounds/{account_name}"),
+        PROJECT_ROOT / "assets" / "backgrounds" / account_name,
+    ]
+
+    candidates: List[Path] = []
+    seen = set()
+    for d in dirs:
+        if d.exists():
+            for ext in ("*.mp4", "*.mov"):
+                for p in d.glob(ext):
+                    if p.name not in seen and not is_asset_hidden("backgrounds", p, cfg):
+                        seen.add(p.name)
+                        candidates.append(p)
+
+    if not candidates:
+        # Fallback to any non-hidden background in assets/backgrounds
+        for p in list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mp4")) + list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mov")):
+            if p.name not in seen and not is_asset_hidden("backgrounds", p, cfg):
+                seen.add(p.name)
+                candidates.append(p)
+
+    return candidates
+
+
+def get_available_music(cfg: Optional[Dict[str, Any]] = None) -> List[Path]:
+    """
+    Returns available music audio files:
+    (assets/... + data/uploads/...) MINUS hidden_assets.
+    """
+    if cfg is None:
+        cfg = load_config()
+
+    dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "music",
+        PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music"),
+        PROJECT_ROOT / "assets" / "music",
+    ]
+
+    candidates: List[Path] = []
+    seen = set()
+    for d in dirs:
+        if d.exists():
+            for ext in ("*.mp3", "*.wav"):
+                for p in d.glob(ext):
+                    if p.name not in seen and not is_asset_hidden("music", p, cfg):
+                        seen.add(p.name)
+                        candidates.append(p)
+
+    return candidates
+
+
+def get_data_dir_stats() -> Dict[str, Any]:
+    """Calculates disk usage of data/ folder against 500 MB limit."""
+    data_dir = PROJECT_ROOT / "data"
+    total_bytes = 0
+    if data_dir.exists():
+        for root, _, files in os.walk(data_dir):
+            for f in files:
+                try:
+                    fp = os.path.join(root, f)
+                    if os.path.isfile(fp):
+                        total_bytes += os.path.getsize(fp)
+                except Exception:
+                    pass
+
+    limit_mb = 500
+    used_mb = round(total_bytes / (1024 * 1024), 2)
+    percent = round((used_mb / limit_mb) * 100, 1) if limit_mb > 0 else 0.0
+
+    return {
+        "used_mb": used_mb,
+        "limit_mb": limit_mb,
+        "free_mb": max(0.0, round(limit_mb - used_mb, 2)),
+        "percent": percent,
+    }
+
+
+def cleanup_temporary_files() -> Dict[str, Any]:
+    """
+    Purges temporary test renders, caches, and deleted/rejected files to free Volume space.
+    """
+    freed_bytes = 0
+    cleaned_items = []
+
+    # 1. Clean test renders: keep only the newest 1 file
+    rendered_dir = PROJECT_ROOT / "data" / "rendered"
+    if rendered_dir.exists():
+        test_files = sorted(rendered_dir.glob("test_reel_*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for f in test_files[1:]:
+            try:
+                sz = f.stat().st_size
+                f.unlink()
+                freed_bytes += sz
+                cleaned_items.append(f.name)
+            except Exception:
+                pass
+
+    # 2. Clean REJECTED and FAILED video files from database
+    try:
+        from modules.database import get_db_connection
+        with get_db_connection() as conn:
+            rows = conn.execute("SELECT id, raw_path, rendered_path FROM videos WHERE status IN ('REJECTED', 'FAILED')").fetchall()
+            for r in rows:
+                for p_str in (r["rendered_path"], r["raw_path"]):
+                    if p_str:
+                        p = Path(p_str)
+                        if p.exists() and p.is_file():
+                            try:
+                                sz = p.stat().st_size
+                                p.unlink()
+                                freed_bytes += sz
+                                cleaned_items.append(p.name)
+                            except Exception:
+                                pass
+    except Exception:
+        pass
+
+    # 3. Purge studio_cache
+    cache_dir = PROJECT_ROOT / "data" / "studio_cache"
+    if cache_dir.exists():
+        for f in cache_dir.glob("*.*"):
+            try:
+                sz = f.stat().st_size
+                f.unlink()
+                freed_bytes += sz
+                cleaned_items.append(f.name)
+            except Exception:
+                pass
+
+    # 4. Standard volume cleanup
+    vol_res = cleanup_volume_storage()
+    freed_mb = round(freed_bytes / (1024 * 1024) + vol_res.get("freed_mb", 0.0), 2)
+
+    return {
+        "freed_mb": freed_mb,
+        "cleaned_count": len(cleaned_items) + len(vol_res.get("cleaned_files", [])),
+    }

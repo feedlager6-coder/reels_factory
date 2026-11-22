@@ -61,6 +61,17 @@ def init_db(db_path: Optional[Path] = None) -> None:
             );
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS channel_cursors (
+                channel TEXT PRIMARY KEY,
+                newest_id INTEGER DEFAULT 0,
+                oldest_id INTEGER DEFAULT 0,
+                history_exhausted INTEGER DEFAULT 0,
+                last_checked_at TEXT
+            );
+            """
+        )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_status ON videos (status);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_scheduled ON videos (scheduled_at);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_acc ON videos (account_name);")
@@ -103,6 +114,76 @@ def get_video_by_source_key(source_key: str, db_path: Optional[Path] = None) -> 
     with get_db_connection(db_path) as conn:
         row = conn.execute("SELECT * FROM videos WHERE source_key = ?", (source_key,)).fetchone()
         return dict(row) if row else None
+
+
+def exists_source_key(source_key: str, db_path: Optional[Path] = None) -> bool:
+    """Checks whether a video with the given source_key already exists."""
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT 1 FROM videos WHERE source_key = ?", (source_key,)).fetchone()
+        return row is not None
+
+
+def count_active_queue(db_path: Optional[Path] = None) -> int:
+    """Returns count of active videos in queue ('NEW', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED')."""
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) as cnt FROM videos
+            WHERE status IN ('NEW', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED')
+            """
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+
+def get_channel_cursor(channel: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Retrieves scraper cursor state for a public channel."""
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM channel_cursors WHERE channel = ?", (channel,)).fetchone()
+        if row:
+            return dict(row)
+        return {
+            "channel": channel,
+            "newest_id": 0,
+            "oldest_id": 0,
+            "history_exhausted": 0,
+            "last_checked_at": None,
+        }
+
+
+def update_channel_cursor(
+    channel: str,
+    newest_id: Optional[int] = None,
+    oldest_id: Optional[int] = None,
+    history_exhausted: Optional[int] = None,
+    db_path: Optional[Path] = None,
+) -> None:
+    """Updates or inserts scraper cursor state for a public channel."""
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute("SELECT * FROM channel_cursors WHERE channel = ?", (channel,)).fetchone()
+        if not cur:
+            conn.execute(
+                """
+                INSERT INTO channel_cursors (channel, newest_id, oldest_id, history_exhausted, last_checked_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (channel, newest_id or 0, oldest_id or 0, history_exhausted or 0, now),
+            )
+        else:
+            updates = ["last_checked_at = ?"]
+            params = [now]
+            if newest_id is not None:
+                updates.append("newest_id = MAX(newest_id, ?)")
+                params.append(newest_id)
+            if oldest_id is not None and oldest_id > 0:
+                updates.append("oldest_id = CASE WHEN oldest_id = 0 THEN ? ELSE MIN(oldest_id, ?) END")
+                params.extend([oldest_id, oldest_id])
+            if history_exhausted is not None:
+                updates.append("history_exhausted = ?")
+                params.append(history_exhausted)
+            params.append(channel)
+            conn.execute(f"UPDATE channel_cursors SET {', '.join(updates)} WHERE channel = ?", params)
+        conn.commit()
 
 
 def update_video(
