@@ -396,3 +396,40 @@ def set_account_paused(account_name: str, is_paused: bool, reason: Optional[str]
         pause_reason=reason if is_paused else "",
         db_path=db_path,
     )
+
+
+def get_daily_posted_count(account_name: Optional[str] = None, target_date: Optional[str] = None, db_path: Optional[Path] = None) -> int:
+    """Returns number of videos posted on the given date (default: today UTC YYYY-MM-DD)."""
+    if target_date is None:
+        target_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with get_db_connection(db_path) as conn:
+        if account_name:
+            row = conn.execute(
+                "SELECT COUNT(*) as cnt FROM videos WHERE status = 'POSTED' AND substr(updated_at, 1, 10) = ? AND account_name = ?",
+                (target_date, account_name),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) as cnt FROM videos WHERE status = 'POSTED' AND substr(updated_at, 1, 10) = ?",
+                (target_date,),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+
+def get_daily_scheduled_count(account_name: Optional[str] = None, target_date: Optional[str] = None, db_path: Optional[Path] = None) -> int:
+    """Returns number of APPROVED videos scheduled for the given date (YYYY-MM-DD)."""
+    if target_date is None:
+        target_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with get_db_connection(db_path) as conn:
+        if account_name:
+            row = conn.execute(
+                "SELECT COUNT(*) as cnt FROM videos WHERE status = 'APPROVED' AND substr(scheduled_at, 1, 10) = ? AND account_name = ?",
+                (target_date, account_name),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) as cnt FROM videos WHERE status = 'APPROVED' AND substr(scheduled_at, 1, 10) = ?",
+                (target_date,),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+

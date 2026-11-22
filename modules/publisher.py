@@ -161,16 +161,21 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
     return sched_dt.isoformat()
 
 
-async def send_telegram_alert(message: str):
-    """Sends alert message to admin if bot_token and admin_id are configured."""
+async def send_telegram_alert(message: str, parse_mode: Optional[str] = "HTML", is_alert: bool = False):
+    """Sends alert or notification message to admin if bot_token and admin_id are configured."""
     bot_token = os.getenv("BOT_TOKEN", "").strip()
     admin_id = os.getenv("ADMIN_CHAT_ID", "").strip()
     if not (bot_token and admin_id):
         return
 
+    text = f"🚨 [Reels Factory Alert]\n{message}" if is_alert else message
+    payload: Dict[str, Any] = {"chat_id": admin_id, "text": text}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+
     try:
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        requests.post(url, json={"chat_id": admin_id, "text": f"🚨 [Reels Factory Alert]\n{message}"}, timeout=10)
+        requests.post(url, json=payload, timeout=10)
     except Exception as e:
         print(f"Failed sending alert: {e}")
 
@@ -258,6 +263,24 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
 
         # Immediately delete rendered_path to save 500 MB Volume space
         rendered_path.unlink(missing_ok=True)
+
+        # Notify admin of publication progress and daily quota
+        try:
+            from modules.database import get_daily_posted_count
+            posted_today = get_daily_posted_count(account_name=account_name)
+            target_ppd = int(cfg.get("accounts", {}).get(account_name, {}).get("posts_per_day", 3))
+            alert_text = (
+                f"🎬 <b>Новый Reel #{vid_id} опубликован!</b>\n"
+                f"Профиль: <code>{account_name}</code>\n"
+                f"IG Media ID: <code>{media_id}</code>\n\n"
+                f"📊 <b>Выложено сегодня:</b> {posted_today} из {target_ppd} роликов."
+            )
+            if posted_today >= target_ppd:
+                alert_text += f"\n🏆 <i>Дневная норма для {account_name} выполнена на 100%!</i>"
+            await send_telegram_alert(alert_text)
+        except Exception as e:
+            print(f"Failed to send publish notification: {e}")
+
         return True
 
     except InstagramPublishError as e:

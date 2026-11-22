@@ -1,4 +1,6 @@
 import asyncio
+import datetime
+from datetime import timezone
 import html
 import os
 import re
@@ -17,11 +19,24 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from modules.config import PROJECT_ROOT, get_ffmpeg_bin, get_logger, load_config, save_config
+from modules.config import (
+    PROJECT_ROOT,
+    add_telegram_channel,
+    get_ffmpeg_bin,
+    get_logger,
+    get_telegram_channels,
+    get_volume_stats,
+    load_config,
+    remove_telegram_channel,
+    save_config,
+)
 from modules.database import (
     add_video,
     exists_source_key,
     get_account_state,
+    get_channel_cursor,
+    get_daily_posted_count,
+    get_daily_scheduled_count,
     get_db_connection,
     get_video_by_id,
     get_videos_by_status,
@@ -104,8 +119,12 @@ def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
                 KeyboardButton(text="📋 На проверке"),
             ],
             [
+                KeyboardButton(text="📊 Отчёт дня"),
                 KeyboardButton(text="⚡ Автопилот"),
+            ],
+            [
                 KeyboardButton(text="📥 Скачать кружки"),
+                KeyboardButton(text="📢 Каналы"),
             ],
             [
                 KeyboardButton(text="⚙️ Постов в день"),
@@ -121,6 +140,78 @@ def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def get_daily_summary_text(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Generates daily publication report for all accounts."""
+    if cfg is None:
+        cfg = load_config()
+    today_utc = datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    accounts = sync_and_get_accounts(cfg)
+    total_posted = get_daily_posted_count(target_date=today_utc)
+    total_target = sum(a["posts_per_day"] for a in accounts)
+
+    text = (
+        f"📊 <b>Ежедневный отчёт Reels Factory ({today_utc})</b>\n\n"
+        f"Всего опубликовано сегодня: <b>{total_posted} / {total_target}</b> роликов\n\n"
+        f"<b>По аккаунтам:</b>\n"
+    )
+
+    for a in accounts:
+        acc = a["name"]
+        posted = get_daily_posted_count(account_name=acc, target_date=today_utc)
+        target = a["posts_per_day"]
+        scheduled = get_daily_scheduled_count(account_name=acc, target_date=today_utc)
+        status_icon = "🏆" if posted >= target else ("⏳" if scheduled > 0 else "💤")
+        text += (
+            f"• <code>{html.escape(acc)}</code>: {status_icon} <b>{posted} из {target}</b> выложено "
+            f"(в очереди на сегодня: {scheduled})\n"
+        )
+
+    # Disk usage
+    vstats = get_volume_stats()
+    vol_data = vstats.get("data", {})
+    if vol_data:
+        text += f"\n💾 <b>Диск Volume:</b> {vol_data.get('used_mb', 0)} / {vol_data.get('total_mb', 0)} MB ({vol_data.get('used_pct', 0)}%)\n"
+
+    autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
+    text += f"⚡ Режим: <b>{'АВТОПИЛОТ (автопостинг)' if autopilot else 'РУЧНАЯ ПРОВЕРКА'}</b>\n"
+    return text
+
+
+def get_channels_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKeyboardMarkup]:
+    """Generates text and inline keyboard for Telegram channels."""
+    if cfg is None:
+        cfg = load_config()
+    channels = get_telegram_channels(cfg)
+
+    text = f"📢 <b>Каналы для сбора кружков ({len(channels)}):</b>\n\n"
+    if not channels:
+        text += "⚠️ <i>Каналы не настроены! Добавьте канал командой <code>/add_channel &lt;имя&gt;</code></i>\n"
+    else:
+        for ch in channels:
+            cursor = get_channel_cursor(ch)
+            newest = cursor.get("newest_id", 0)
+            oldest = cursor.get("oldest_id", 0)
+            exhausted = " [архив исчерпан]" if cursor.get("history_exhausted") else ""
+            text += f"• <b>@{html.escape(ch)}</b> (сообщений: #{oldest}..#{newest}){exhausted}\n"
+
+    text += (
+        "\n<b>Управление:</b>\n"
+        "➕ Добавить: <code>/add_channel &lt;имя&gt;</code> (например <code>/add_channel krugodon</code>)\n"
+        "➖ Удалить: <code>/del_channel &lt;имя&gt;</code>\n"
+    )
+
+    buttons = []
+    for ch in channels:
+        buttons.append([
+            InlineKeyboardButton(text=f"🗑️ Удалить @{ch}", callback_data=f"delch_{ch}"),
+        ])
+    buttons.append([
+        InlineKeyboardButton(text="📥 Собрать кружки сейчас", callback_data="trigger_collect"),
+        InlineKeyboardButton(text="🔄 Обновить", callback_data="menu_channels"),
+    ])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
 def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKeyboardMarkup]:
     """Generates comprehensive status text and interactive action buttons."""
     if cfg is None:
@@ -128,6 +219,10 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
     accounts = sync_and_get_accounts(cfg)
     autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
     mode_text = "⚡ Автопилот (автопостинг)" if autopilot else "🛡️ Ручная проверка админом"
+
+    today_utc = datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    total_posted_today = get_daily_posted_count(target_date=today_utc)
+    total_target_today = sum(a["posts_per_day"] for a in accounts)
 
     with get_db_connection() as conn:
         rows = conn.execute("SELECT status, count(*) as cnt FROM videos GROUP BY status").fetchall()
@@ -137,7 +232,8 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
 
     msg = (
         f"📊 <b>Статус Reels Factory</b>\n"
-        f"Режим: <code>{html.escape(mode_text)}</code>\n\n"
+        f"Режим: <code>{html.escape(mode_text)}</code>\n"
+        f"Выложено сегодня: <b>{total_posted_today} из {total_target_today}</b> роликов\n\n"
         f"<b>Очередь видео:</b>\n"
         f"• Новых (NEW): <code>{counts.get('NEW', 0)}</code>\n"
         f"• На проверке (NEEDS_REVIEW): <b>{needs_review_count}</b>\n"
@@ -152,7 +248,8 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         state_icon = "⏸️ Пауза" if a["is_paused"] else "✅ Активен"
         cap_val = a["default_caption"]
         cap_hint = f" | Подпись: «{cap_val[:22]}...»" if cap_val else ""
-        msg += f"- <code>{html.escape(a['name'])}</code>: {state_icon} (<b>{a['posts_per_day']}</b> в день){html.escape(cap_hint)}\n"
+        posted_acc = get_daily_posted_count(account_name=a["name"], target_date=today_utc)
+        msg += f"- <code>{html.escape(a['name'])}</code>: {state_icon} (сегодня <b>{posted_acc}/{a['posts_per_day']}</b>){html.escape(cap_hint)}\n"
 
     buttons = []
     if needs_review_count > 0:
@@ -161,12 +258,16 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
             InlineKeyboardButton(text="🗑️ Отклонить все", callback_data="reject_all_pending"),
         ])
     buttons.append([
+        InlineKeyboardButton(text="📊 Отчёт дня", callback_data="view_report"),
         InlineKeyboardButton(text="⚡ Автопилот", callback_data="menu_autopilot"),
-        InlineKeyboardButton(text="⚙️ Постов в день", callback_data="menu_posts"),
     ])
     buttons.append([
-        InlineKeyboardButton(text="✏️ Базовое описание", callback_data="menu_base_caption"),
+        InlineKeyboardButton(text="📢 Каналы", callback_data="menu_channels"),
         InlineKeyboardButton(text="📥 Собрать кружки", callback_data="trigger_collect"),
+    ])
+    buttons.append([
+        InlineKeyboardButton(text="⚙️ Постов в день", callback_data="menu_posts"),
+        InlineKeyboardButton(text="✏️ Базовое описание", callback_data="menu_base_caption"),
     ])
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -181,41 +282,51 @@ def get_status_text() -> str:
 
 async def show_needs_review_list(target: types.Message | types.CallbackQuery):
     """Displays detailed list of videos awaiting review with individual and bulk actions."""
-    with get_db_connection() as conn:
-        rows = conn.execute("SELECT * FROM videos WHERE status = 'NEEDS_REVIEW' ORDER BY id DESC LIMIT 15").fetchall()
+    try:
+        with get_db_connection() as conn:
+            rows = conn.execute("SELECT * FROM videos WHERE status = 'NEEDS_REVIEW' ORDER BY id DESC LIMIT 15").fetchall()
 
-    if not rows:
-        text = "🎉 <b>На проверке нет роликов!</b>\nОчередь чиста."
-        if isinstance(target, types.CallbackQuery):
-            await target.message.answer(text, parse_mode="HTML")
-            await target.answer()
-        else:
-            await target.answer(text, parse_mode="HTML")
-        return
+        if not rows:
+            text = "🎉 <b>На проверке нет роликов!</b>\nОчередь чиста."
+            if isinstance(target, types.CallbackQuery):
+                await target.message.answer(text, parse_mode="HTML")
+                await target.answer()
+            else:
+                await target.answer(text, parse_mode="HTML")
+            return
 
-    text = f"📋 <b>Ролики на проверке ({len(rows)} шт.):</b>\n\n"
-    buttons = []
-    for r in rows:
-        vid_id = r["id"]
-        acc = r.get("account_name", "acc1")
-        dur = f"{r.get('duration', 0):.0f}с" if r.get("duration") else "?"
-        cap = (r.get("caption") or "—")[:40]
-        text += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] ({dur})\n  <i>{html.escape(cap)}</i>\n\n"
+        text = f"📋 <b>Ролики на проверке ({len(rows)} шт.):</b>\n\n"
+        buttons = []
+        for r in rows:
+            v = dict(r)
+            vid_id = v["id"]
+            acc = v.get("account_name", "acc1")
+            dur = f"{v.get('duration', 0):.0f}с" if v.get("duration") else "?"
+            cap = (v.get("caption") or "—")[:40]
+            text += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] ({dur})\n  <i>{html.escape(cap)}</i>\n\n"
+            buttons.append([
+                InlineKeyboardButton(text=f"#{vid_id} ✅ В очередь", callback_data=f"approve_{vid_id}"),
+                InlineKeyboardButton(text=f"#{vid_id} ❌ Отклонить", callback_data=f"reject_{vid_id}"),
+            ])
+
         buttons.append([
-            InlineKeyboardButton(text=f"#{vid_id} ✅ В очередь", callback_data=f"approve_{vid_id}"),
-            InlineKeyboardButton(text=f"#{vid_id} ❌ Отклонить", callback_data=f"reject_{vid_id}"),
+            InlineKeyboardButton(text=f"🗑️ Отклонить все на проверке ({len(rows)} шт.)", callback_data="reject_all_pending")
         ])
 
-    buttons.append([
-        InlineKeyboardButton(text=f"🗑️ Отклонить все на проверке ({len(rows)} шт.)", callback_data="reject_all_pending")
-    ])
-
-    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-    if isinstance(target, types.CallbackQuery):
-        await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
-        await target.answer()
-    else:
-        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+        kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+        if isinstance(target, types.CallbackQuery):
+            await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+            await target.answer()
+        else:
+            await target.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in show_needs_review_list: {e}", exc_info=True)
+        err_msg = f"⚠️ Ошибка при открытии списка на проверке: {html.escape(str(e))}"
+        if isinstance(target, types.CallbackQuery):
+            await target.message.answer(err_msg, parse_mode="HTML")
+            await target.answer()
+        else:
+            await target.answer(err_msg, parse_mode="HTML")
 
 
 async def show_posts_menu(target: types.Message | types.CallbackQuery):
@@ -327,14 +438,18 @@ HELP_TEXT = (
     "👋 <b>Reels Factory Control Bot</b>\n\n"
     "<b>Команды управления:</b>\n"
     "📊 <code>/status</code> — статистика очереди и всех аккаунтов\n"
+    "📊 <code>/report</code> — подробный ежедневный отчёт по опубликованным роликам\n"
     "📋 <code>/reviews</code> — список роликов на проверке (и быстрая очистка)\n"
     "⚡ <code>/autopilot on</code> или <code>/autopilot off</code> — режим автопостинга\n"
+    "📢 <code>/channels</code> — список каналов для парсинга кружков\n"
+    "➕ <code>/add_channel &lt;имя&gt;</code> — добавить публичный канал (например: <code>/add_channel krugodon</code>)\n"
+    "➖ <code>/del_channel &lt;имя&gt;</code> — удалить канал из мониторинга\n"
     "⚙️ <code>/set_posts &lt;acc&gt; &lt;N&gt;</code> — постов в день (например: <code>/set_posts acc1 3</code>)\n"
     "✏️ <code>/set_default_caption &lt;acc&gt; &lt;текст&gt;</code> — базовое описание профиля\n"
     "⏸️ <code>/pause &lt;acc&gt;</code> — приостановить постинг аккаунта\n"
     "▶️ <code>/resume &lt;acc&gt;</code> — возобновить постинг аккаунта\n"
     "📥 <code>/collect</code> — собрать свежие кружки из Telegram-каналов\n"
-    "📥 <code>/backfill &lt;N&gt;</code> — скачать N кружков из каналов\n\n"
+    "📥 <code>/backfill &lt;N&gt;</code> — скачать N кружков из архива каналов\n\n"
     "💡 <i>Все команды доступны по кнопкам меню внизу экрана. Кнопки можно скрыть в любой момент с помощью стандартной иконки клавиатуры.</i>"
 )
 
@@ -366,6 +481,33 @@ async def cmd_status(message: types.Message):
         await message.answer(f"⚠️ Ошибка получения статуса: {html.escape(str(e))}", parse_mode="HTML")
 
 
+@dp.message(Command("report"))
+@dp.message(Command("today"))
+@dp.message(F.text == "📊 Отчёт дня")
+async def cmd_report(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        report_text = get_daily_summary_text()
+        await message.answer(report_text, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in /report command: {e}", exc_info=True)
+        await message.answer(f"⚠️ Ошибка формирования отчёта: {html.escape(str(e))}", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "view_report")
+async def cb_view_report(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        report_text = get_daily_summary_text()
+        await callback.message.answer(report_text, parse_mode="HTML")
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"Error in view_report callback: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
 @dp.message(Command("reviews"))
 @dp.message(Command("pending"))
 @dp.message(F.text == "📋 На проверке")
@@ -383,7 +525,11 @@ async def cmd_reviews(message: types.Message):
 async def cb_view_reviews(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
-    await show_needs_review_list(callback)
+    try:
+        await show_needs_review_list(callback)
+    except Exception as e:
+        logger.error(f"Error in cb_view_reviews: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
 
 
 @dp.callback_query(F.data == "reject_all_pending")
@@ -656,6 +802,84 @@ async def cmd_resume(message: types.Message):
     await message.answer(f"▶️ Аккаунт <code>{html.escape(acc)}</code> возобновлён.", parse_mode="HTML")
 
 
+# --- Handlers: Channels Management ---
+
+@dp.message(Command("channels"))
+@dp.message(F.text == "📢 Каналы")
+async def cmd_channels(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        text, kb = get_channels_view()
+        await message.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in /channels command: {e}", exc_info=True)
+        await message.answer(f"⚠️ Ошибка: {html.escape(str(e))}", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "menu_channels")
+async def cb_menu_channels(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        text, kb = get_channels_view()
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
+    except Exception:
+        text, kb = get_channels_view()
+        await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
+
+
+@dp.message(Command("add_channel"))
+async def cmd_add_channel(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) < 2:
+        await message.answer("ℹ️ Использование: <code>/add_channel &lt;имя_канала&gt;</code>\nПример: <code>/add_channel krugodon</code>", parse_mode="HTML")
+        return
+    ch = parts[1].strip()
+    added = add_telegram_channel(ch)
+    if added:
+        await message.answer(f"✅ Канал <b>@{html.escape(ch.lstrip('@'))}</b> добавлен в список мониторинга!", parse_mode="HTML")
+    else:
+        await message.answer(f"ℹ️ Канал <b>@{html.escape(ch.lstrip('@'))}</b> уже есть в списке.", parse_mode="HTML")
+
+
+@dp.message(Command("del_channel"))
+async def cmd_del_channel(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) < 2:
+        await message.answer("ℹ️ Использование: <code>/del_channel &lt;имя_канала&gt;</code>", parse_mode="HTML")
+        return
+    ch = parts[1].strip()
+    removed = remove_telegram_channel(ch)
+    if removed:
+        await message.answer(f"🗑️ Канал <b>@{html.escape(ch.lstrip('@'))}</b> удалён из списка мониторинга.", parse_mode="HTML")
+    else:
+        await message.answer(f"ℹ️ Канал <b>@{html.escape(ch.lstrip('@'))}</b> не найден в списке.", parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("delch_"))
+async def cb_delch(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    ch = callback.data.split("_", 1)[1]
+    removed = remove_telegram_channel(ch)
+    if removed:
+        await callback.answer(f"Канал @{ch} удален")
+    else:
+        await callback.answer("Канал не найден")
+    try:
+        text, kb = get_channels_view()
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        pass
+
+
 # --- Handlers: Collector Trigger ---
 
 @dp.message(Command("collect"))
@@ -664,10 +888,10 @@ async def cmd_collect(message: types.Message):
     if not is_admin(message.from_user.id):
         return
     try:
-        await message.answer("📥 Запускаю сбор новых кружков из настроенных Telegram-каналов...")
+        await message.answer("⏳ <b>Запускаю сбор кружков из настроенных каналов...</b>", parse_mode="HTML")
         from modules.collector import collect_from_all_channels
-        count = await asyncio.to_thread(collect_from_all_channels)
-        await message.answer(f"✅ Сбор завершён. Добавлено новых кружков: <b>{count}</b>", parse_mode="HTML")
+        count, msg = await asyncio.to_thread(collect_from_all_channels, return_details=True)
+        await message.answer(msg, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in collect command: {e}", exc_info=True)
         await message.answer(f"⚠️ Ошибка запуска сбора: {html.escape(str(e))}", parse_mode="HTML")
@@ -678,11 +902,10 @@ async def cb_trigger_collect(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
     try:
-        await callback.message.answer("📥 Запускаю сбор новых кружков...")
+        await callback.answer("Запущен сбор кружков...")
         from modules.collector import collect_from_all_channels
-        count = await asyncio.to_thread(collect_from_all_channels)
-        await callback.message.answer(f"✅ Сбор завершён. Добавлено: <b>{count}</b> шт.", parse_mode="HTML")
-        await callback.answer()
+        count, msg = await asyncio.to_thread(collect_from_all_channels, return_details=True)
+        await callback.message.answer(msg, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in trigger_collect: {e}", exc_info=True)
         await callback.answer(f"Ошибка: {e}")
@@ -696,8 +919,9 @@ async def cmd_backfill(message: types.Message):
         parts = message.text.strip().split()
         limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
         from modules.collector import run_backfill
-        await message.answer(f"📥 Запускаю загрузку {limit} кружков из Telegram...", parse_mode="HTML")
-        asyncio.create_task(run_backfill(limit=limit))
+        await message.answer(f"📥 <b>Загрузка архива:</b> ищу до {limit} кружков в истории каналов...", parse_mode="HTML")
+        count = await asyncio.to_thread(run_backfill, limit=limit)
+        await message.answer(f"✅ <b>Загрузка завершена!</b> Добавлено кружков: <b>{count}</b> шт.", parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in /backfill command: {e}", exc_info=True)
         await message.answer(f"⚠️ Ошибка запуска backfill: {html.escape(str(e))}", parse_mode="HTML")
@@ -1090,8 +1314,10 @@ async def start_bot_polling():
     try:
         await bot.set_my_commands([
             BotCommand(command="status", description="📊 Статус фермы и аккаунтов"),
+            BotCommand(command="report", description="📊 Отчёт по публикациям за день"),
             BotCommand(command="reviews", description="📋 Список роликов на проверке"),
             BotCommand(command="autopilot", description="⚡ Режим автопилота"),
+            BotCommand(command="channels", description="📢 Каналы для сбора кружков"),
             BotCommand(command="posts", description="⚙️ Лимит постов в день"),
             BotCommand(command="base_caption", description="✏️ Базовое описание"),
             BotCommand(command="collect", description="📥 Собрать кружки из каналов"),

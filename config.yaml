@@ -49,7 +49,7 @@ accounts:
     uniquify_enabled: true
 telegram:
   channels:
-  - example_channel_1
+  - krugodon
   max_queue_buffer: 10
   min_duration: 6
   max_duration: 58

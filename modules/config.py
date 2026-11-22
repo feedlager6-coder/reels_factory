@@ -387,6 +387,77 @@ def save_config(config: Dict[str, Any], config_path: Optional[Path] = None) -> P
     return config_path
 
 
+def get_telegram_channels(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Returns clean list of monitored telegram channels."""
+    if cfg is None:
+        cfg = load_config()
+    channels = cfg.get("telegram", {}).get("channels", [])
+    if isinstance(channels, list):
+        return [str(c).strip().lstrip("@") for c in channels if str(c).strip()]
+    return []
+
+
+def add_telegram_channel(channel: str) -> bool:
+    """Adds a telegram channel to config.yaml (and data/config.yaml) and saves it."""
+    clean = channel.strip().lstrip("@")
+    if not clean:
+        return False
+    cfg = load_config()
+    if "telegram" not in cfg or not isinstance(cfg["telegram"], dict):
+        cfg["telegram"] = {}
+    channels = list(cfg["telegram"].get("channels", []))
+    cleaned_existing = [str(c).strip().lstrip("@") for c in channels]
+    if clean not in cleaned_existing:
+        channels.append(clean)
+        cfg["telegram"]["channels"] = channels
+        save_config(cfg)
+        try:
+            root_cfg_path = PROJECT_ROOT / "config.yaml"
+            if root_cfg_path.exists():
+                with open(root_cfg_path, "r", encoding="utf-8") as f:
+                    root_data = yaml.safe_load(f) or {}
+                if "telegram" not in root_data:
+                    root_data["telegram"] = {}
+                root_channels = list(root_data["telegram"].get("channels", []))
+                if clean not in [str(c).strip().lstrip("@") for c in root_channels]:
+                    root_channels.append(clean)
+                    root_data["telegram"]["channels"] = root_channels
+                    with open(root_cfg_path, "w", encoding="utf-8") as f:
+                        yaml.safe_dump(root_data, f, allow_unicode=True, sort_keys=False)
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def remove_telegram_channel(channel: str) -> bool:
+    """Removes a telegram channel from config.yaml and saves it."""
+    clean = channel.strip().lstrip("@")
+    cfg = load_config()
+    if "telegram" not in cfg or not isinstance(cfg["telegram"], dict):
+        return False
+    channels = list(cfg["telegram"].get("channels", []))
+    new_channels = [c for c in channels if str(c).strip().lstrip("@") != clean]
+    if len(new_channels) != len(channels):
+        cfg["telegram"]["channels"] = new_channels
+        save_config(cfg)
+        try:
+            root_cfg_path = PROJECT_ROOT / "config.yaml"
+            if root_cfg_path.exists():
+                with open(root_cfg_path, "r", encoding="utf-8") as f:
+                    root_data = yaml.safe_load(f) or {}
+                if "telegram" in root_data and "channels" in root_data["telegram"]:
+                    root_data["telegram"]["channels"] = [
+                        c for c in root_data["telegram"]["channels"] if str(c).strip().lstrip("@") != clean
+                    ]
+                    with open(root_cfg_path, "w", encoding="utf-8") as f:
+                        yaml.safe_dump(root_data, f, allow_unicode=True, sort_keys=False)
+        except Exception:
+            pass
+        return True
+    return False
+
+
 def get_env_var(key: str, default: Optional[str] = None, required: bool = False) -> str:
     """Retrieves an environment variable with optional requirement check."""
     val = os.getenv(key, default)

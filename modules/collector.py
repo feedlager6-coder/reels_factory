@@ -290,12 +290,13 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
     return downloaded_count
 
 
-def collect_from_all_channels(limit_batch: Optional[int] = None) -> int:
+def collect_from_all_channels(limit_batch: Optional[int] = None, return_details: bool = False) -> Any:
     """
     Main collector trigger with smart queue buffer protection:
     1. Checks count of active videos (NEW, RENDERED, QA_PASSED, NEEDS_REVIEW, APPROVED).
     2. If active >= max_queue_buffer (default 10), skips collection to protect 500 MB volume.
     3. Otherwise downloads only as many round videos as needed to fill the buffer.
+    If return_details is True, returns Tuple[int, str] with explanatory message.
     """
     init_db()
     cfg = load_config()
@@ -304,20 +305,34 @@ def collect_from_all_channels(limit_batch: Optional[int] = None) -> int:
     tg_cfg = cfg.get("telegram", {})
     channels = tg_cfg.get("channels", [])
     max_queue_buffer = int(tg_cfg.get("max_queue_buffer", 10))
+    min_dur = int(tg_cfg.get("min_duration", 6))
+    max_dur = int(tg_cfg.get("max_duration", 58))
 
     active_count = count_active_queue()
     if active_count >= max_queue_buffer:
+        msg = (
+            f"🛡️ <b>Буфер очереди полон!</b>\n"
+            f"Сейчас в обработке <b>{active_count} из {max_queue_buffer}</b> роликов.\n"
+            f"Сбор приостановлен для защиты лимита диска (500 МБ Volume).\n"
+            f"Новые кружки скачаются автоматически по мере освобождения очереди после публикации."
+        )
         logger.info(f"🛡️ Буфер очереди полон ({active_count}/{max_queue_buffer} активных роликов). Сбор пропущен.")
-        return 0
+        return (0, msg) if return_details else 0
 
     needed = max_queue_buffer - active_count
     if limit_batch is not None and limit_batch > 0:
         needed = min(needed, limit_batch)
 
     if not channels:
+        msg = (
+            "⚠️ <b>Нет настроенных каналов в Telegram!</b>\n"
+            "Добавьте публичные каналы через команду <code>/add_channel &lt;имя&gt;</code> (например <code>/add_channel krugodon</code>) "
+            "или в <code>config.yaml</code>."
+        )
         logger.info("ℹ️ Нет настроенных каналов в config.yaml (telegram.channels).")
-        return 0
+        return (0, msg) if return_details else 0
 
+    channels_display = ", ".join([f"@{normalize_channel(c)}" for c in channels])
     logger.info(f"🚀 Запуск сбора кружков из {len(channels)} каналов (нужно пополнить очередь на {needed} шт)...")
     total_downloaded = 0
     for ch in channels:
@@ -327,8 +342,30 @@ def collect_from_all_channels(limit_batch: Optional[int] = None) -> int:
         downloaded = collect_from_channel(ch, cfg, max_needed=to_fetch)
         total_downloaded += downloaded
 
-    logger.info(f"🎉 Сбор завершён: получено {total_downloaded} новых кружков (активная очередь: {count_active_queue()}/{max_queue_buffer}).")
-    return total_downloaded
+    current_queue = count_active_queue()
+    logger.info(f"🎉 Сбор завершён: получено {total_downloaded} новых кружков (активная очередь: {current_queue}/{max_queue_buffer}).")
+
+    if total_downloaded > 0:
+        msg = (
+            f"✅ <b>Сбор завершён успешно!</b>\n"
+            f"Добавлено новых кружков: <b>{total_downloaded}</b> шт.\n"
+            f"Текущая очередь: <b>{current_queue}/{max_queue_buffer}</b> роликов."
+        )
+    else:
+        msg = (
+            f"ℹ️ <b>Новых кружков не найдено.</b>\n"
+            f"В каналах ({channels_display}) нет новых кружков длительностью {min_dur}–{max_dur}с "
+            f"(или они уже были скачаны ранее).\n"
+            f"Текущая очередь: <b>{current_queue}/{max_queue_buffer}</b> роликов."
+        )
+
+    return (total_downloaded, msg) if return_details else total_downloaded
+
+
+def run_backfill(limit: int = 20) -> int:
+    """Collects older circles from channel history up to limit."""
+    return collect_from_all_channels(limit_batch=limit)
+
 
 
 def scan_input_local() -> int:

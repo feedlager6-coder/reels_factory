@@ -332,6 +332,30 @@ async def ensure_banner_prepared():
         logger.info("✨ Cached banner_alpha.mov is up to date (hash match).")
 
 
+# --- Background Worker 4: Daily Summary Report ---
+async def daily_report_worker_loop():
+    """Sends full daily summary report to admin at 23:30 UTC or when all accounts finish daily quota."""
+    logger.info("📊 [Daily Report Worker] Monitoring daily publication stats...")
+    last_sent_date = ""
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            today_str = now.strftime("%Y-%m-%d")
+
+            # Send once per day at 23:00-23:59 UTC
+            if now.hour == 23 and last_sent_date != today_str:
+                from modules.bot_control import get_daily_summary_text
+                from modules.publisher import send_telegram_alert
+
+                report = get_daily_summary_text()
+                await send_telegram_alert(f"🏁 <b>Итоги дня:</b>\n\n{report}")
+                last_sent_date = today_str
+                logger.info(f"📊 Daily summary report sent for {today_str}")
+        except Exception as e:
+            logger.error(f"Error in daily report worker: {e}")
+        await asyncio.sleep(600)
+
+
 # --- Main Application Orchestrator ---
 async def collector_worker_loop():
     """Background collector task running public channel collector every 15 minutes."""
@@ -411,6 +435,9 @@ async def main():
     # 7. Telegram Web Scraper Collector (every 15 min, smart buffer protection)
     logger.info("📡 Starting Telegram Collector worker (web scraper without keys, 15m interval)...")
     tasks.append(asyncio.create_task(collector_worker_loop()))
+
+    # 8. Daily Summary Report Task
+    tasks.append(asyncio.create_task(daily_report_worker_loop()))
 
     logger.info("✅ All Reels Factory services are running smoothly.")
 
