@@ -279,7 +279,12 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         InlineKeyboardButton(text="⚙️ Постов в день", callback_data="menu_posts"),
         InlineKeyboardButton(text="✏️ Базовое описание", callback_data="menu_base_caption"),
     ])
-    if counts.get("REJECTED", 0) > 0 or counts.get("FAILED", 0) > 0 or counts.get("POSTED", 0) > 0:
+    if counts.get("FAILED", 0) > 0:
+        buttons.append([
+            InlineKeyboardButton(text=f"⚠️ Ошибки ({counts.get('FAILED', 0)})", callback_data="view_failed_errors"),
+            InlineKeyboardButton(text="🧹 Сбросить историю тестов", callback_data="clear_history"),
+        ])
+    elif counts.get("REJECTED", 0) > 0 or counts.get("POSTED", 0) > 0:
         buttons.append([
             InlineKeyboardButton(text="🧹 Сбросить историю тестов", callback_data="clear_history")
         ])
@@ -466,6 +471,7 @@ HELP_TEXT = (
     "▶️ <code>/resume &lt;acc&gt;</code> — возобновить постинг аккаунта\n"
     "📥 <code>/collect</code> — собрать свежие кружки из Telegram-каналов\n"
     "📥 <code>/backfill &lt;N&gt;</code> — скачать N кружков из архива каналов\n"
+    "⚠️ <code>/errors</code> — посмотреть список и причины последних ошибок\n"
     "🧹 <code>/clear_history</code> — очистить историю тестов (отклонённые, ошибки)\n\n"
     "💡 <i>Все команды доступны по кнопкам меню внизу экрана. Кнопки можно скрыть в любой момент с помощью стандартной иконки клавиатуры.</i>"
 )
@@ -602,6 +608,57 @@ async def cb_clear_history(callback: types.CallbackQuery):
     except Exception as e:
         logger.error(f"Error in cb_clear_history: {e}", exc_info=True)
         await callback.answer(f"Ошибка: {e}")
+
+
+@dp.message(Command("errors"))
+@dp.callback_query(F.data == "view_failed_errors")
+async def cmd_view_errors(target: types.Message | types.CallbackQuery):
+    user_id = target.from_user.id if target.from_user else 0
+    if not is_admin(user_id):
+        return
+    try:
+        with get_db_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, source_key, account_name, error_msg, updated_at FROM videos WHERE status = 'FAILED' ORDER BY id DESC LIMIT 10"
+            ).fetchall()
+
+        if not rows:
+            text = "✅ <b>Ошибок нет!</b>\nВ базе нет видео со статусом FAILED."
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status")]]
+            )
+        else:
+            text = f"⚠️ <b>Последние ошибки (FAILED, {len(rows)} шт.):</b>\n\n"
+            for r in rows:
+                v = dict(r)
+                vid_id = v.get("id")
+                acc = v.get("account_name") or "acc1"
+                err = v.get("error_msg") or "Неизвестная ошибка"
+                text += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>]:\n  <code>{html.escape(str(err)[:150])}</code>\n\n"
+            text += "💡 <i>Чтобы очистить историю и сбросить счетчик ошибок, нажмите кнопку ниже.</i>"
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="🧹 Сбросить историю тестов", callback_data="clear_history"),
+                        InlineKeyboardButton(text="🔄 Обновить", callback_data="view_failed_errors"),
+                    ],
+                    [
+                        InlineKeyboardButton(text="📊 Назад к статусу", callback_data="refresh_status"),
+                    ],
+                ]
+            )
+
+        if isinstance(target, types.CallbackQuery):
+            await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+            await target.answer()
+        else:
+            await target.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in cmd_view_errors: {e}", exc_info=True)
+        if isinstance(target, types.CallbackQuery):
+            await target.answer(f"Ошибка: {e}")
+        else:
+            await target.answer(f"⚠️ Ошибка: {html.escape(str(e))}", parse_mode="HTML")
 
 
 # --- Handlers: Posts Per Day ---

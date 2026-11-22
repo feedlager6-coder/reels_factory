@@ -2968,7 +2968,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="section-card">
           <div class="section-title">
             <span>Звук и Sidechain Ducking</span>
-            <span class="section-badge">FFmpeg Sidechain</span>
+            <span class="section-badge">FFmpeg Audio</span>
           </div>
 
           <div class="form-row">
@@ -2979,6 +2979,39 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="control-wrap">
               <input type="range" id="music_volume" min="0.05" max="0.6" step="0.01" oninput="updateParam('music_volume', this.value);">
               <span class="value-pill" id="val_music_volume">0.25</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Обрезать начало музыки (сек)</div>
+              <div class="form-desc">С какой секунды запускать музыку (пропустить интро)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="music_start_offset" min="0" max="60" step="0.5" oninput="updateParam('music_start_offset', this.value);">
+              <span class="value-pill" id="val_music_start_offset">0.0с</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Умная музыка по громкости</div>
+              <div class="form-desc">Добавлять музыку только если кружок тихий (если в видео уже громкий звук — без музыки)</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="auto_music_by_loudness" onchange="updateParam('auto_music_by_loudness', this.checked); document.getElementById('loudnessThresholdRow').style.display = this.checked ? 'flex' : 'none';">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="form-row" id="loudnessThresholdRow" style="display: none;">
+            <div>
+              <div class="form-label">Порог громкости (dB)</div>
+              <div class="form-desc">Тише этого уровня = добавляется музыка (по умолч. -28 dB)</div>
+            </div>
+            <div class="control-wrap">
+              <input type="range" id="loudness_threshold_db" min="-45" max="-15" step="1" oninput="updateParam('loudness_threshold_db', this.value);">
+              <span class="value-pill" id="val_loudness_threshold_db">-28 dB</span>
             </div>
           </div>
 
@@ -2997,7 +3030,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="form-row">
             <div>
               <div class="form-label">Отрезать тишину в начале</div>
-              <div class="form-desc">Динамичный старт ролика без пауз</div>
+              <div class="form-desc">Экспериментально (может вызывать рассинхрон)</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="trim_start_silence" onchange="updateParam('trim_start_silence', this.checked);">
@@ -3671,9 +3704,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       setVal("bg_dim", p.bg_dim ?? 0.15, "");
       setVal("bg_blur", p.bg_blur ?? 0, "px");
       setVal("music_volume", p.music_volume ?? 0.25, "");
+      setVal("music_start_offset", p.music_start_offset ?? 0.0, "с");
+
+      const autoMus = p.auto_music_by_loudness ?? false;
+      document.getElementById("auto_music_by_loudness").checked = autoMus;
+      document.getElementById("loudnessThresholdRow").style.display = autoMus ? "flex" : "none";
+      setVal("loudness_threshold_db", p.loudness_threshold_db ?? -28.0, " dB");
 
       document.getElementById("circle_shadow").checked = p.circle_shadow ?? true;
-      document.getElementById("trim_start_silence").checked = p.trim_start_silence ?? true;
+      document.getElementById("trim_start_silence").checked = p.trim_start_silence ?? false;
       document.getElementById("uniquify_enabled").checked = p.uniquify_enabled ?? true;
 
       const shape = p.shape || "circle";
@@ -3711,7 +3750,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       config.accounts[currentAccount][key] = val;
       const pill = document.getElementById(`val_${key}`);
       if (pill) {
-        const unit = key.includes("scale") ? "x" : (key.includes("volume") || key.includes("dim") ? "" : "px");
+        const unit = key.includes("scale") ? "x" : (key.includes("offset") && key.includes("music") ? "с" : (key.includes("threshold") ? " dB" : (key.includes("volume") || key.includes("dim") ? "" : "px")));
         pill.textContent = typeof val === "number" && !Number.isInteger(val) ? val.toFixed(2) + unit : val + unit;
       }
     }
@@ -4521,7 +4560,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </td>
           <td style="font-weight: 600;">#${v.id} <span style="font-size: 11px; color: var(--text-muted);">${v.source_key || ''}</span></td>
           <td><span class="section-badge">${v.account_name || 'acc1'}</span></td>
-          <td><span class="status-badge ${statusClass}">${v.status}</span></td>
+          <td>
+            <span class="status-badge ${statusClass}">${v.status}</span>
+            ${v.status === 'FAILED' && v.error_msg ? `<div style="font-size: 11px; color: var(--danger); margin-top: 4px; max-width: 180px; word-break: break-word;" title="${v.error_msg}">⚠️ ${v.error_msg}</div>` : ''}
+          </td>
           <td>${durText}</td>
           <td>${scoreText}</td>
           <td style="font-size: 12px; color: var(--text-muted);">${timeText}</td>

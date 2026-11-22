@@ -1,10 +1,11 @@
 import gc
 import os
 import random
+import re
 import subprocess
 import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -79,6 +80,45 @@ def has_audio_stream(file_path: Path) -> bool:
         return bool(output and "audio" in output)
     except Exception:
         return False
+
+
+def measure_audio_loudness(file_path: Path, max_analyze_seconds: float = 20.0) -> Dict[str, Optional[float]]:
+    """
+    Measures mean and peak volume of audio stream using FFmpeg volumedetect filter.
+    Returns {'mean_volume': float, 'max_volume': float, 'has_audio': bool}.
+    If audio stream is absent or analysis fails, returns None for volume values.
+    """
+    if not has_audio_stream(file_path):
+        return {"mean_volume": None, "max_volume": None, "has_audio": False}
+
+    cmd = [
+        get_ffmpeg_bin(),
+        "-hide_banner",
+        "-nostats",
+        "-threads", "1",
+        "-t", str(max_analyze_seconds),
+        "-i", str(file_path),
+        "-vn",
+        "-af", "volumedetect",
+        "-f", "null",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        mean_match = re.search(r"mean_volume:\s*(-?[\d\.]+)\s*dB", proc.stderr)
+        max_match = re.search(r"max_volume:\s*(-?[\d\.]+)\s*dB", proc.stderr)
+        mean_v = float(mean_match.group(1)) if mean_match else None
+        max_v = float(max_match.group(1)) if max_match else None
+        return {"mean_volume": mean_v, "max_volume": max_v, "has_audio": True}
+    except Exception as e:
+        logger.warning(f"Error measuring audio loudness for {file_path}: {e}")
+        return {"mean_volume": None, "max_volume": None, "has_audio": True}
 
 
 def get_video_dimensions(file_path: Path) -> Tuple[int, int]:
@@ -301,16 +341,20 @@ def render_reel(
     circle_shadow: bool = True,
     bg_dim: float = 0.15,
     bg_blur: int = 0,
-    trim_start_silence: bool = True,
+    trim_start_silence: bool = False,
     music_volume: float = 0.25,
     ducking_strength: int = 4,
+    music_start_offset: float = 0.0,
+    auto_music_by_loudness: bool = False,
+    loudness_threshold_db: float = -28.0,
     end_fade_video: float = 0.0,
     end_fade_audio: float = 0.4,
     uniquify_enabled: bool = True,
 ) -> Path:
     """
     Renders a finished Reel video using FFmpeg optimized for low-RAM cloud containers (512 MB+).
-    Supports running with or without background music.
+    Supports running with or without background music, music start offset, and loudness auto-music.
+    Ensures strict lip-sync and audio/video timestamp alignment.
     """
     if output_path is None:
         output_path = Path("data/rendered") / f"reel_{int(time.time())}.mp4"
@@ -384,6 +428,21 @@ def render_reel(
     ]
 
     use_music = music_path is not None and Path(music_path).exists() and music_volume > 0.0
+    if auto_music_by_loudness and use_music:
+        loudness_info = measure_audio_loudness(circle_path)
+        mean_vol = loudness_info.get("mean_volume")
+        if mean_vol is not None and mean_vol >= loudness_threshold_db:
+            logger.info(
+                f"[render_reel] Auto-music: circle video is loud enough (mean_volume={mean_vol:.1f} dB >= {loudness_threshold_db:.1f} dB). "
+                f"Skipping background music."
+            )
+            use_music = False
+        else:
+            logger.info(
+                f"[render_reel] Auto-music: circle video is quiet/silent (mean_volume={mean_vol} dB < {loudness_threshold_db:.1f} dB). "
+                f"Adding background music."
+            )
+
     music_input_idx = None
     next_idx = 4
     if use_music:
@@ -420,10 +479,10 @@ def render_reel(
         f"fps=30,format=yuv420p,setsar=1[bg];"
     )
 
-    # 2. Circle video with alpha mask in yuva420p with strict SAR=1
+    # 2. Circle video with alpha mask in yuva420p with strict SAR=1 and PTS zero-alignment
     c_vid_chain = (
         f"[1:v]setsar=1,crop='min(iw,ih)':'min(iw,ih)',scale={circle_size}:{circle_size}:flags=lanczos,"
-        f"setpts={pts_mult:.5f}*PTS,fps=30,format=yuva420p,setsar=1[c_vid];"
+        f"setpts={pts_mult:.5f}*(PTS-STARTPTS),fps=30,format=yuva420p,setsar=1[c_vid];"
         f"[2:v]format=gray[mask];"
         f"[c_vid][mask]alphamerge[c_raw];"
     )
@@ -478,33 +537,35 @@ def render_reel(
     v_filter = f"{bg_chain}{c_vid_chain}{overlay_chain}{banner_chain}"
 
     # 5. Audio filter
-    silence_filter = (
-        "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-40dB,"
-        if trim_start_silence
+    # Synchronizes voice audio accurately with video frames (PTS zero-alignment + aresample async).
+    # Silenceremove is avoided to preserve lip-sync with video.
+    mus_trim = (
+        f"atrim=start={music_start_offset:.2f},asetpts=PTS-STARTPTS,aloop=loop=-1:size=2e+09,"
+        if music_start_offset > 0.0
         else ""
     )
 
     if use_music:
         if has_voice:
             a_filter = (
-                f"[1:a]{silence_filter}atempo={speed:.5f},aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"volume=1.0,asplit=2[voice_out][voice_sc];"
-                f"[{music_input_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[mus_low];"
+                f"[1:a]asetpts=PTS-STARTPTS,atempo={speed:.5f},aresample=async=1000:first_pts=0,"
+                f"aformat=sample_rates=48000:channel_layouts=stereo,volume=1.0,asplit=2[voice_out][voice_sc];"
+                f"[{music_input_idx}:a]{mus_trim}aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[mus_low];"
                 f"[mus_low][voice_sc]sidechaincompress=threshold=0.02:ratio={ducking_strength}:attack=20:release=250[mus_ducked];"
                 f"[voice_out][mus_ducked]amix=inputs=2:duration=first:dropout_transition=2,"
                 f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
             )
         else:
             a_filter = (
-                f"[{music_input_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f},"
+                f"[{music_input_idx}:a]{mus_trim}aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f},"
                 f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
             )
     else:
-        # Music disabled (volume <= 0 or file missing)
+        # Music disabled (volume <= 0 or file missing or auto-music skipped)
         if has_voice:
             a_filter = (
-                f"[1:a]{silence_filter}atempo={speed:.5f},aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"volume=1.0,"
+                f"[1:a]asetpts=PTS-STARTPTS,atempo={speed:.5f},aresample=async=1000:first_pts=0,"
+                f"aformat=sample_rates=48000:channel_layouts=stereo,volume=1.0,"
                 f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
             )
         else:

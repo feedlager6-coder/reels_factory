@@ -127,7 +127,10 @@ def run_test_render(account_name: str = "acc1"):
     circle_shadow = bool(acc_cfg.get("circle_shadow", True))
     bg_dim = float(acc_cfg.get("bg_dim", 0.15))
     bg_blur = int(acc_cfg.get("bg_blur", 0))
-    trim_start_silence = bool(acc_cfg.get("trim_start_silence", True))
+    trim_start_silence = bool(acc_cfg.get("trim_start_silence", False))
+    music_start_offset = float(acc_cfg.get("music_start_offset", 0.0))
+    auto_music_by_loudness = bool(acc_cfg.get("auto_music_by_loudness", False))
+    loudness_threshold_db = float(acc_cfg.get("loudness_threshold_db", -28.0))
     ducking_strength = int(acc_cfg.get("ducking_strength", 4))
     end_fade_video = float(acc_cfg.get("end_fade_video", 0.0))
     end_fade_audio = float(acc_cfg.get("end_fade_audio", 0.4))
@@ -137,7 +140,7 @@ def run_test_render(account_name: str = "acc1"):
     print(f"   Banner: y={banner_y}, scale={banner_scale}, offset_x={banner_x_offset}")
     print(f"   Circle: size={circle_size}, y={circle_y}, offset_x={circle_x_offset}, shape={shape}, border={circle_border_px}px, shadow={circle_shadow}")
     print(f"   Background: dim={bg_dim}, blur={bg_blur}")
-    print(f"   Audio: music_vol={music_vol}, ducking={ducking_strength}:1, trim_silence={trim_start_silence}")
+    print(f"   Audio: music_vol={music_vol}, offset={music_start_offset}s, auto_music={auto_music_by_loudness} (thresh={loudness_threshold_db}dB), ducking={ducking_strength}:1")
     print(f"   Fades: video_fade={end_fade_video}s, audio_fade={end_fade_audio}s")
 
     t0 = time.time()
@@ -163,6 +166,9 @@ def run_test_render(account_name: str = "acc1"):
         trim_start_silence=trim_start_silence,
         music_volume=music_vol,
         ducking_strength=ducking_strength,
+        music_start_offset=music_start_offset,
+        auto_music_by_loudness=auto_music_by_loudness,
+        loudness_threshold_db=loudness_threshold_db,
         end_fade_video=end_fade_video,
         end_fade_audio=end_fade_audio,
         uniquify_enabled=uniquify_enabled,

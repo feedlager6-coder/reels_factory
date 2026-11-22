@@ -18,8 +18,11 @@ accounts:
     circle_shadow: true
     bg_dim: 0.15
     bg_blur: 1
-    trim_start_silence: true
+    trim_start_silence: false
     music_volume: 0.25
+    music_start_offset: 0.0
+    auto_music_by_loudness: false
+    loudness_threshold_db: -28.0
     ducking_strength: 4
     end_fade_video: 0.4
     end_fade_audio: 0.4
@@ -42,8 +45,11 @@ accounts:
     circle_shadow: true
     bg_dim: 0.15
     bg_blur: 1
-    trim_start_silence: true
+    trim_start_silence: false
     music_volume: 0.25
+    music_start_offset: 0.0
+    auto_music_by_loudness: false
+    loudness_threshold_db: -28.0
     ducking_strength: 4
     end_fade_video: 0.4
     end_fade_audio: 0.4

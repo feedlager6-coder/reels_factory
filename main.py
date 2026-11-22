@@ -154,12 +154,15 @@ async def render_worker_loop():
                 circle_shadow=acc_cfg.get("circle_shadow", True),
                 bg_dim=acc_cfg.get("bg_dim", 0.15),
                 bg_blur=acc_cfg.get("bg_blur", 0),
-                trim_start_silence=acc_cfg.get("trim_start_silence", True),
-                music_volume=acc_cfg.get("music_volume", 0.25),
-                ducking_strength=acc_cfg.get("ducking_strength", 4),
-                end_fade_video=acc_cfg.get("end_fade_video", 0.4),
-                end_fade_audio=acc_cfg.get("end_fade_audio", 0.4),
-                uniquify_enabled=acc_cfg.get("uniquify_enabled", True),
+                trim_start_silence=acc_cfg.get("trim_start_silence", False),
+                music_volume=float(acc_cfg.get("music_volume", 0.25)),
+                ducking_strength=int(acc_cfg.get("ducking_strength", 4)),
+                music_start_offset=float(acc_cfg.get("music_start_offset", 0.0)),
+                auto_music_by_loudness=bool(acc_cfg.get("auto_music_by_loudness", False)),
+                loudness_threshold_db=float(acc_cfg.get("loudness_threshold_db", -28.0)),
+                end_fade_video=float(acc_cfg.get("end_fade_video", 0.4)),
+                end_fade_audio=float(acc_cfg.get("end_fade_audio", 0.4)),
+                uniquify_enabled=bool(acc_cfg.get("uniquify_enabled", True)),
             )
             render_elapsed = time.time() - t0
             logger.info(f"✨ Video #{vid_id} rendered in {render_elapsed:.1f}s -> {rendered_file.name}")
