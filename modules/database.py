@@ -84,6 +84,8 @@ def add_video(
     account_name: Optional[str] = None,
     caption: Optional[str] = None,
     status: str = "NEW",
+    duration: Optional[float] = None,
+    qa_score: Optional[float] = None,
     db_path: Optional[Path] = None,
 ) -> Optional[int]:
     """Adds a new video record or ignores if duplicate source_key."""
@@ -92,10 +94,23 @@ def add_video(
         try:
             cur = conn.execute(
                 """
-                INSERT INTO videos (source_key, account_name, raw_path, caption, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO videos (
+                    source_key, account_name, raw_path, caption, status,
+                    duration, qa_score, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (source_key, account_name, raw_path, caption, status, now, now),
+                (
+                    source_key,
+                    account_name,
+                    raw_path,
+                    caption,
+                    status,
+                    duration,
+                    qa_score,
+                    now,
+                    now,
+                ),
             )
             conn.commit()
             return cur.lastrowid
