@@ -317,6 +317,14 @@ def get_due_approved_videos(account_name: str, db_path: Optional[Path] = None) -
         return [dict(r) for r in cur.fetchall()]
 
 
+def reject_all_pending(db_path: Optional[Path] = None) -> int:
+    """Marks all NEEDS_REVIEW videos as REJECTED and returns count."""
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute("UPDATE videos SET status = 'REJECTED' WHERE status = 'NEEDS_REVIEW'")
+        conn.commit()
+        return cur.rowcount
+
+
 def init_account(
     account_name: str,
     access_token: Optional[str] = None,

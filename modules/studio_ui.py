@@ -345,6 +345,12 @@ def api_get_config():
 async def api_save_config(config_data: Dict[str, Any]):
     try:
         save_config(config_data, get_config_path())
+        # Ensure newly added accounts from config are registered in accounts_state SQLite
+        for acc_name in config_data.get("accounts", {}).keys():
+            try:
+                init_account(acc_name)
+            except Exception:
+                pass
         return {"status": "ok", "message": "Настройки успешно сохранены в data/config.yaml"}
     except Exception as e:
         logger.error(f"Error saving data/config.yaml: {e}")
@@ -2871,6 +2877,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div id="igAccountsContainer"></div>
       </div>
 
+      <!-- Section: Global Default Captions -->
+      <div class="section-card">
+        <div class="section-title">
+          <span>📝 Шаблоны описаний (ротация default_captions)</span>
+          <span class="section-badge">Глобальные</span>
+        </div>
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
+          Список общих подписей по умолчанию (по одной на строку). Если у аккаунта не задано индивидуальное описание, ролик случайным образом выберет одну из этих строк:
+        </div>
+        <div class="input-group">
+          <textarea id="cfg_default_captions" class="text-input" rows="5" style="resize: vertical; font-family: inherit;" placeholder="Подписывайся, чтобы не пропустить лучшее! 🔥&#10;Сохраняй себе в закладки, чтобы не потерять 📌&#10;Делись с друзьями прямо сейчас! 🚀" onchange="config.default_captions = this.value.split('\n').map(s => s.trim()).filter(Boolean)"></textarea>
+        </div>
+      </div>
+
     </div>
   </div>
 
@@ -3081,6 +3101,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       if (config.ai_reviewer) {
         document.getElementById("cfg_ai_enabled").checked = !!config.ai_reviewer.enabled;
+      }
+      const defCapsEl = document.getElementById("cfg_default_captions");
+      if (defCapsEl) {
+        defCapsEl.value = (config.default_captions || []).join('\n');
       }
       renderTelegramChannelsUI();
       renderInstagramAccountsConfig();
@@ -3621,6 +3645,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!config.ai_reviewer) config.ai_reviewer = {};
       config.ai_reviewer.enabled = document.getElementById("cfg_ai_enabled").checked;
 
+      const defCapsEl = document.getElementById("cfg_default_captions");
+      if (defCapsEl) {
+        config.default_captions = defCapsEl.value.split('\n').map(s => s.trim()).filter(Boolean);
+      }
+
       try {
         const [rEnv, rCfg] = await Promise.all([
           fetch("/api/env", {
@@ -3767,6 +3796,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <input type="password" id="ig_token_${accKey}" class="text-input" value="${currentToken}" placeholder="EAAB..." onchange="envVars['${tokenKey}'] = this.value.trim()">
               <button class="btn-toggle-eye" onclick="toggleSecret('ig_token_${accKey}')">👁️</button>
             </div>
+          </div>
+
+          <div class="input-group" style="margin-bottom: 12px;">
+            <div class="input-label">Базовое описание (подпись к Reels по умолчанию для ${accKey})</div>
+            <textarea class="text-input" rows="2" style="resize: vertical; font-family: inherit;" placeholder="Например: Подписывайся на @${accKey}! 🔥 Ставь лайк и сохраняй 📌" onchange="config.accounts['${accKey}'].default_caption = this.value">${acc.default_caption || ''}</textarea>
           </div>
 
           <div style="display: flex; align-items: center; gap: 10px; margin-top: 8px;">

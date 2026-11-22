@@ -4,11 +4,18 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    BotCommand,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 
 from modules.config import PROJECT_ROOT, get_ffmpeg_bin, get_logger, load_config, save_config
 from modules.database import (
@@ -17,7 +24,10 @@ from modules.database import (
     get_account_state,
     get_db_connection,
     get_video_by_id,
+    get_videos_by_status,
+    init_account,
     init_db,
+    reject_all_pending,
     set_account_paused,
     update_video,
 )
@@ -26,7 +36,10 @@ from modules.publisher import schedule_video_time
 logger = get_logger("bot_control")
 dp = Dispatcher()
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
-user_waiting_caption: Dict[int, int] = {}
+
+# User interaction state buffers
+user_waiting_caption: Dict[int, int] = {}       # user_id -> video_id (editing specific Reel caption)
+user_waiting_base_caption: Dict[int, str] = {}  # user_id -> account_name (editing default caption)
 
 
 def is_admin(user_id: int) -> bool:
@@ -49,69 +62,648 @@ def get_bot() -> Optional[Bot]:
     return Bot(token=token)
 
 
-def get_status_text() -> str:
-    """Formats farm queue and account status text in HTML mode with proper escaping."""
+def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """
+    Synchronizes accounts between config.yaml and SQLite accounts_state.
+    Any account added in Studio UI automatically appears here immediately.
+    """
+    if cfg is None:
+        cfg = load_config()
+    cfg_accs = cfg.get("accounts", {})
     init_db()
     with get_db_connection() as conn:
+        for acc_name in cfg_accs.keys():
+            conn.execute(
+                "INSERT OR IGNORE INTO accounts_state (account_name, is_paused) VALUES (?, 0)",
+                (acc_name,),
+            )
+        conn.commit()
+        rows = conn.execute("SELECT * FROM accounts_state").fetchall()
+        db_accs = {r["account_name"]: dict(r) for r in rows}
+
+    result = []
+    for acc_name, a_cfg in cfg_accs.items():
+        state = db_accs.get(acc_name, {"is_paused": 0})
+        result.append(
+            {
+                "name": acc_name,
+                "is_paused": bool(state.get("is_paused", 0)),
+                "posts_per_day": int(a_cfg.get("posts_per_day", 3)),
+                "default_caption": str(a_cfg.get("default_caption", "")),
+            }
+        )
+    return result
+
+
+def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
+    """Returns persistent reply keyboard with main quick action buttons (collapsible by user in Telegram)."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text="📊 Статус"),
+                KeyboardButton(text="📋 На проверке"),
+            ],
+            [
+                KeyboardButton(text="⚡ Автопилот"),
+                KeyboardButton(text="📥 Скачать кружки"),
+            ],
+            [
+                KeyboardButton(text="⚙️ Постов в день"),
+                KeyboardButton(text="✏️ Базовое описание"),
+            ],
+            [
+                KeyboardButton(text="⏸️ Пауза / Пуск"),
+                KeyboardButton(text="❓ Меню команд"),
+            ],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKeyboardMarkup]:
+    """Generates comprehensive status text and interactive action buttons."""
+    if cfg is None:
+        cfg = load_config()
+    accounts = sync_and_get_accounts(cfg)
+    autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
+    mode_text = "⚡ Автопилот (автопостинг)" if autopilot else "🛡️ Ручная проверка админом"
+
+    with get_db_connection() as conn:
         rows = conn.execute("SELECT status, count(*) as cnt FROM videos GROUP BY status").fetchall()
-        status_counts = {r["status"]: r["cnt"] for r in rows}
-        acc_rows = conn.execute("SELECT * FROM accounts_state").fetchall()
+        counts = {r["status"]: r["cnt"] for r in rows}
 
-    cfg = load_config()
-    autopilot = cfg.get("telegram", {}).get("autopilot", False)
+    needs_review_count = counts.get("NEEDS_REVIEW", 0)
 
-    mode_text = "Автопилот ⚡" if autopilot else "Ручная модерация 🛡️"
     msg = (
         f"📊 <b>Статус Reels Factory</b>\n"
         f"Режим: <code>{html.escape(mode_text)}</code>\n\n"
-        f"• Новых (NEW): <code>{status_counts.get('NEW', 0)}</code>\n"
-        f"• На проверке (NEEDS_REVIEW): <code>{status_counts.get('NEEDS_REVIEW', 0)}</code>\n"
-        f"• В очереди (APPROVED): <code>{status_counts.get('APPROVED', 0)}</code>\n"
-        f"• Опубликовано (POSTED): <code>{status_counts.get('POSTED', 0)}</code>\n"
-        f"• Отклонено/Ошибки: <code>{status_counts.get('REJECTED', 0) + status_counts.get('FAILED', 0)}</code>\n\n"
-        f"👥 <b>Аккаунты:</b>\n"
+        f"<b>Очередь видео:</b>\n"
+        f"• Новых (NEW): <code>{counts.get('NEW', 0)}</code>\n"
+        f"• На проверке (NEEDS_REVIEW): <b>{needs_review_count}</b>\n"
+        f"• В очереди (APPROVED): <code>{counts.get('APPROVED', 0)}</code>\n"
+        f"• Опубликовано (POSTED): <code>{counts.get('POSTED', 0)}</code>\n"
+        f"• Отклонено: <code>{counts.get('REJECTED', 0)}</code>\n"
+        f"• Ошибки: <code>{counts.get('FAILED', 0)}</code>\n\n"
+        f"👥 <b>Подключённые аккаунты ({len(accounts)}):</b>\n"
     )
 
-    for a in acc_rows:
-        acc_name = html.escape(str(a["account_name"]))
+    for a in accounts:
         state_icon = "⏸️ Пауза" if a["is_paused"] else "✅ Активен"
-        msg += f"- <code>{acc_name}</code>: {state_icon}\n"
+        cap_val = a["default_caption"]
+        cap_hint = f" | Подпись: «{cap_val[:22]}...»" if cap_val else ""
+        msg += f"- <code>{html.escape(a['name'])}</code>: {state_icon} (<b>{a['posts_per_day']}</b> в день){html.escape(cap_hint)}\n"
 
-    return msg
+    buttons = []
+    if needs_review_count > 0:
+        buttons.append([
+            InlineKeyboardButton(text=f"📋 На проверке ({needs_review_count})", callback_data="view_reviews"),
+            InlineKeyboardButton(text="🗑️ Отклонить все", callback_data="reject_all_pending"),
+        ])
+    buttons.append([
+        InlineKeyboardButton(text="⚡ Автопилот", callback_data="menu_autopilot"),
+        InlineKeyboardButton(text="⚙️ Постов в день", callback_data="menu_posts"),
+    ])
+    buttons.append([
+        InlineKeyboardButton(text="✏️ Базовое описание", callback_data="menu_base_caption"),
+        InlineKeyboardButton(text="📥 Собрать кружки", callback_data="trigger_collect"),
+    ])
 
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+    return msg, kb
+
+
+def get_status_text() -> str:
+    """Backwards-compatible string helper."""
+    text, _ = get_status_view()
+    return text
+
+
+async def show_needs_review_list(target: types.Message | types.CallbackQuery):
+    """Displays detailed list of videos awaiting review with individual and bulk actions."""
+    with get_db_connection() as conn:
+        rows = conn.execute("SELECT * FROM videos WHERE status = 'NEEDS_REVIEW' ORDER BY id DESC LIMIT 15").fetchall()
+
+    if not rows:
+        text = "🎉 <b>На проверке нет роликов!</b>\nОчередь чиста."
+        if isinstance(target, types.CallbackQuery):
+            await target.message.answer(text, parse_mode="HTML")
+            await target.answer()
+        else:
+            await target.answer(text, parse_mode="HTML")
+        return
+
+    text = f"📋 <b>Ролики на проверке ({len(rows)} шт.):</b>\n\n"
+    buttons = []
+    for r in rows:
+        vid_id = r["id"]
+        acc = r.get("account_name", "acc1")
+        dur = f"{r.get('duration', 0):.0f}с" if r.get("duration") else "?"
+        cap = (r.get("caption") or "—")[:40]
+        text += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] ({dur})\n  <i>{html.escape(cap)}</i>\n\n"
+        buttons.append([
+            InlineKeyboardButton(text=f"#{vid_id} ✅ В очередь", callback_data=f"approve_{vid_id}"),
+            InlineKeyboardButton(text=f"#{vid_id} ❌ Отклонить", callback_data=f"reject_{vid_id}"),
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(text=f"🗑️ Отклонить все на проверке ({len(rows)} шт.)", callback_data="reject_all_pending")
+    ])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+    if isinstance(target, types.CallbackQuery):
+        await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+async def show_posts_menu(target: types.Message | types.CallbackQuery):
+    """Interactive inline menu to configure posts per day per account."""
+    cfg = load_config()
+    accounts = sync_and_get_accounts(cfg)
+
+    text = (
+        "⚙️ <b>Лимит постов в день на аккаунт:</b>\n\n"
+        "Выберите аккаунт и число публикаций в сутки (от 1 до 10):\n"
+    )
+    buttons = []
+    for a in accounts:
+        acc = a["name"]
+        ppd = a["posts_per_day"]
+        text += f"• <code>{html.escape(acc)}</code>: <b>{ppd}</b> постов/день\n"
+        buttons.append([
+            InlineKeyboardButton(text=f"{acc}: ➖", callback_data=f"ppd_{acc}_{max(1, ppd - 1)}"),
+            InlineKeyboardButton(text=f"{acc}: {ppd}/день", callback_data="noop"),
+            InlineKeyboardButton(text=f"{acc}: ➕", callback_data=f"ppd_{acc}_{min(10, ppd + 1)}"),
+        ])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+    if isinstance(target, types.CallbackQuery):
+        await target.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+async def show_base_caption_menu(target: types.Message | types.CallbackQuery):
+    """Interactive inline menu to view and configure default captions per account."""
+    cfg = load_config()
+    accounts = sync_and_get_accounts(cfg)
+
+    text = (
+        "✏️ <b>Базовые описания Reels (подпись по умолчанию):</b>\n\n"
+        "Это описание автоматически подставляется в каждый новый ролик профиля при рендеринге:\n\n"
+    )
+    buttons = []
+    for a in accounts:
+        acc = a["name"]
+        cap = a["default_caption"] or "Не задано (используется общий шаблон)"
+        text += f"• <b>{html.escape(acc)}</b>:\n  <i>{html.escape(cap)}</i>\n\n"
+        buttons.append([
+            InlineKeyboardButton(text=f"✏️ Изменить для {acc}", callback_data=f"set_base_cap_{acc}"),
+            InlineKeyboardButton(text=f"🗑️ Очистить {acc}", callback_data=f"clear_base_cap_{acc}"),
+        ])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+    if isinstance(target, types.CallbackQuery):
+        await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+async def show_pause_menu(target: types.Message | types.CallbackQuery):
+    """Interactive inline menu to toggle account pause state."""
+    cfg = load_config()
+    accounts = sync_and_get_accounts(cfg)
+    text = "⏸️ <b>Управление публикацией аккаунтов:</b>\n\n"
+    buttons = []
+    for a in accounts:
+        acc = a["name"]
+        is_paused = a["is_paused"]
+        status = "⏸️ На паузе" if is_paused else "✅ Активен"
+        action_btn = (
+            InlineKeyboardButton(text=f"▶️ Возобновить {acc}", callback_data=f"resume_acc_{acc}")
+            if is_paused
+            else InlineKeyboardButton(text=f"⏸️ Поставить на паузу {acc}", callback_data=f"pause_acc_{acc}")
+        )
+        text += f"• <code>{html.escape(acc)}</code>: {status}\n"
+        buttons.append([action_btn])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+    if isinstance(target, types.CallbackQuery):
+        await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+async def show_autopilot_menu(target: types.Message | types.CallbackQuery):
+    """Interactive inline menu for autopilot toggling."""
+    cfg = load_config()
+    val = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
+    text = (
+        f"⚡ <b>Режим автопилота:</b> <code>{'ВКЛЮЧЁН ⚡' if val else 'ВЫКЛЮЧЕН (Ручная модерация) 🛡️'}</code>\n\n"
+        f"• <b>ВКЛЮЧЁН:</b> ролики после рендера сразу планируются на публикацию без ожидания проверки.\n"
+        f"• <b>ВЫКЛЮЧЕН:</b> каждый ролик присылается вам в Telegram для подтверждения.\n"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⚡ Включить автопилот", callback_data="set_autopilot_on"),
+                InlineKeyboardButton(text="🛡️ Выключить автопилот", callback_data="set_autopilot_off"),
+            ]
+        ]
+    )
+    if isinstance(target, types.CallbackQuery):
+        await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+HELP_TEXT = (
+    "👋 <b>Reels Factory Control Bot</b>\n\n"
+    "<b>Команды управления:</b>\n"
+    "📊 <code>/status</code> — статистика очереди и всех аккаунтов\n"
+    "📋 <code>/reviews</code> — список роликов на проверке (и быстрая очистка)\n"
+    "⚡ <code>/autopilot on</code> или <code>/autopilot off</code> — режим автопостинга\n"
+    "⚙️ <code>/set_posts &lt;acc&gt; &lt;N&gt;</code> — постов в день (например: <code>/set_posts acc1 3</code>)\n"
+    "✏️ <code>/set_default_caption &lt;acc&gt; &lt;текст&gt;</code> — базовое описание профиля\n"
+    "⏸️ <code>/pause &lt;acc&gt;</code> — приостановить постинг аккаунта\n"
+    "▶️ <code>/resume &lt;acc&gt;</code> — возобновить постинг аккаунта\n"
+    "📥 <code>/collect</code> — собрать свежие кружки из Telegram-каналов\n"
+    "📥 <code>/backfill &lt;N&gt;</code> — скачать N кружков из каналов\n\n"
+    "💡 <i>Все команды доступны по кнопкам меню внизу экрана. Кнопки можно скрыть в любой момент с помощью стандартной иконки клавиатуры.</i>"
+)
+
+
+# --- Handlers: Start & Help ---
 
 @dp.message(Command("start"))
-async def cmd_start(message: types.Message):
+@dp.message(Command("help"))
+@dp.message(F.text == "❓ Меню команд")
+async def cmd_start_help(message: types.Message):
     if not is_admin(message.from_user.id):
         await message.answer("⛔ Доступ запрещён.")
         return
-    await message.answer(
-        "👋 <b>Reels Factory Control Bot</b>\n\n"
-        "Команды управления:\n"
-        "📊 <code>/status</code> — статистика очереди и аккаунтов\n"
-        "⚡ <code>/autopilot on</code> или <code>/autopilot off</code> — режим автопостинга\n"
-        "⏸️ <code>/pause &lt;acc&gt;</code> — приостановить постинг аккаунта\n"
-        "▶️ <code>/resume &lt;acc&gt;</code> — возобновить постинг аккаунта\n"
-        "📥 <code>/collect</code> — запустить сбор кружков из Telegram-каналов\n\n"
-        "💡 <b>Приём кружков:</b> просто перешлите сюда кружок (video_note) или короткое видео из любого канала или чата, и оно сразу отправится в рендер!",
+    await message.answer(HELP_TEXT, reply_markup=get_main_reply_keyboard(), parse_mode="HTML")
+
+
+# --- Handlers: Status & Reviews ---
+
+@dp.message(Command("status"))
+@dp.message(F.text == "📊 Статус")
+async def cmd_status(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        msg, kb = get_status_view()
+        await message.answer(msg, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in /status command: {e}", exc_info=True)
+        await message.answer(f"⚠️ Ошибка получения статуса: {html.escape(str(e))}", parse_mode="HTML")
+
+
+@dp.message(Command("reviews"))
+@dp.message(Command("pending"))
+@dp.message(F.text == "📋 На проверке")
+async def cmd_reviews(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        await show_needs_review_list(message)
+    except Exception as e:
+        logger.error(f"Error in /reviews command: {e}", exc_info=True)
+        await message.answer(f"⚠️ Ошибка: {html.escape(str(e))}", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "view_reviews")
+async def cb_view_reviews(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    await show_needs_review_list(callback)
+
+
+@dp.callback_query(F.data == "reject_all_pending")
+async def cb_reject_all_pending(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        cnt = reject_all_pending()
+        await callback.message.answer(f"🗑️ <b>Очищено!</b> Все ролики на проверке ({cnt} шт.) отклонены.", parse_mode="HTML")
+        await callback.answer(f"Отклонено {cnt} роликов")
+    except Exception as e:
+        logger.error(f"Error in reject_all_pending: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+# --- Handlers: Posts Per Day ---
+
+@dp.message(Command("posts"))
+@dp.message(F.text == "⚙️ Постов в день")
+async def cmd_posts_menu(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    await show_posts_menu(message)
+
+
+@dp.callback_query(F.data == "menu_posts")
+async def cb_menu_posts(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    await show_posts_menu(callback)
+
+
+@dp.callback_query(F.data.startswith("ppd_"))
+async def cb_set_ppd(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        parts = callback.data.split("_")
+        acc = parts[1]
+        new_val = int(parts[2])
+        cfg = load_config()
+        cfg.setdefault("accounts", {}).setdefault(acc, {})["posts_per_day"] = new_val
+        save_config(cfg)
+        await callback.answer(f"{acc}: {new_val} постов в день")
+        await show_posts_menu(callback)
+    except Exception as e:
+        logger.error(f"Error setting ppd: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.message(Command("set_posts"))
+async def cmd_set_posts(message: types.Message):
+    """Sets posts per day via command: /set_posts <acc> <count>"""
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) < 3 or not parts[2].isdigit():
+        await message.reply(
+            "Использование: <code>/set_posts &lt;acc&gt; &lt;кол-во&gt;</code>\n"
+            "Пример: <code>/set_posts acc1 5</code>",
+            parse_mode="HTML",
+        )
+        return
+    acc = parts[1]
+    val = int(parts[2])
+    cfg = load_config()
+    if acc not in cfg.get("accounts", {}):
+        await message.reply(f"⚠️ Профиль <code>{html.escape(acc)}</code> не найден в config.yaml", parse_mode="HTML")
+        return
+    cfg["accounts"][acc]["posts_per_day"] = val
+    save_config(cfg)
+    await message.reply(f"✅ Для профиля <code>{html.escape(acc)}</code> установлен лимит: <b>{val}</b> постов в день.", parse_mode="HTML")
+
+
+# --- Handlers: Base Caption (Default Caption) ---
+
+@dp.message(Command("base_caption"))
+@dp.message(F.text == "✏️ Базовое описание")
+async def cmd_base_caption_menu(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    await show_base_caption_menu(message)
+
+
+@dp.callback_query(F.data == "menu_base_caption")
+async def cb_menu_base_caption(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    await show_base_caption_menu(callback)
+
+
+@dp.callback_query(F.data.startswith("set_base_cap_"))
+async def cb_set_base_cap_prompt(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    acc = callback.data.replace("set_base_cap_", "")
+    user_waiting_base_caption[callback.from_user.id] = acc
+    cancel_kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_base_cap")]]
+    )
+    await callback.message.reply(
+        f"✍️ <b>Введите базовое описание для профиля <code>{html.escape(acc)}</code>:</b>\n\n"
+        f"Отправьте текст описания следующим сообщением (или нажмите Отмена):",
+        reply_markup=cancel_kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("clear_base_cap_"))
+async def cb_clear_base_cap(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    acc = callback.data.replace("clear_base_cap_", "")
+    cfg = load_config()
+    if acc in cfg.get("accounts", {}):
+        cfg["accounts"][acc]["default_caption"] = ""
+        save_config(cfg)
+    await callback.message.answer(f"🗑️ Базовое описание для <code>{html.escape(acc)}</code> очищено.", parse_mode="HTML")
+    await callback.answer("Очищено")
+
+
+@dp.callback_query(F.data == "cancel_base_cap")
+async def cb_cancel_base_cap(callback: types.CallbackQuery):
+    user_waiting_base_caption.pop(callback.from_user.id, None)
+    try:
+        await callback.message.edit_text("❌ Изменение базового описания отменено.")
+    except Exception:
+        pass
+    await callback.answer("Отменено")
+
+
+@dp.message(Command("set_default_caption"))
+async def cmd_set_default_caption(message: types.Message):
+    """Sets default caption via command: /set_default_caption <acc> <text>"""
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split(maxsplit=2)
+    if len(parts) < 3:
+        await message.reply(
+            "Использование: <code>/set_default_caption &lt;acc&gt; &lt;Текст описания&gt;</code>\n"
+            "Пример: <code>/set_default_caption acc1 Подписывайтесь на наш канал! 🔥</code>",
+            parse_mode="HTML",
+        )
+        return
+    acc = parts[1]
+    cap = parts[2].strip()
+    cfg = load_config()
+    if acc not in cfg.get("accounts", {}):
+        await message.reply(f"⚠️ Профиль <code>{html.escape(acc)}</code> не найден в config.yaml", parse_mode="HTML")
+        return
+    cfg["accounts"][acc]["default_caption"] = cap
+    save_config(cfg)
+    await message.reply(
+        f"✅ Базовое описание для профиля <b>{html.escape(acc)}</b> обновлено:\n\n<i>{html.escape(cap)}</i>",
         parse_mode="HTML",
     )
 
 
+# --- Handlers: Autopilot ---
+
+@dp.message(F.text == "⚡ Автопилот")
+async def cmd_autopilot_button(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    await show_autopilot_menu(message)
+
+
+@dp.callback_query(F.data == "menu_autopilot")
+async def cb_menu_autopilot(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    await show_autopilot_menu(callback)
+
+
+@dp.callback_query(F.data == "set_autopilot_on")
+async def cb_set_autopilot_on(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    cfg = load_config()
+    cfg.setdefault("telegram", {})["autopilot"] = True
+    cfg["autopilot"] = True
+    save_config(cfg)
+    await callback.message.answer("⚡ <b>Автопилот ВКЛЮЧЁН!</b> Ролики будут публиковаться автоматически.", parse_mode="HTML")
+    await callback.answer("Автопилот включён")
+
+
+@dp.callback_query(F.data == "set_autopilot_off")
+async def cb_set_autopilot_off(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    cfg = load_config()
+    cfg.setdefault("telegram", {})["autopilot"] = False
+    cfg["autopilot"] = False
+    save_config(cfg)
+    await callback.message.answer("🛡️ <b>Автопилот ВЫКЛЮЧЕН!</b> Включена ручная проверка роликов админом.", parse_mode="HTML")
+    await callback.answer("Автопилот выключен")
+
+
+@dp.message(Command("autopilot"))
+async def cmd_autopilot(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) < 2 or parts[1].lower() not in ("on", "off"):
+        await show_autopilot_menu(message)
+        return
+
+    val = parts[1].lower() == "on"
+    cfg = load_config()
+    cfg.setdefault("telegram", {})["autopilot"] = val
+    cfg["autopilot"] = val
+    save_config(cfg)
+    status_str = "ВКЛЮЧЁН ⚡" if val else "ВЫКЛЮЧЕН 🛡️"
+    await message.answer(f"⚡ Режим автопилота: <code>{status_str}</code>", parse_mode="HTML")
+
+
+# --- Handlers: Pause / Resume ---
+
+@dp.message(F.text == "⏸️ Пауза / Пуск")
+async def cmd_pause_menu_btn(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    await show_pause_menu(message)
+
+
+@dp.callback_query(F.data.startswith("pause_acc_"))
+async def cb_pause_acc(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    acc = callback.data.replace("pause_acc_", "")
+    set_account_paused(acc, True, reason="Manual pause from bot")
+    await callback.answer(f"{acc} на паузе")
+    await show_pause_menu(callback)
+
+
+@dp.callback_query(F.data.startswith("resume_acc_"))
+async def cb_resume_acc(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    acc = callback.data.replace("resume_acc_", "")
+    set_account_paused(acc, False)
+    await callback.answer(f"{acc} возобновлён")
+    await show_pause_menu(callback)
+
+
+@dp.message(Command("pause"))
+async def cmd_pause(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) < 2:
+        await show_pause_menu(message)
+        return
+    acc = parts[1]
+    set_account_paused(acc, True, reason="Manual pause from bot")
+    await message.answer(f"⏸️ Аккаунт <code>{html.escape(acc)}</code> поставлен на паузу.", parse_mode="HTML")
+
+
+@dp.message(Command("resume"))
+async def cmd_resume(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) < 2:
+        await show_pause_menu(message)
+        return
+    acc = parts[1]
+    set_account_paused(acc, False)
+    await message.answer(f"▶️ Аккаунт <code>{html.escape(acc)}</code> возобновлён.", parse_mode="HTML")
+
+
+# --- Handlers: Collector Trigger ---
+
 @dp.message(Command("collect"))
+@dp.message(F.text == "📥 Скачать кружки")
 async def cmd_collect(message: types.Message):
     if not is_admin(message.from_user.id):
         return
-
     try:
         await message.answer("📥 Запускаю сбор новых кружков из настроенных Telegram-каналов...")
         from modules.collector import collect_from_all_channels
         count = await asyncio.to_thread(collect_from_all_channels)
         await message.answer(f"✅ Сбор завершён. Добавлено новых кружков: <b>{count}</b>", parse_mode="HTML")
     except Exception as e:
-        logger.error(f"Error in /collect command: {e}", exc_info=True)
+        logger.error(f"Error in collect command: {e}", exc_info=True)
         await message.answer(f"⚠️ Ошибка запуска сбора: {html.escape(str(e))}", parse_mode="HTML")
 
+
+@dp.callback_query(F.data == "trigger_collect")
+async def cb_trigger_collect(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        await callback.message.answer("📥 Запускаю сбор новых кружков...")
+        from modules.collector import collect_from_all_channels
+        count = await asyncio.to_thread(collect_from_all_channels)
+        await callback.message.answer(f"✅ Сбор завершён. Добавлено: <b>{count}</b> шт.", parse_mode="HTML")
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"Error in trigger_collect: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.message(Command("backfill"))
+async def cmd_backfill(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        parts = message.text.strip().split()
+        limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
+        from modules.collector import run_backfill
+        await message.answer(f"📥 Запускаю загрузку {limit} кружков из Telegram...", parse_mode="HTML")
+        asyncio.create_task(run_backfill(limit=limit))
+    except Exception as e:
+        logger.error(f"Error in /backfill command: {e}", exc_info=True)
+        await message.answer(f"⚠️ Ошибка запуска backfill: {html.escape(str(e))}", parse_mode="HTML")
+
+
+# --- Handlers: Forwarded Videos & Circles ---
 
 @dp.message(F.video_note)
 async def handle_forwarded_circle(message: types.Message):
@@ -178,7 +770,6 @@ async def handle_forwarded_video(message: types.Message):
     dest.parent.mkdir(parents=True, exist_ok=True)
     await message.bot.download(v, destination=dest)
 
-    # Preprocess: crop white borders if 9:16
     try:
         from modules.renderer import crop_white_borders_if_needed
         processed = crop_white_borders_if_needed(dest, temp_dir=RAW_DIR)
@@ -204,97 +795,7 @@ async def handle_forwarded_video(message: types.Message):
     )
 
 
-@dp.message(Command("status"))
-async def cmd_status(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    try:
-        msg = get_status_text()
-        await message.answer(msg, parse_mode="HTML")
-    except Exception as e:
-        logger.error(f"Error in /status command: {e}", exc_info=True)
-        await message.answer(f"⚠️ Ошибка получения статуса: {html.escape(str(e))}", parse_mode="HTML")
-
-
-@dp.message(Command("autopilot"))
-async def cmd_autopilot(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    try:
-        parts = message.text.strip().split()
-        if len(parts) < 2 or parts[1].lower() not in ("on", "off"):
-            await message.answer("Используйте: <code>/autopilot on</code> или <code>/autopilot off</code>", parse_mode="HTML")
-            return
-
-        val = parts[1].lower() == "on"
-        cfg = load_config()
-        cfg.setdefault("telegram", {})["autopilot"] = val
-        cfg["autopilot"] = val
-        save_config(cfg)
-
-        status_str = "ВКЛЮЧЁН" if val else "ВЫКЛЮЧЕН"
-        await message.answer(f"⚡ Режим автопилота: <code>{status_str}</code>", parse_mode="HTML")
-    except Exception as e:
-        logger.error(f"Error in /autopilot command: {e}", exc_info=True)
-        await message.answer(f"⚠️ Ошибка настройки автопилота: {html.escape(str(e))}", parse_mode="HTML")
-
-
-@dp.message(Command("pause"))
-async def cmd_pause(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    try:
-        parts = message.text.strip().split()
-        if len(parts) < 2:
-            await message.answer("Используйте: <code>/pause &lt;acc_name&gt;</code>", parse_mode="HTML")
-            return
-
-        acc = parts[1]
-        set_account_paused(acc, True, reason="Manual pause from bot")
-        await message.answer(f"⏸️ Аккаунт <code>{html.escape(acc)}</code> поставлен на паузу.", parse_mode="HTML")
-    except Exception as e:
-        logger.error(f"Error in /pause command: {e}", exc_info=True)
-        await message.answer(f"⚠️ Ошибка паузы: {html.escape(str(e))}", parse_mode="HTML")
-
-
-@dp.message(Command("resume"))
-async def cmd_resume(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    try:
-        parts = message.text.strip().split()
-        if len(parts) < 2:
-            await message.answer("Используйте: <code>/resume &lt;acc_name&gt;</code>", parse_mode="HTML")
-            return
-
-        acc = parts[1]
-        set_account_paused(acc, False)
-        await message.answer(f"▶️ Аккаунт <code>{html.escape(acc)}</code> возобновлён.", parse_mode="HTML")
-    except Exception as e:
-        logger.error(f"Error in /resume command: {e}", exc_info=True)
-        await message.answer(f"⚠️ Ошибка возобновления: {html.escape(str(e))}", parse_mode="HTML")
-
-
-@dp.message(Command("backfill"))
-async def cmd_backfill(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    try:
-        parts = message.text.strip().split()
-        limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
-
-        from modules.collector import run_backfill
-        await message.answer(f"📥 Запускаю загрузку {limit} кружков из Telegram...", parse_mode="HTML")
-        asyncio.create_task(run_backfill(limit=limit))
-    except Exception as e:
-        logger.error(f"Error in /backfill command: {e}", exc_info=True)
-        await message.answer(f"⚠️ Ошибка запуска backfill: {html.escape(str(e))}", parse_mode="HTML")
-
+# --- Handlers: Review Callbacks (Approve, Reject, Rerender, Edit Caption) ---
 
 @dp.callback_query(F.data.startswith("approve_"))
 async def cb_approve(callback: types.CallbackQuery):
@@ -430,15 +931,38 @@ async def cmd_set_caption(message: types.Message):
     )
 
 
+# --- Handlers: Text Message Dispatcher (Caption Editing) ---
+
 @dp.message(F.text & ~F.text.startswith("/"))
 async def handle_user_text(message: types.Message):
-    """Handles text for changing captions (either after pressing button or replying to review video)."""
+    """
+    Handles text messages:
+    1. If user is in user_waiting_base_caption -> saves default_caption for that account
+    2. If user is in user_waiting_caption -> saves specific video caption
+    3. If user replied to a review message -> saves specific video caption
+    """
     if not is_admin(message.from_user.id):
         return
 
     user_id = message.from_user.id
-    target_vid_id = None
 
+    # 1. Setting base default caption for an account
+    if user_id in user_waiting_base_caption:
+        acc = user_waiting_base_caption.pop(user_id)
+        new_base_cap = message.text.strip()
+        cfg = load_config()
+        cfg.setdefault("accounts", {}).setdefault(acc, {})["default_caption"] = new_base_cap
+        save_config(cfg)
+        await message.reply(
+            f"✅ Базовое описание для профиля <b>{html.escape(acc)}</b> успешно сохранено:\n\n"
+            f"<i>{html.escape(new_base_cap)}</i>\n\n"
+            f"Оно будет автоматически подставляться во все новые ролики этого аккаунта.",
+            parse_mode="HTML",
+        )
+        return
+
+    # 2. Setting caption for specific video (button or reply)
+    target_vid_id = None
     if user_id in user_waiting_caption:
         target_vid_id = user_waiting_caption.pop(user_id)
     elif message.reply_to_message:
@@ -480,6 +1004,8 @@ async def handle_user_text(message: types.Message):
             parse_mode="HTML",
         )
 
+
+# --- Core Function: Send Video For Review ---
 
 async def send_video_for_review(bot: Bot, video_record: dict):
     """Sends rendered video note to admin with action buttons and Instagram Reels metadata."""
@@ -552,10 +1078,29 @@ async def send_video_for_review(bot: Bot, video_record: dict):
     )
 
 
+# --- Bot Polling Lifecycle ---
+
 async def start_bot_polling():
     bot = get_bot()
     if not bot:
         logger.info("ℹ️ Bot token not configured, bot_control is idle.")
         return
+
+    # Register standard Telegram command menu
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="status", description="📊 Статус фермы и аккаунтов"),
+            BotCommand(command="reviews", description="📋 Список роликов на проверке"),
+            BotCommand(command="autopilot", description="⚡ Режим автопилота"),
+            BotCommand(command="posts", description="⚙️ Лимит постов в день"),
+            BotCommand(command="base_caption", description="✏️ Базовое описание"),
+            BotCommand(command="collect", description="📥 Собрать кружки из каналов"),
+            BotCommand(command="pause", description="⏸️ Поставить аккаунт на паузу"),
+            BotCommand(command="resume", description="▶️ Возобновить аккаунт"),
+            BotCommand(command="help", description="❓ Меню команд"),
+        ])
+    except Exception as e:
+        logger.warning(f"Failed setting bot commands: {e}")
+
     logger.info("🤖 Telegram Bot Control started polling...")
     await dp.start_polling(bot)

@@ -180,7 +180,12 @@ async def render_worker_loop():
                         logger.warning(f"Could not delete raw file {raw_path}: {e}")
 
                 existing_caption = vid.get("caption")
-                caption = existing_caption or qa.get("caption") or "Новый Reel! 🔥"
+                acc_default_caption = acc_cfg.get("default_caption")
+                cfg_captions = cfg.get("default_captions", [])
+                fallback_caption = (
+                    random.choice(cfg_captions) if cfg_captions else "Новый Reel! 🔥"
+                )
+                caption = existing_caption or acc_default_caption or qa.get("caption") or fallback_caption
                 if autopilot:
                     scheduled_at = schedule_video_time(acc_name, cfg)
                     update_video(
@@ -210,7 +215,12 @@ async def render_worker_loop():
                             asyncio.create_task(send_video_for_review(bot, updated_rec))
             elif qa.get("status") == "NEEDS_REVIEW":
                 existing_caption = vid.get("caption")
-                caption = existing_caption or qa.get("caption") or "Новый Reel! 🔥"
+                acc_default_caption = acc_cfg.get("default_caption")
+                cfg_captions = cfg.get("default_captions", [])
+                fallback_caption = (
+                    random.choice(cfg_captions) if cfg_captions else "Новый Reel! 🔥"
+                )
+                caption = existing_caption or acc_default_caption or qa.get("caption") or fallback_caption
                 update_video(
                     vid_id,
                     status="NEEDS_REVIEW",
