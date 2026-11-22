@@ -1,6 +1,7 @@
 accounts:
   acc1:
     name: acc1
+    instagram_account_id: '17841474328679033'
     posts_per_day: 3
     active_hours: 09:00-23:00
     jitter_minutes: 25

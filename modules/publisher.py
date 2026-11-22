@@ -29,13 +29,28 @@ class InstagramPublishError(Exception):
     pass
 
 
+def get_graph_base_url(access_token: str) -> str:
+    """
+    Returns the appropriate Meta Graph API base URL:
+    - EAA... tokens (Meta Unified Login / System User): https://graph.facebook.com/v24.0
+    - Otherwise (standard Instagram Login tokens): https://graph.instagram.com/v24.0
+    """
+    if access_token and access_token.strip().startswith("EAA"):
+        return "https://graph.facebook.com/v24.0"
+    return "https://graph.instagram.com/v24.0"
+
+
 def publish_reel(ig_user_id: str, access_token: str, video_public_url: str, caption: str) -> str:
     """
-    Official 3-step Reels publishing on graph.instagram.com/v24.0 (Instagram Login).
+    Official 3-step Reels publishing.
+    Supports both Instagram Login tokens (graph.instagram.com)
+    and Meta Unified Login / System User tokens (graph.facebook.com).
     """
+    base_url = get_graph_base_url(access_token)
+
     # Step 1: Create media container
     r1 = requests.post(
-        f"{GRAPH_BASE}/{ig_user_id}/media",
+        f"{base_url}/{ig_user_id}/media",
         data={
             "media_type": "REELS",
             "video_url": video_public_url,
@@ -47,14 +62,18 @@ def publish_reel(ig_user_id: str, access_token: str, video_public_url: str, capt
     )
     d1 = r1.json()
     if not r1.ok or "id" not in d1:
-        raise InstagramPublishError(f"Create container failed: {d1}")
+        err = d1.get("error", {})
+        err_msg = err.get("message") or str(d1)
+        err_code = err.get("code")
+        code_str = f" [Code: {err_code}]" if err_code else ""
+        raise InstagramPublishError(f"Create container failed{code_str}: {err_msg}")
     container_id = d1["id"]
 
     # Step 2: Poll container status
     for _ in range(20):
         time.sleep(15)
         r2 = requests.get(
-            f"{GRAPH_BASE}/{container_id}",
+            f"{base_url}/{container_id}",
             params={"fields": "status_code,status", "access_token": access_token},
             timeout=20,
         )
@@ -63,24 +82,34 @@ def publish_reel(ig_user_id: str, access_token: str, video_public_url: str, capt
         if code == "FINISHED":
             break
         if code in ("ERROR", "EXPIRED"):
-            raise InstagramPublishError(f"Container failed: {d2}")
+            err = d2.get("error", {})
+            err_msg = err.get("message") or d2.get("status") or str(d2)
+            raise InstagramPublishError(f"Container failed ({code}): {err_msg}")
     else:
         raise InstagramPublishError("Container polling timeout (5 min)")
 
     # Step 3: Publish container
     r3 = requests.post(
-        f"{GRAPH_BASE}/{ig_user_id}/media_publish",
+        f"{base_url}/{ig_user_id}/media_publish",
         data={"creation_id": container_id, "access_token": access_token},
         timeout=30,
     )
     d3 = r3.json()
     if not r3.ok or "id" not in d3:
-        raise InstagramPublishError(f"Publish failed: {d3}")
+        err = d3.get("error", {})
+        err_msg = err.get("message") or str(d3)
+        err_code = err.get("code")
+        code_str = f" [Code: {err_code}]" if err_code else ""
+        raise InstagramPublishError(f"Publish failed{code_str}: {err_msg}")
     return d3["id"]
 
 
 def refresh_long_lived_token(access_token: str) -> dict:
-    """Refreshes Instagram long-lived user token."""
+    """Refreshes Instagram long-lived user token. Permanent EAA tokens are skipped."""
+    if access_token and access_token.strip().startswith("EAA"):
+        print("ℹ️ [publisher]: Токен EAA... бессрочный (System User / Unified Login), обновление пропущено.")
+        return {"access_token": access_token}
+
     r = requests.get(
         "https://graph.instagram.com/refresh_access_token",
         params={"grant_type": "ig_refresh_token", "access_token": access_token},
@@ -93,12 +122,16 @@ def refresh_long_lived_token(access_token: str) -> dict:
 
 
 def check_and_refresh_token(account_name: str) -> Optional[str]:
-    """Auto-refreshes long-lived access token after 45 days."""
+    """Auto-refreshes long-lived access token after 45 days. Skips permanent EAA tokens."""
     state = get_account_state(account_name)
     if not state or not state.get("access_token"):
         return None
 
     token = state["access_token"]
+    if token and token.strip().startswith("EAA"):
+        print(f"ℹ️ [publisher]: Токен для {account_name} бессрочный (System User / Unified Login), обновление пропущено.")
+        return token
+
     updated_str = state.get("token_updated_at")
 
     if updated_str:
@@ -293,8 +326,16 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
         return False
 
     # Get credentials for this account
-    ig_user_id = os.getenv(f"IG_{account_name.upper()}_USER_ID", "").strip()
-    access_token = check_and_refresh_token(account_name) or os.getenv(f"IG_{account_name.upper()}_ACCESS_TOKEN", "").strip()
+    def _get_acc_env(key_suffix: str) -> str:
+        val = os.getenv(f"IG_{account_name.upper()}_{key_suffix}", "").strip()
+        if not val:
+            sanitized = account_name.upper().replace(".", "_").replace("-", "_")
+            val = os.getenv(f"IG_{sanitized}_{key_suffix}", "").strip()
+        return val
+
+    acc_dict = cfg.get("accounts", {}).get(account_name, {})
+    ig_user_id = _get_acc_env("USER_ID") or str(acc_dict.get("instagram_account_id", "")).strip()
+    access_token = check_and_refresh_token(account_name) or _get_acc_env("ACCESS_TOKEN") or str(acc_dict.get("access_token", "")).strip()
 
     if not (ig_user_id and access_token):
         print(f"⚠️ Instagram credentials for {account_name} not configured in .env (IG_{account_name.upper()}_USER_ID/ACCESS_TOKEN)")
@@ -370,7 +411,10 @@ async def run_publisher_tick():
 
     for acc in accounts:
         # Initialize account in DB if not exists
-        token_env = os.getenv(f"IG_{acc.upper()}_ACCESS_TOKEN", "")
+        token_env = (
+            os.getenv(f"IG_{acc.upper()}_ACCESS_TOKEN", "")
+            or os.getenv(f"IG_{acc.upper().replace('.', '_').replace('-', '_')}_ACCESS_TOKEN", "")
+        )
         init_account(acc, access_token=token_env)
 
         due_videos = get_due_approved_videos(acc)

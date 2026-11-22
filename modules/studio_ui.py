@@ -171,21 +171,23 @@ class BasicAuthMiddleware(BaseHTTPMiddleware):
         if request.method == "OPTIONS":
             return await call_next(request)
 
-        # Allow HEAD requests without auth (used by load balancers and Railway health checks)
-        if request.method == "HEAD":
-            return Response(status_code=200)
-
         path = request.url.path
         user_agent = request.headers.get("user-agent", "")
 
-        # Allow open access to healthcheck and public media
+        # Allow open access to healthcheck and public media (GET, HEAD, etc. without auth for Meta crawler)
         if (
             path in ("/health", "/ping")
             or path.startswith("/public_media/")
             or "HealthCheck" in user_agent
             or "Railway" in user_agent
+            or "facebookexternalhit" in user_agent
+            or "Meta" in user_agent
         ):
             return await call_next(request)
+
+        # Allow HEAD requests without auth (used by load balancers and Railway health checks)
+        if request.method == "HEAD":
+            return Response(status_code=200)
 
         expected_user = os.getenv("STUDIO_USER", "admin").strip()
         expected_pass = os.getenv("STUDIO_PASSWORD", "changeme").strip()
@@ -248,7 +250,7 @@ def health_check():
     return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
 
 
-@app.get("/public_media/{token}.mp4")
+@app.api_route("/public_media/{token}.mp4", methods=["GET", "HEAD"])
 def serve_public_media(token: str):
     """
     Publicly serves rendered Reels for Instagram Graph API download
@@ -260,7 +262,14 @@ def serve_public_media(token: str):
     if not file_path.exists():
         PUBLIC_MEDIA_TOKENS.pop(token, None)
         raise HTTPException(status_code=404, detail="Media file missing")
-    return FileResponse(file_path, media_type="video/mp4")
+    return FileResponse(
+        file_path,
+        media_type="video/mp4",
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'inline; filename="{file_path.name}"',
+        },
+    )
 
 
 def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool = False) -> Path:
@@ -443,6 +452,10 @@ def api_get_env():
     for k in known_keys:
         if (k not in env_vars or not env_vars[k]) and os.getenv(k):
             env_vars[k] = os.getenv(k)
+
+    for k, v in os.environ.items():
+        if k.startswith("IG_") and (k not in env_vars or not env_vars[k]):
+            env_vars[k] = v
 
     return {"env": env_vars}
 
@@ -768,78 +781,179 @@ def api_collector_run():
 class VerifyTokenRequest(BaseModel):
     account: str = "acc1"
     token: Optional[str] = None
+    ig_user_id: Optional[str] = None
 
 
 @app.post("/api/instagram/verify-token")
 def api_verify_instagram_token(payload: VerifyTokenRequest):
     """
-    Verifies Instagram Graph API token via GET https://graph.instagram.com/v24.0/me?fields=id,username,account_type&access_token={token}.
-    Auto-detects username, account_type, and user_id, warning if not BUSINESS/MEDIA_CREATOR.
+    Verifies Instagram Graph API token.
+    Supports:
+    1. Meta Unified Login / System User permanent tokens (EAA...):
+       - Uses graph.facebook.com/v24.0
+       - Verifies ig_user_id if provided or auto-discovers via me/assigned_instagram_accounts
+       - Marks token as permanent ('Бессрочный (Unified Login)')
+    2. Instagram Login tokens (IG...):
+       - Uses graph.instagram.com/v24.0
+       - Checks user profile and 60-day expiration
     """
     acc = payload.account
     token = payload.token.strip() if payload.token else ""
+    ig_user_id = payload.ig_user_id.strip() if payload.ig_user_id else ""
+
+    cfg = load_config(CONFIG_PATH)
+    acc_cfg = cfg.get("accounts", {}).get(acc, {})
 
     if not token:
-        # Load from DB or env
+        # Load from DB or env or config
         acc_state = get_account_state(acc)
         if acc_state and acc_state.get("access_token"):
             token = acc_state["access_token"]
         else:
-            token = os.getenv(f"IG_{acc.upper()}_ACCESS_TOKEN", "").strip()
+            token = (
+                os.getenv(f"IG_{acc.upper()}_ACCESS_TOKEN", "").strip()
+                or os.getenv(f"IG_{acc.upper().replace('.', '_').replace('-', '_')}_ACCESS_TOKEN", "").strip()
+                or str(acc_cfg.get("access_token", "")).strip()
+            )
 
     if not token:
         return {"status": "error", "message": "Токен не указан. Введите токен и нажмите «Проверить токен»."}
 
     try:
-        url = "https://graph.instagram.com/v24.0/me"
-        resp = requests.get(
-            url,
-            params={
-                "fields": "id,username,account_type",
-                "access_token": token,
-            },
-            timeout=15,
-        )
-        data = resp.json()
-        if not resp.ok or "id" not in data:
-            err = data.get("error", {})
-            err_msg = err.get("message") or str(data)
-            return {"status": "error", "message": f"Ошибка Meta API: {err_msg}"}
+        if token.startswith("EAA"):
+            # Meta Unified Login / System User token via graph.facebook.com
+            fb_base = "https://graph.facebook.com/v24.0"
+            discovered_id = None
+            discovered_username = None
 
-        ig_id = str(data.get("id"))
-        username = data.get("username", "")
-        acc_type = data.get("account_type", "UNKNOWN")
+            # Case A: ig_user_id is provided
+            if ig_user_id:
+                resp = requests.get(
+                    f"{fb_base}/{ig_user_id}",
+                    params={
+                        "fields": "id,username,name,followers_count",
+                        "access_token": token,
+                    },
+                    timeout=15,
+                )
+                data = resp.json()
+                if resp.ok and "id" in data:
+                    discovered_id = str(data["id"])
+                    discovered_username = data.get("username") or data.get("name") or discovered_id
+                else:
+                    err = data.get("error", {})
+                    err_msg = err.get("message") or str(data)
+                    err_code = err.get("code")
+                    code_str = f" [Code {err_code}]" if err_code else ""
+                    return {"status": "error", "message": f"Ошибка Meta API{code_str}: {err_msg}"}
+            else:
+                # Case B: Auto-discover via me/assigned_instagram_accounts
+                resp = requests.get(
+                    f"{fb_base}/me/assigned_instagram_accounts",
+                    params={"fields": "id,username", "access_token": token},
+                    timeout=15,
+                )
+                data = resp.json()
+                if resp.ok and data.get("data"):
+                    item = data["data"][0]
+                    discovered_id = str(item.get("id"))
+                    discovered_username = item.get("username", "")
+                else:
+                    # Fallback to me/accounts?fields=instagram_business_account{id,username}
+                    resp2 = requests.get(
+                        f"{fb_base}/me/accounts",
+                        params={"fields": "instagram_business_account{id,username}", "access_token": token},
+                        timeout=15,
+                    )
+                    data2 = resp2.json()
+                    if resp2.ok and data2.get("data"):
+                        for page in data2["data"]:
+                            ig_acc = page.get("instagram_business_account")
+                            if ig_acc and "id" in ig_acc:
+                                discovered_id = str(ig_acc["id"])
+                                discovered_username = ig_acc.get("username", "")
+                                break
 
-        # Auto-update in DB
-        now_str = datetime.now(timezone.utc).isoformat()
-        init_account(acc, access_token=token)
-        update_account_state(acc, access_token=token, token_updated_at=now_str)
+                if not discovered_id:
+                    err = data.get("error", {})
+                    if err:
+                        err_msg = err.get("message") or str(data)
+                        err_code = err.get("code")
+                        code_str = f" [Code {err_code}]" if err_code else ""
+                        return {"status": "error", "message": f"Ошибка Meta API{code_str}: {err_msg}"}
+                    return {
+                        "status": "error",
+                        "message": "Не удалось автоматически найти привязанный Instagram-аккаунт. Укажите числовой Instagram User ID вручную в поле аккаунта.",
+                    }
 
-        # Check days remaining
-        acc_state = get_account_state(acc)
-        updated_at_str = acc_state.get("token_updated_at") if acc_state else None
-        days_left = 60
-        if updated_at_str:
-            try:
-                dt = datetime.fromisoformat(updated_at_str)
-                days_passed = (datetime.now(timezone.utc) - dt).total_seconds() / 86400
-                days_left = max(0, int(60 - days_passed))
-            except Exception:
-                pass
+            # Auto-update in DB
+            now_str = datetime.now(timezone.utc).isoformat()
+            init_account(acc, access_token=token)
+            update_account_state(acc, access_token=token, token_updated_at=now_str)
 
-        warning = None
-        if acc_type.upper() not in ("BUSINESS", "MEDIA_CREATOR"):
-            warning = f"Тип аккаунта: {acc_type}. Для публикации Reels через официальный API Meta рекомендует профессиональный аккаунт (Business или Creator)."
+            return {
+                "status": "ok",
+                "ig_user_id": discovered_id,
+                "username": discovered_username or discovered_id,
+                "account_type": "UNIFIED_SYSTEM_USER",
+                "days_left": "Бессрочный (Unified Login)",
+                "warning": None,
+                "message": f"Токен валиден! Пользователь: @{discovered_username or discovered_id} (ID: {discovered_id}, Unified Login / System User).",
+            }
 
-        return {
-            "status": "ok",
-            "ig_user_id": ig_id,
-            "username": username,
-            "account_type": acc_type,
-            "days_left": days_left,
-            "warning": warning,
-            "message": f"Токен валиден! Пользователь: @{username} (ID: {ig_id}, тип: {acc_type}).",
-        }
+        else:
+            # Standard Instagram Login token via graph.instagram.com
+            url = "https://graph.instagram.com/v24.0/me"
+            resp = requests.get(
+                url,
+                params={
+                    "fields": "id,username,account_type",
+                    "access_token": token,
+                },
+                timeout=15,
+            )
+            data = resp.json()
+            if not resp.ok or "id" not in data:
+                err = data.get("error", {})
+                err_msg = err.get("message") or str(data)
+                err_code = err.get("code")
+                code_str = f" [Code {err_code}]" if err_code else ""
+                return {"status": "error", "message": f"Ошибка Meta API{code_str}: {err_msg}"}
+
+            ig_id = str(data.get("id"))
+            username = data.get("username", "")
+            acc_type = data.get("account_type", "UNKNOWN")
+
+            # Auto-update in DB
+            now_str = datetime.now(timezone.utc).isoformat()
+            init_account(acc, access_token=token)
+            update_account_state(acc, access_token=token, token_updated_at=now_str)
+
+            # Check days remaining
+            acc_state = get_account_state(acc)
+            updated_at_str = acc_state.get("token_updated_at") if acc_state else None
+            days_left = 60
+            if updated_at_str:
+                try:
+                    dt = datetime.fromisoformat(updated_at_str)
+                    days_passed = (datetime.now(timezone.utc) - dt).total_seconds() / 86400
+                    days_left = max(0, int(60 - days_passed))
+                except Exception:
+                    pass
+
+            warning = None
+            if acc_type.upper() not in ("BUSINESS", "MEDIA_CREATOR"):
+                warning = f"Тип аккаунта: {acc_type}. Для публикации Reels через официальный API Meta рекомендует профессиональный аккаунт (Business или Creator)."
+
+            return {
+                "status": "ok",
+                "ig_user_id": ig_id,
+                "username": username,
+                "account_type": acc_type,
+                "days_left": days_left,
+                "warning": warning,
+                "message": f"Токен валиден! Пользователь: @{username} (ID: {ig_id}, тип: {acc_type}).",
+            }
     except Exception as e:
         return {"status": "error", "message": f"Не удалось подключиться к Meta API: {e}"}
 
@@ -3879,7 +3993,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const statusEl = document.getElementById(`ig_verify_status_${accKey}`);
       const btn = document.getElementById(`btn_verify_${accKey}`);
       const tokenInput = document.getElementById(`ig_token_${accKey}`);
+      const uidInput = document.getElementById(`ig_userid_${accKey}`);
       const tokenVal = tokenInput ? tokenInput.value.trim() : (envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || '');
+      const uidVal = uidInput ? uidInput.value.trim() : (envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || '');
 
       if (!tokenVal) {
         statusEl.innerHTML = `<span style="color: var(--danger);">⚠️ Введите токен перед проверкой!</span>`;
@@ -3893,28 +4009,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const resp = await fetch("/api/instagram/verify-token", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ account: accKey, token: tokenVal }),
+          body: JSON.stringify({ account: accKey, token: tokenVal, ig_user_id: uidVal }),
         });
         const res = await resp.json();
 
         if (res.status === "ok") {
           let warnHtml = res.warning ? `<div style="color: var(--warning); margin-top: 3px;">⚠️ ${res.warning}</div>` : '';
+          const daysText = (typeof res.days_left === 'number') ? `⏳ До автообновления: <b>${res.days_left} дн.</b>` : `⏳ Срок действия: <b>${res.days_left}</b>`;
           statusEl.innerHTML = `
             <div style="color: var(--success); font-weight: 600;">✅ ${res.message}</div>
-            <div style="color: var(--text-muted); font-size: 11px;">⏳ До автообновления: <b>${res.days_left} дн.</b></div>
+            <div style="color: var(--text-muted); font-size: 11px;">${daysText}</div>
             ${warnHtml}
           `;
 
           // Auto-fill user ID
           if (res.ig_user_id) {
-            const uidInput = document.getElementById(`ig_userid_${accKey}`);
-            if (uidInput && !uidInput.value.trim()) {
+            if (uidInput) {
               uidInput.value = res.ig_user_id;
             }
             if (config.accounts && config.accounts[accKey]) {
               config.accounts[accKey].instagram_account_id = res.ig_user_id;
             }
             envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] = res.ig_user_id;
+            saveConfigSilently();
           }
           showToast(`Токен ${accKey} подтверждён: @${res.username}`);
         } else {
