@@ -321,16 +321,16 @@ def render_reel(
 
     if uniquify_enabled:
         speed = random.uniform(0.985, 1.015)
-        crop_x = random.randint(0, 40)
-        crop_y = random.randint(0, 70)
+        crop_offset_x = random.randint(-15, 15)
+        crop_offset_y = random.randint(-15, 15)
         brightness = random.uniform(-0.02, 0.02) - bg_dim
         contrast = random.uniform(1.01, 1.05)
         saturation = random.uniform(1.02, 1.07)
         noise_filter = ""
     else:
         speed = 1.0
-        crop_x = 20
-        crop_y = 36
+        crop_offset_x = 0
+        crop_offset_y = 0
         brightness = -bg_dim
         contrast = 1.0
         saturation = 1.0
@@ -411,17 +411,19 @@ def render_reel(
     else:
         blur_filter = ""
 
+    # Center-cropped to exactly 1080x1920 with safe bounds and strict square-pixel SAR=1
     bg_chain = (
-        f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-        f"crop=1080:1920:{crop_x}:{crop_y}{blur_filter},"
+        f"[0:v]setsar=1,"
+        f"scale=1080:1920:force_original_aspect_ratio=increase,"
+        f"crop=1080:1920:'max(0,min(in_w-1080,(in_w-1080)/2+{crop_offset_x}))':'max(0,min(in_h-1920,(in_h-1920)/2+{crop_offset_y}))'{blur_filter},"
         f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f},"
-        f"fps=30,format=yuv420p[bg];"
+        f"fps=30,format=yuv420p,setsar=1[bg];"
     )
 
-    # 2. Circle video with alpha mask in yuva420p
+    # 2. Circle video with alpha mask in yuva420p with strict SAR=1
     c_vid_chain = (
-        f"[1:v]crop='min(iw,ih)':'min(iw,ih)',scale={circle_size}:{circle_size}:flags=lanczos,"
-        f"setpts={pts_mult:.5f}*PTS,fps=30,format=yuva420p[c_vid];"
+        f"[1:v]setsar=1,crop='min(iw,ih)':'min(iw,ih)',scale={circle_size}:{circle_size}:flags=lanczos,"
+        f"setpts={pts_mult:.5f}*PTS,fps=30,format=yuva420p,setsar=1[c_vid];"
         f"[2:v]format=gray[mask];"
         f"[c_vid][mask]alphamerge[c_raw];"
     )
@@ -468,9 +470,9 @@ def render_reel(
         video_fade_filter = ""
 
     banner_chain = (
-        f"[3:v]{banner_scale_filter}fps=30,format=yuva420p[banner];"
+        f"[3:v]{banner_scale_filter}fps=30,format=yuva420p,setsar=1[banner];"
         f"[{current_bg}][banner]overlay=x={banner_x}:y={banner_y}:shortest=0"
-        f"{noise_filter}{video_fade_filter},format=yuv420p[vout]"
+        f"{noise_filter}{video_fade_filter},format=yuv420p,setsar=1[vout]"
     )
 
     v_filter = f"{bg_chain}{c_vid_chain}{overlay_chain}{banner_chain}"
@@ -524,6 +526,7 @@ def render_reel(
         *inputs,
         "-filter_complex", filter_complex,
         "-map", "[vout]", "-map", "[aout]",
+        "-aspect", "9:16",
         "-t", f"{target_dur:.2f}",
         "-c:v", "libx264",
         "-preset", enc_preset,

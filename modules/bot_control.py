@@ -1,14 +1,16 @@
 import asyncio
 import html
 import os
+import re
+import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
-from modules.config import PROJECT_ROOT, get_logger, load_config, save_config
+from modules.config import PROJECT_ROOT, get_ffmpeg_bin, get_logger, load_config, save_config
 from modules.database import (
     add_video,
     exists_source_key,
@@ -24,6 +26,7 @@ from modules.publisher import schedule_video_time
 logger = get_logger("bot_control")
 dp = Dispatcher()
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
+user_waiting_caption: Dict[int, int] = {}
 
 
 def is_admin(user_id: int) -> bool:
@@ -137,10 +140,12 @@ async def handle_forwarded_circle(message: types.Message):
     from modules.collector import pick_next_account
     cfg = load_config()
     account_name = pick_next_account(cfg)
+    user_caption = message.caption.strip() if message.caption else None
     vid_id = add_video(
         source_key=source_key,
         account_name=account_name,
         raw_path=str(dest),
+        caption=user_caption,
         duration=float(dur),
     )
     await message.reply(
@@ -185,10 +190,12 @@ async def handle_forwarded_video(message: types.Message):
     from modules.collector import pick_next_account
     cfg = load_config()
     account_name = pick_next_account(cfg)
+    user_caption = message.caption.strip() if message.caption else None
     vid_id = add_video(
         source_key=source_key,
         account_name=account_name,
         raw_path=str(dest),
+        caption=user_caption,
         duration=float(dur),
     )
     await message.reply(
@@ -357,8 +364,125 @@ async def cb_rerender(callback: types.CallbackQuery):
         await callback.answer(f"Ошибка: {e}")
 
 
+@dp.callback_query(F.data.startswith("edit_cap_"))
+async def cb_edit_caption(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+
+    try:
+        vid_id = int(callback.data.split("_")[2])
+        user_waiting_caption[callback.from_user.id] = vid_id
+        cancel_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="❌ Отмена", callback_data=f"cancel_cap_{vid_id}")]
+            ]
+        )
+        await callback.message.reply(
+            f"✍️ <b>Введите новое описание для ролика #{vid_id}:</b>\n\n"
+            f"Отправьте текст новым сообщением (или ответом на это сообщение):",
+            reply_markup=cancel_kb,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"Error in cb_edit_caption: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data.startswith("cancel_cap_"))
+async def cb_cancel_caption(callback: types.CallbackQuery):
+    user_waiting_caption.pop(callback.from_user.id, None)
+    try:
+        await callback.message.edit_text("❌ Изменение описания отменено.")
+    except Exception:
+        pass
+    await callback.answer("Отменено.")
+
+
+@dp.message(Command("set_caption"))
+async def cmd_set_caption(message: types.Message):
+    """Allows setting caption via command: /set_caption <id> <text>"""
+    if not is_admin(message.from_user.id):
+        return
+
+    parts = message.text.strip().split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        await message.reply(
+            "ℹ️ <b>Использование:</b> <code>/set_caption &lt;ID&gt; &lt;Новое описание&gt;</code>\n"
+            "Пример: <code>/set_caption 5 Мой крутой ролик! 🔥</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    vid_id = int(parts[1])
+    new_caption = parts[2].strip()
+    vid = get_video_by_id(vid_id)
+    if not vid:
+        await message.reply(f"⚠️ Ролик #{vid_id} не найден в базе.")
+        return
+
+    update_video(vid_id, caption=new_caption)
+    await message.reply(
+        f"✅ Описание для ролика <b>#{vid_id}</b> обновлено:\n\n"
+        f"<i>{html.escape(new_caption)}</i>\n\n"
+        f"Нажмите «✅ В очередь» на сообщении с роликом, чтобы подтвердить.",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def handle_user_text(message: types.Message):
+    """Handles text for changing captions (either after pressing button or replying to review video)."""
+    if not is_admin(message.from_user.id):
+        return
+
+    user_id = message.from_user.id
+    target_vid_id = None
+
+    if user_id in user_waiting_caption:
+        target_vid_id = user_waiting_caption.pop(user_id)
+    elif message.reply_to_message:
+        text_source = message.reply_to_message.caption or message.reply_to_message.text or ""
+        m = re.search(r"ID #(\d+)", text_source)
+        if m:
+            target_vid_id = int(m.group(1))
+
+    if target_vid_id is not None:
+        new_caption = message.text.strip()
+        vid = get_video_by_id(target_vid_id)
+        if not vid:
+            await message.reply(f"⚠️ Ролик #{target_vid_id} не найден в базе.")
+            return
+
+        update_video(target_vid_id, caption=new_caption)
+        acc = vid.get("account_name", "acc1")
+
+        if message.reply_to_message and message.reply_to_message.caption:
+            try:
+                updated_cap = (
+                    f"🎬 <b>Новый Reel готов к проверке</b>\n"
+                    f"Профиль: <code>{html.escape(str(acc))}</code> (ID #{target_vid_id})\n"
+                    f"Подпись: {html.escape(str(new_caption))}\n\n"
+                    f"<i>✏️ Описание обновлено! Нажмите «В очередь» для отправки.</i>"
+                )
+                await message.reply_to_message.edit_caption(
+                    caption=updated_cap,
+                    reply_markup=message.reply_to_message.reply_markup,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        await message.reply(
+            f"✅ Описание для ролика <b>#{target_vid_id}</b> сохранено:\n\n"
+            f"<i>{html.escape(new_caption)}</i>\n\n"
+            f"Нажмите «✅ В очередь» на сообщении с роликом для публикации.",
+            parse_mode="HTML",
+        )
+
+
 async def send_video_for_review(bot: Bot, video_record: dict):
-    """Sends rendered video note to admin with action buttons."""
+    """Sends rendered video note to admin with action buttons and Instagram Reels metadata."""
     admin_id = int(os.getenv("ADMIN_CHAT_ID", "0"))
     if not admin_id:
         return
@@ -375,10 +499,11 @@ async def send_video_for_review(bot: Bot, video_record: dict):
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="✅ В очередь", callback_data=f"approve_{vid_id}"),
-                InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
+                InlineKeyboardButton(text="✏️ Изменить описание", callback_data=f"edit_cap_{vid_id}"),
             ],
             [
                 InlineKeyboardButton(text="🔄 Перерендерить", callback_data=f"rerender_{vid_id}"),
+                InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
             ],
         ]
     )
@@ -386,16 +511,44 @@ async def send_video_for_review(bot: Bot, video_record: dict):
     caption_text = (
         f"🎬 <b>Новый Reel готов к проверке</b>\n"
         f"Профиль: <code>{html.escape(str(acc))}</code> (ID #{vid_id})\n"
-        f"Подпись: {html.escape(str(caption))}\n"
+        f"Подпись: {html.escape(str(caption))}\n\n"
+        f"<i>💡 Чтобы сменить описание, нажмите «✏️ Изменить описание» или просто ответьте на это видео текстом.</i>"
     )
 
+    # Generate crisp vertical 9:16 thumbnail (360x640) for perfect Telegram mobile presentation
+    thumb_path = rendered_path.with_suffix(".thumb.jpg")
+    if not thumb_path.exists():
+        try:
+            subprocess.run(
+                [
+                    get_ffmpeg_bin(), "-y",
+                    "-ss", "00:00:01",
+                    "-i", str(rendered_path),
+                    "-vframes", "1",
+                    "-vf", "scale=360:640:force_original_aspect_ratio=decrease,pad=360:640:(ow-iw)/2:(oh-ih)/2",
+                    "-q:v", "3",
+                    str(thumb_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to generate thumbnail for {rendered_path}: {e}")
+
     video_file = FSInputFile(str(rendered_path))
+    thumb_file = FSInputFile(str(thumb_path)) if thumb_path.exists() else None
+
     await bot.send_video(
         chat_id=admin_id,
         video=video_file,
         caption=caption_text,
         reply_markup=kb,
         parse_mode="HTML",
+        width=1080,
+        height=1920,
+        supports_streaming=True,
+        thumbnail=thumb_file,
     )
 
 

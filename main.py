@@ -179,7 +179,8 @@ async def render_worker_loop():
                     except Exception as e:
                         logger.warning(f"Could not delete raw file {raw_path}: {e}")
 
-                caption = qa.get("caption") or "Новый Reel! 🔥"
+                existing_caption = vid.get("caption")
+                caption = existing_caption or qa.get("caption") or "Новый Reel! 🔥"
                 if autopilot:
                     scheduled_at = schedule_video_time(acc_name, cfg)
                     update_video(
@@ -208,11 +209,13 @@ async def render_worker_loop():
                             updated_rec = get_video_by_id(vid_id)
                             asyncio.create_task(send_video_for_review(bot, updated_rec))
             elif qa.get("status") == "NEEDS_REVIEW":
+                existing_caption = vid.get("caption")
+                caption = existing_caption or qa.get("caption") or "Новый Reel! 🔥"
                 update_video(
                     vid_id,
                     status="NEEDS_REVIEW",
                     rendered_path=str(rendered_file),
-                    caption=qa.get("caption"),
+                    caption=caption,
                     duration=dur,
                     qa_score=6.0,
                     error_msg=qa.get("reason"),
