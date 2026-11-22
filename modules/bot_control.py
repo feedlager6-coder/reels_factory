@@ -32,6 +32,7 @@ from modules.config import (
 )
 from modules.database import (
     add_video,
+    clear_history,
     exists_source_key,
     get_account_state,
     get_channel_cursor,
@@ -80,7 +81,7 @@ def get_bot() -> Optional[Bot]:
 def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """
     Synchronizes accounts between config.yaml and SQLite accounts_state.
-    Any account added in Studio UI automatically appears here immediately.
+    Any account added or deleted in Studio UI automatically synchronizes immediately.
     """
     if cfg is None:
         cfg = load_config()
@@ -92,6 +93,15 @@ def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str
                 "INSERT OR IGNORE INTO accounts_state (account_name, is_paused) VALUES (?, 0)",
                 (acc_name,),
             )
+        # Purge accounts from SQLite that were deleted from config
+        if cfg_accs:
+            placeholders = ",".join(["?"] * len(cfg_accs))
+            conn.execute(
+                f"DELETE FROM accounts_state WHERE account_name NOT IN ({placeholders})",
+                list(cfg_accs.keys()),
+            )
+        else:
+            conn.execute("DELETE FROM accounts_state")
         conn.commit()
         rows = conn.execute("SELECT * FROM accounts_state").fetchall()
         db_accs = {r["account_name"]: dict(r) for r in rows}
@@ -111,7 +121,7 @@ def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str
 
 
 def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
-    """Returns persistent reply keyboard with main quick action buttons (collapsible by user in Telegram)."""
+    """Returns reply keyboard with main quick action buttons (collapsible and closeable by user in Telegram)."""
     return ReplyKeyboardMarkup(
         keyboard=[
             [
@@ -136,7 +146,7 @@ def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
             ],
         ],
         resize_keyboard=True,
-        is_persistent=True,
+        is_persistent=False,
     )
 
 
@@ -269,6 +279,10 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         InlineKeyboardButton(text="⚙️ Постов в день", callback_data="menu_posts"),
         InlineKeyboardButton(text="✏️ Базовое описание", callback_data="menu_base_caption"),
     ])
+    if counts.get("REJECTED", 0) > 0 or counts.get("FAILED", 0) > 0 or counts.get("POSTED", 0) > 0:
+        buttons.append([
+            InlineKeyboardButton(text="🧹 Сбросить историю тестов", callback_data="clear_history")
+        ])
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
     return msg, kb
@@ -449,7 +463,8 @@ HELP_TEXT = (
     "⏸️ <code>/pause &lt;acc&gt;</code> — приостановить постинг аккаунта\n"
     "▶️ <code>/resume &lt;acc&gt;</code> — возобновить постинг аккаунта\n"
     "📥 <code>/collect</code> — собрать свежие кружки из Telegram-каналов\n"
-    "📥 <code>/backfill &lt;N&gt;</code> — скачать N кружков из архива каналов\n\n"
+    "📥 <code>/backfill &lt;N&gt;</code> — скачать N кружков из архива каналов\n"
+    "🧹 <code>/clear_history</code> — очистить историю тестов (отклонённые, ошибки)\n\n"
     "💡 <i>Все команды доступны по кнопкам меню внизу экрана. Кнопки можно скрыть в любой момент с помощью стандартной иконки клавиатуры.</i>"
 )
 
@@ -542,6 +557,48 @@ async def cb_reject_all_pending(callback: types.CallbackQuery):
         await callback.answer(f"Отклонено {cnt} роликов")
     except Exception as e:
         logger.error(f"Error in reject_all_pending: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.message(Command("clear_history"))
+@dp.message(Command("reset_stats"))
+async def cmd_clear_history(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        res = clear_history()
+        text = (
+            "🧹 <b>История тестов успешно очищена!</b>\n\n"
+            f"• Отклонённые (REJECTED): <b>{res.get('REJECTED', 0)}</b> удалено\n"
+            f"• С ошибками (FAILED): <b>{res.get('FAILED', 0)}</b> удалено\n"
+            f"• Опубликованные (POSTED): <b>{res.get('POSTED', 0)}</b> удалено\n\n"
+            "✨ База данных чиста. Статистика сброшена!"
+        )
+        await message.answer(text, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in clear_history: {e}", exc_info=True)
+        await message.answer(f"⚠️ Ошибка очистки: {html.escape(str(e))}", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "clear_history")
+async def cb_clear_history(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        res = clear_history()
+        text = (
+            "🧹 <b>История тестов очищена!</b>\n\n"
+            f"• Отклонённых: {res.get('REJECTED', 0)}\n"
+            f"• С ошибками: {res.get('FAILED', 0)}\n"
+            f"• Опубликованных: {res.get('POSTED', 0)}\n\n"
+            "Статистика сброшена."
+        )
+        await callback.message.answer(text, parse_mode="HTML")
+        await callback.answer("История тестов очищена")
+        msg, kb = get_status_view()
+        await callback.message.answer(msg, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in cb_clear_history: {e}", exc_info=True)
         await callback.answer(f"Ошибка: {e}")
 
 
@@ -1310,23 +1367,11 @@ async def start_bot_polling():
         logger.info("ℹ️ Bot token not configured, bot_control is idle.")
         return
 
-    # Register standard Telegram command menu
+    # Remove blue commands button so only the single convenient keyboard menu is active
     try:
-        await bot.set_my_commands([
-            BotCommand(command="status", description="📊 Статус фермы и аккаунтов"),
-            BotCommand(command="report", description="📊 Отчёт по публикациям за день"),
-            BotCommand(command="reviews", description="📋 Список роликов на проверке"),
-            BotCommand(command="autopilot", description="⚡ Режим автопилота"),
-            BotCommand(command="channels", description="📢 Каналы для сбора кружков"),
-            BotCommand(command="posts", description="⚙️ Лимит постов в день"),
-            BotCommand(command="base_caption", description="✏️ Базовое описание"),
-            BotCommand(command="collect", description="📥 Собрать кружки из каналов"),
-            BotCommand(command="pause", description="⏸️ Поставить аккаунт на паузу"),
-            BotCommand(command="resume", description="▶️ Возобновить аккаунт"),
-            BotCommand(command="help", description="❓ Меню команд"),
-        ])
+        await bot.delete_my_commands()
     except Exception as e:
-        logger.warning(f"Failed setting bot commands: {e}")
+        logger.warning(f"Failed deleting bot commands: {e}")
 
     logger.info("🤖 Telegram Bot Control started polling...")
     await dp.start_polling(bot)

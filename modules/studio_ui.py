@@ -344,17 +344,78 @@ def api_get_config():
 @app.post("/api/config")
 async def api_save_config(config_data: Dict[str, Any]):
     try:
+        active_accs = list(config_data.get("accounts", {}).keys())
         save_config(config_data, get_config_path())
-        # Ensure newly added accounts from config are registered in accounts_state SQLite
-        for acc_name in config_data.get("accounts", {}).keys():
-            try:
-                init_account(acc_name)
-            except Exception:
-                pass
+
+        # Synchronize accounts_state in SQLite
+        from modules.database import get_db_connection
+        with get_db_connection() as conn:
+            for acc_name in active_accs:
+                try:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO accounts_state (account_name, is_paused) VALUES (?, 0)",
+                        (acc_name,),
+                    )
+                except Exception:
+                    pass
+            if active_accs:
+                placeholders = ",".join(["?"] * len(active_accs))
+                conn.execute(
+                    f"DELETE FROM accounts_state WHERE account_name NOT IN ({placeholders})",
+                    active_accs,
+                )
+            conn.commit()
+
+        # Also sync to root config.yaml if present so root config doesn't re-seed deleted accounts
+        try:
+            root_cfg_path = PROJECT_ROOT / "config.yaml"
+            if root_cfg_path.exists():
+                with open(root_cfg_path, "r", encoding="utf-8") as f:
+                    root_data = yaml.safe_load(f) or {}
+                root_data["accounts"] = config_data.get("accounts", {})
+                with open(root_cfg_path, "w", encoding="utf-8") as f:
+                    yaml.safe_dump(root_data, f, allow_unicode=True, sort_keys=False)
+        except Exception:
+            pass
+
         return {"status": "ok", "message": "Настройки успешно сохранены в data/config.yaml"}
     except Exception as e:
         logger.error(f"Error saving data/config.yaml: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/accounts/{account_name}")
+def api_delete_account(account_name: str):
+    """Deletes an account from config.yaml, data/config.yaml, and SQLite accounts_state."""
+    from modules.database import delete_account, get_db_connection
+    cfg_path = get_config_path()
+    cfg = load_config(cfg_path)
+    if "accounts" in cfg and account_name in cfg["accounts"]:
+        del cfg["accounts"][account_name]
+        save_config(cfg, cfg_path)
+
+    try:
+        root_path = PROJECT_ROOT / "config.yaml"
+        if root_path.exists():
+            with open(root_path, "r", encoding="utf-8") as f:
+                root_data = yaml.safe_load(f) or {}
+            if "accounts" in root_data and account_name in root_data["accounts"]:
+                del root_data["accounts"][account_name]
+                with open(root_path, "w", encoding="utf-8") as f:
+                    yaml.safe_dump(root_data, f, allow_unicode=True, sort_keys=False)
+    except Exception as e:
+        logger.warning(f"Failed deleting account from root config: {e}")
+
+    delete_account(account_name)
+    return {"status": "ok", "deleted": account_name, "accounts": list(cfg.get("accounts", {}).keys())}
+
+
+@app.post("/api/history/clear")
+def api_clear_history():
+    """Purges historical test video records (REJECTED, FAILED, POSTED) from SQLite and disk."""
+    from modules.database import clear_history
+    res = clear_history()
+    return {"status": "ok", **res}
 
 
 @app.get("/api/env")
@@ -3884,14 +3945,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderInstagramAccountsConfig();
       renderAccountTabs();
       showToast(`Аккаунт ${name} добавлен`);
+      saveConfigSilently();
     }
 
-    function deleteInstagramAccountUI(accKey) {
+    async function deleteInstagramAccountUI(accKey) {
       if (!confirm(`Удалить профиль ${accKey}?`)) return;
-      delete config.accounts[accKey];
-      renderInstagramAccountsConfig();
-      renderAccountTabs();
-      showToast(`Аккаунт ${accKey} удалён`);
+      try {
+        await fetch(`/api/accounts/${encodeURIComponent(accKey)}`, { method: "DELETE" });
+        delete config.accounts[accKey];
+        renderInstagramAccountsConfig();
+        renderAccountTabs();
+        showToast(`Аккаунт ${accKey} удалён и синхронизирован`);
+      } catch (e) {
+        showToast(`Ошибка удаления: ${e}`);
+      }
     }
 
     // --- Actions for Farm tab: Collector & Cleanup ---

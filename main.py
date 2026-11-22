@@ -27,6 +27,7 @@ from modules.config import (
     load_config,
 )
 from modules.database import (
+    count_active_queue,
     get_account_state,
     get_due_approved_videos,
     get_video_by_id,
@@ -360,12 +361,30 @@ async def daily_report_worker_loop():
 async def collector_worker_loop():
     """Background collector task running public channel collector every 15 minutes."""
     await asyncio.sleep(10)
+    last_empty_alert_ts = 0.0
     while True:
         try:
             logger.info("🔍 [Collector Task] Checking Telegram channels for new round videos...")
             count = await asyncio.to_thread(collect_from_all_channels)
+            active_q = count_active_queue()
             if count > 0:
-                logger.info(f"📥 [Collector Task] Successfully collected {count} new round videos.")
+                logger.info(f"📥 [Collector Task] Successfully collected {count} new round videos. (Queue: {active_q})")
+            elif active_q == 0:
+                # Active queue is completely empty AND collector found 0 new circles!
+                now_ts = time.time()
+                # Cooldown of 3 hours (10800s) to avoid spamming admin
+                if now_ts - last_empty_alert_ts > 10800:
+                    last_empty_alert_ts = now_ts
+                    from modules.publisher import send_telegram_alert
+
+                    await send_telegram_alert(
+                        "⚠️ <b>Внимание: кружки для публикации закончились!</b>\n\n"
+                        "Очередь видео пуста (0 роликов). Во всех подключённых Telegram-каналах закончились новые кружки или исчерпан архив.\n\n"
+                        "💡 <b>Как возобновить работу:</b>\n"
+                        "• Добавьте новые публичные каналы командой: <code>/add_channel &lt;имя&gt;</code>\n"
+                        "• Или перешлите любой кружок прямо в этот чат с ботом для публикации!"
+                    )
+                    logger.warning("🚨 Alert sent to admin: Queue is empty and no new circles in channels.")
         except Exception as e:
             logger.error(f"Error in collector worker loop: {e}", exc_info=True)
         await asyncio.sleep(15 * 60)

@@ -1,7 +1,7 @@
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from modules.config import PROJECT_ROOT
 
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "state.db"
@@ -432,4 +432,51 @@ def get_daily_scheduled_count(account_name: Optional[str] = None, target_date: O
                 (target_date,),
             ).fetchone()
         return int(row["cnt"]) if row else 0
+
+
+def delete_account(account_name: str, db_path: Optional[Path] = None) -> bool:
+    """Removes an account completely from accounts_state."""
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute("DELETE FROM accounts_state WHERE account_name = ?", (account_name,))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def clear_history(
+    statuses: Tuple[str, ...] = ("REJECTED", "FAILED", "POSTED"),
+    delete_files: bool = True,
+    db_path: Optional[Path] = None,
+) -> Dict[str, int]:
+    """
+    Purges historical test video records with specified statuses from SQLite
+    and deletes any lingering media files on disk.
+    Returns dictionary with deleted count per status.
+    """
+    results: Dict[str, int] = {}
+    placeholders = ",".join(["?"] * len(statuses))
+    with get_db_connection(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT id, status, raw_path, rendered_path FROM videos WHERE status IN ({placeholders})",
+            statuses,
+        ).fetchall()
+
+        if delete_files:
+            for r in rows:
+                for p_key in ("raw_path", "rendered_path"):
+                    p_val = r[p_key]
+                    if p_val:
+                        try:
+                            f = Path(p_val)
+                            if f.exists():
+                                f.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+
+        for s in statuses:
+            cur = conn.execute("DELETE FROM videos WHERE status = ?", (s,))
+            results[s] = cur.rowcount
+        conn.commit()
+
+    return results
+
 

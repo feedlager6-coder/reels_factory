@@ -309,15 +309,20 @@ def get_ffprobe_bin() -> str:
     raise FileNotFoundError("FFprobe binary not found in ./bin, PATH, or WinGet links.")
 
 
-def _deep_merge_missing_keys(target: Dict[str, Any], source: Dict[str, Any]) -> bool:
+def _deep_merge_missing_keys(target: Dict[str, Any], source: Dict[str, Any], parent_key: str = "") -> bool:
     """Recursively adds keys from source into target ONLY if missing in target. Returns True if changed."""
     changed = False
     for k, v in source.items():
+        # NEVER resurrect accounts or channels that were intentionally deleted/configured by user
+        if parent_key == "accounts" or (parent_key == "" and k == "accounts" and "accounts" in target):
+            continue
+        if parent_key == "telegram" and k == "channels" and "channels" in target:
+            continue
         if k not in target:
             target[k] = v
             changed = True
         elif isinstance(v, dict) and isinstance(target.get(k), dict):
-            if _deep_merge_missing_keys(target[k], v):
+            if _deep_merge_missing_keys(target[k], v, parent_key=k):
                 changed = True
     return changed
 
