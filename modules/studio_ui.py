@@ -2910,10 +2910,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="form-row">
             <div>
               <div class="form-label">Размер кружка</div>
-              <div class="form-desc">Ширина и высота (500 – 950 px)</div>
+              <div class="form-desc">Ширина и высота (400 – 1080 px)</div>
             </div>
             <div class="control-wrap">
-              <input type="range" id="circle_size" min="500" max="950" step="10" oninput="updateParam('circle_size', this.value); updatePreview();">
+              <input type="range" id="circle_size" min="400" max="1080" step="10" oninput="updateParam('circle_size', this.value); updatePreview();">
               <span class="value-pill" id="val_circle_size">800px</span>
             </div>
           </div>

@@ -130,7 +130,7 @@ async def render_worker_loop():
             # Output path
             timestamp_str = int(time.time())
             output_path = rendered_dir / f"reel_{acc_name}_{vid_id}_{timestamp_str}.mp4"
-            mask_path = masks_dir / f"mask_{acc_cfg.get('shape', 'circle')}_{acc_cfg.get('circle_size', 800)}.png"
+            mask_path = masks_dir / f"mask_{acc_cfg.get('shape', 'circle')}_{acc_cfg.get('circle_size', 800)}_{acc_cfg.get('corner_radius', 120)}.png"
 
             # Execute FFmpeg render in separate thread to avoid blocking asyncio loop
             t0 = time.time()
