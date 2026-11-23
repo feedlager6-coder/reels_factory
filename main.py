@@ -279,6 +279,25 @@ async def publisher_worker_loop():
                         published = await publish_due_video(vid, cfg)
                         if published:
                             logger.info(f"✅ Video #{vid['id']} successfully published to Instagram!")
+                            try:
+                                from modules.publisher import get_now_msk, send_telegram_alert
+                                from modules.database import get_daily_posted_count
+                                from modules.bot_control import sync_and_get_accounts
+                                accounts_list = sync_and_get_accounts(cfg)
+                                total_target = sum(a.get("posts_per_day", 3) for a in accounts_list)
+                                total_posted = get_daily_posted_count()
+                                today_date_str = get_now_msk().strftime("%Y-%m-%d")
+                                if total_posted >= total_target and total_target > 0:
+                                    if getattr(publisher_worker_loop, "_last_completed_day", None) != today_date_str:
+                                        publisher_worker_loop._last_completed_day = today_date_str
+                                        await send_telegram_alert(
+                                            f"🏆 <b>Все ролики на сегодня успешно опубликованы!</b>\n\n"
+                                            f"📊 Выложено за сегодня: <b>{total_posted} из {total_target}</b> роликов.\n"
+                                            f"Все подключённые аккаунты выполнили суточную норму! 🎉\n\n"
+                                            f"Следующие публикации запланированы на завтра в активные часы (09:00 - 23:00 МСК)."
+                                        )
+                            except Exception as e:
+                                logger.warning(f"Error checking daily completion alert: {e}")
                         # Process 1 video per loop tick to maintain low memory & network impact
                         break
 
@@ -338,26 +357,27 @@ async def ensure_banner_prepared():
 
 # --- Background Worker 4: Daily Summary Report ---
 async def daily_report_worker_loop():
-    """Sends full daily summary report to admin at 23:30 UTC or when all accounts finish daily quota."""
-    logger.info("📊 [Daily Report Worker] Monitoring daily publication stats...")
+    """Sends full daily summary report to admin at 23:00 MSK."""
+    logger.info("📊 [Daily Report Worker] Monitoring daily publication stats (MSK timezone)...")
     last_sent_date = ""
     while True:
         try:
-            now = datetime.now(timezone.utc)
-            today_str = now.strftime("%Y-%m-%d")
+            from modules.publisher import get_now_msk
+            now_msk = get_now_msk()
+            today_str = now_msk.strftime("%Y-%m-%d")
 
-            # Send once per day at 23:00-23:59 UTC
-            if now.hour == 23 and last_sent_date != today_str:
+            # Send once per day at 23:00 MSK (end of active publication window)
+            if now_msk.hour == 23 and last_sent_date != today_str:
                 from modules.bot_control import get_daily_summary_text
                 from modules.publisher import send_telegram_alert
 
                 report = get_daily_summary_text()
-                await send_telegram_alert(f"🏁 <b>Итоги дня:</b>\n\n{report}")
+                await send_telegram_alert(f"🏁 <b>Итоги дня (23:00 МСК):</b>\n\n{report}")
                 last_sent_date = today_str
-                logger.info(f"📊 Daily summary report sent for {today_str}")
+                logger.info(f"📊 Daily summary report sent for {today_str} at 23:00 MSK")
         except Exception as e:
             logger.error(f"Error in daily report worker: {e}")
-        await asyncio.sleep(600)
+        await asyncio.sleep(300)
 
 
 # --- Main Application Orchestrator ---

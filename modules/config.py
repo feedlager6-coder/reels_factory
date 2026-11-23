@@ -91,10 +91,11 @@ def cleanup_volume_storage() -> Dict[str, Any]:
 
         # 3. Clean rendered reels safely:
         # Never delete rendered files of active videos (APPROVED or NEEDS_REVIEW) waiting in queue!
+        active_rendered = set()
+        active_raw = set()
         rendered_dir = resolved / "rendered"
         if rendered_dir.exists():
             try:
-                active_rendered = set()
                 try:
                     from modules.database import get_db_connection
                     with get_db_connection() as conn:
@@ -162,13 +163,22 @@ def cleanup_volume_storage() -> Dict[str, Any]:
             except Exception:
                 pass
 
-        # 6. Safety catch: remove ANY file > 25 MB on volume (outside uploads/)
+        # 6. Safety catch: remove large temporary files (> 25 MB) on volume
+        # NEVER delete active rendered videos, raw queue circles, databases, or user assets!
         try:
+            protected_dirs = {"backgrounds", "music", "fonts", "covers", "assets", "uploads"}
             for f in resolved.rglob("*"):
                 if f.is_file():
-                    is_upload = "uploads" in str(f)
-                    limit = 50 * 1024 * 1024 if is_upload else 25 * 1024 * 1024
-                    if f.stat().st_size > limit:
+                    res_path = f.resolve()
+                    # Skip protected files
+                    if res_path in active_rendered or res_path in active_raw:
+                        continue
+                    if f.suffix in (".db", ".db-wal", ".db-shm", ".yaml", ".yml", ".json"):
+                        continue
+                    if any(p in f.parts for p in protected_dirs):
+                        continue
+                    # Only purge orphan temporary or discarded files > 25 MB
+                    if f.stat().st_size > 25 * 1024 * 1024:
                         sz = f.stat().st_size
                         f.unlink()
                         freed_bytes += sz

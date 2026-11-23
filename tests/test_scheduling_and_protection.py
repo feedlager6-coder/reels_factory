@@ -47,6 +47,96 @@ class TestSchedulingAndProtection(unittest.TestCase):
         self.assertGreaterEqual(dt_msk.hour, 9)
         self.assertLessEqual(dt_msk.hour, 23)
 
+    def test_multi_video_scheduling_respects_daily_limits(self):
+        """Tests that scheduling 15 videos sequentially respects posts_per_day = 3 and active hours."""
+        test_cfg = {
+            "accounts": {
+                "acc_test": {
+                    "active_hours": "09:00-23:00",
+                    "posts_per_day": 3,
+                    "jitter_minutes": 5,
+                }
+            }
+        }
+        # Simulate an in-memory schedule tracker
+        scheduled_db = []
+
+        def mock_db_execute(query, params=None):
+            mock_cursor = MagicMock()
+            if "SELECT scheduled_at FROM videos" in query:
+                if scheduled_db:
+                    latest = scheduled_db[-1]
+                    mock_cursor.fetchone.return_value = {"scheduled_at": latest}
+                else:
+                    mock_cursor.fetchone.return_value = None
+            return mock_cursor
+
+        def mock_posted_count(account_name=None, target_date=None, db_path=None):
+            return 0
+
+        def mock_scheduled_count(account_name=None, target_date=None, db_path=None):
+            # Count how many in scheduled_db match target_date in MSK
+            cnt = 0
+            for s in scheduled_db:
+                dt = datetime.datetime.fromisoformat(s).astimezone(MSK_TZ)
+                if dt.strftime("%Y-%m-%d") == target_date:
+                    cnt += 1
+            return cnt
+
+        with patch("modules.publisher.get_db_connection") as mock_conn, \
+             patch("modules.publisher.get_daily_posted_count", side_effect=mock_posted_count), \
+             patch("modules.publisher.get_daily_scheduled_count", side_effect=mock_scheduled_count):
+            
+            mock_conn.return_value.__enter__.return_value.execute.side_effect = mock_db_execute
+
+            # Schedule 15 videos
+            for _ in range(15):
+                sched_iso = schedule_video_time("acc_test", cfg=test_cfg)
+                scheduled_db.append(sched_iso)
+
+            self.assertEqual(len(scheduled_db), 15)
+
+            # Analyze day distribution in MSK
+            day_counts = {}
+            for s in scheduled_db:
+                dt_msk = datetime.datetime.fromisoformat(s).astimezone(MSK_TZ)
+                # Ensure within active hours (09:00 - 23:00)
+                self.assertGreaterEqual(dt_msk.hour, 9, f"Scheduled before 09:00: {dt_msk}")
+                self.assertLessEqual(dt_msk.hour, 23, f"Scheduled after 23:00: {dt_msk}")
+                d_str = dt_msk.strftime("%Y-%m-%d")
+                day_counts[d_str] = day_counts.get(d_str, 0) + 1
+
+            # No single day may have more than 3 posts!
+            for d_str, count in day_counts.items():
+                self.assertLessEqual(count, 3, f"Day {d_str} has {count} posts, exceeding limit of 3!")
+
+            # 15 posts / 3 per day = 5 days
+            self.assertEqual(len(day_counts), 5, f"Expected 5 days for 15 posts, got {len(day_counts)} days: {day_counts}")
+
+    def test_get_due_approved_videos_tz_aware(self):
+        """Verifies that get_due_approved_videos accurately filters due videos regardless of ISO formatting."""
+        from modules.database import get_due_approved_videos
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        past_str = (now - datetime.timedelta(minutes=10)).isoformat()
+        future_str = (now + datetime.timedelta(minutes=30)).isoformat()
+
+        with patch("modules.database.get_db_connection") as mock_conn:
+            mock_cur = MagicMock()
+            mock_cur.fetchall.return_value = [
+                {"id": 1, "account_name": "acc1", "status": "APPROVED", "scheduled_at": past_str},
+                {"id": 2, "account_name": "acc1", "status": "APPROVED", "scheduled_at": future_str},
+                {"id": 3, "account_name": "acc1", "status": "APPROVED", "scheduled_at": None},
+            ]
+            mock_conn.return_value.__enter__.return_value.execute.return_value = mock_cur
+
+            due = get_due_approved_videos("acc1")
+            due_ids = [d["id"] for d in due]
+            # Past and None should be due, future should NOT
+            self.assertIn(1, due_ids)
+            self.assertIn(3, due_ids)
+            self.assertNotIn(2, due_ids)
+
     def test_cleanup_volume_storage_protects_approved_files(self):
         """Ensures that cleanup_volume_storage never deletes files belonging to APPROVED or NEEDS_REVIEW videos."""
         test_dir = PROJECT_ROOT / "data" / "rendered"

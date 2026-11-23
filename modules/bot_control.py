@@ -356,7 +356,8 @@ async def show_needs_review_list(target: types.Message | types.CallbackQuery):
             ])
 
         buttons.append([
-            InlineKeyboardButton(text=f"🗑️ Отклонить все на проверке ({len(rows)} шт.)", callback_data="reject_all_pending")
+            InlineKeyboardButton(text=f"✅ Одобрить все ({len(rows)} шт.)", callback_data="approve_all_pending"),
+            InlineKeyboardButton(text=f"🗑️ Отклонить все ({len(rows)} шт.)", callback_data="reject_all_pending"),
         ])
 
         kb = InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -376,11 +377,11 @@ async def show_needs_review_list(target: types.Message | types.CallbackQuery):
 
 
 async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
-    """Displays scheduled APPROVED videos waiting for publication with instant publish options."""
+    """Displays scheduled APPROVED videos waiting for publication, neatly grouped by publication day (MSK)."""
     try:
         with get_db_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM videos WHERE status = 'APPROVED' ORDER BY scheduled_at ASC LIMIT 15"
+                "SELECT * FROM videos WHERE status = 'APPROVED' ORDER BY scheduled_at ASC LIMIT 60"
             ).fetchall()
 
         if not rows:
@@ -398,29 +399,80 @@ async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
                 await target.answer(text, reply_markup=kb, parse_mode="HTML")
             return
 
-        text = f"📋 <b>Очередь к публикации в Instagram ({len(rows)} шт.):</b>\n\n"
-        buttons = []
+        months = [
+            "", "января", "февраля", "марта", "апреля", "мая", "июня",
+            "июля", "августа", "сентября", "октября", "ноября", "декабря"
+        ]
+        now_msk = get_now_msk()
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+
         for r in rows:
             v = dict(r)
-            vid_id = v["id"]
-            acc = v.get("account_name", "acc1")
-            sched = v.get("scheduled_at")
-            human_t = format_scheduled_time_human(sched)
-            cap = (v.get("caption") or "—")[:40]
-            dur = f"{v.get('duration', 0):.0f}с" if v.get("duration") else ""
+            sched_str = v.get("scheduled_at")
+            if sched_str:
+                try:
+                    dt = datetime.datetime.fromisoformat(sched_str.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    dt_msk = dt.astimezone(MSK_TZ)
+                    diff_days = (dt_msk.date() - now_msk.date()).days
+                    m_name = months[dt_msk.month]
+                    if diff_days == 0:
+                        day_header = f"📅 Сегодня, {dt_msk.day} {m_name}"
+                    elif diff_days == 1:
+                        day_header = f"📅 Завтра, {dt_msk.day} {m_name}"
+                    elif diff_days == 2:
+                        day_header = f"📅 Послезавтра, {dt_msk.day} {m_name}"
+                    else:
+                        day_header = f"📅 {dt_msk.day} {m_name}"
+                    v["_time_str"] = dt_msk.strftime("%H:%M")
+                except Exception:
+                    day_header = "📅 Запланированные ролики"
+                    v["_time_str"] = "??:??"
+            else:
+                day_header = "📅 Без точного времени"
+                v["_time_str"] = "—"
 
-            text += (
-                f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] {dur}\n"
-                f"  ⏰ <b>Выход:</b> <code>{human_t}</code>\n"
-                f"  <i>{html.escape(cap)}</i>\n\n"
-            )
-            buttons.append([
-                InlineKeyboardButton(text=f"#{vid_id} 🚀 Опубликовать сейчас", callback_data=f"pubnow_{vid_id}"),
-                InlineKeyboardButton(text=f"#{vid_id} ❌ Отменить", callback_data=f"reject_{vid_id}"),
-            ])
+            if day_header not in groups:
+                groups[day_header] = []
+            groups[day_header].append(v)
+
+        total_count = len(rows)
+        text = f"📋 <b>Очередь к публикации в Instagram ({total_count} шт.):</b>\n\n"
+
+        for day_title, vids in groups.items():
+            text += f"<b>{day_title}</b> ({len(vids)} шт.):\n"
+            for v in vids:
+                vid_id = v["id"]
+                acc = v.get("account_name", "acc1")
+                t_str = v.get("_time_str", "")
+                cap = (v.get("caption") or "—")[:35].strip()
+                dur = f"({v.get('duration', 0):.0f}с)" if v.get("duration") else ""
+                text += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] ⏰ <b>{t_str}</b> (МСК) {dur}\n  <i>«{html.escape(cap)}»</i>\n"
+            text += "\n"
+
+        if len(text) > 3800:
+            text = text[:3700] + "\n\n<i>... часть очереди скрыта (используйте /queue)</i>"
+
+        buttons = []
+        # Instant publish for the earliest video
+        first_vid = dict(rows[0])
+        first_id = first_vid["id"]
+        buttons.append([
+            InlineKeyboardButton(text=f"🚀 Опубликовать #{first_id} прямо сейчас", callback_data=f"pubnow_{first_id}")
+        ])
+
+        # If few videos, show individual cancel buttons
+        if len(rows) <= 3:
+            for r in rows:
+                vid = dict(r)
+                buttons.append([
+                    InlineKeyboardButton(text=f"❌ Отменить #{vid['id']}", callback_data=f"reject_{vid['id']}")
+                ])
 
         buttons.append([
-            InlineKeyboardButton(text="📊 Назад к статусу", callback_data="refresh_status")
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="view_approved_queue"),
+            InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status"),
         ])
         kb = InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -645,6 +697,54 @@ async def cb_view_reviews(callback: types.CallbackQuery):
         await show_needs_review_list(callback)
     except Exception as e:
         logger.error(f"Error in cb_view_reviews: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data == "approve_all_pending")
+async def cb_approve_all_pending(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        cfg = load_config()
+        with get_db_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, account_name, caption FROM videos WHERE status = 'NEEDS_REVIEW' ORDER BY id ASC"
+            ).fetchall()
+
+        if not rows:
+            await callback.answer("На проверке нет роликов!")
+            return
+
+        await callback.answer(f"Планирую {len(rows)} роликов...")
+        from modules.collector import pick_next_account
+
+        approved_items = []
+        for r in rows:
+            v = dict(r)
+            vid_id = v["id"]
+            acc = v.get("account_name") or pick_next_account(cfg)
+            sched_time = schedule_video_time(acc, cfg)
+            update_video(vid_id, status="APPROVED", scheduled_at=sched_time)
+            human_t = format_scheduled_time_human(sched_time)
+            approved_items.append((vid_id, acc, human_t))
+
+        msg = f"✅ <b>Все ролики ({len(approved_items)} шт.) одобрены и поставлены в очередь!</b>\n\n"
+        msg += "📅 <b>Полный график выхода в Instagram (МСК):</b>\n"
+        for vid_id, acc, human_t in approved_items:
+            msg += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] ⏰ <b>{human_t}</b>\n"
+
+        if len(msg) > 3800:
+            msg = msg[:3700] + "\n\n<i>... и остальные ролики (см. раздел «📋 Очередь»)</i>"
+        msg += "\n💡 <i>Ролики распределены по дням с учётом суточных лимитов и правил безопасности Instagram.</i>"
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📋 Посмотреть очередь", callback_data="view_approved_queue")],
+                [InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status")],
+            ]
+        )
+        await callback.message.answer(msg, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in approve_all_pending: {e}", exc_info=True)
         await callback.answer(f"Ошибка: {e}")
 
 

@@ -309,20 +309,35 @@ def get_videos_by_status(status: str, account_name: Optional[str] = None, db_pat
 
 
 def get_due_approved_videos(account_name: str, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Retrieves APPROVED videos whose scheduled_at is <= now (UTC)."""
-    now = datetime.now(timezone.utc).isoformat()
+    """Retrieves APPROVED videos whose scheduled_at is <= now (UTC), using robust timezone-aware comparison."""
+    now_dt = datetime.now(timezone.utc)
     with get_db_connection(db_path) as conn:
         cur = conn.execute(
             """
             SELECT * FROM videos
             WHERE status = 'APPROVED'
               AND account_name = ?
-              AND (scheduled_at IS NULL OR scheduled_at <= ?)
             ORDER BY scheduled_at ASC, id ASC
             """,
-            (account_name, now),
+            (account_name,),
         )
-        return [dict(r) for r in cur.fetchall()]
+        results = []
+        for r in cur.fetchall():
+            row_dict = dict(r)
+            sched_str = row_dict.get("scheduled_at")
+            if not sched_str:
+                results.append(row_dict)
+                continue
+            try:
+                dt = datetime.fromisoformat(sched_str.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt <= now_dt:
+                    results.append(row_dict)
+            except Exception:
+                if sched_str <= now_dt.isoformat():
+                    results.append(row_dict)
+        return results
 
 
 def reject_all_pending(db_path: Optional[Path] = None) -> int:

@@ -13,6 +13,7 @@ from modules.config import load_config
 from modules.database import (
     get_account_state,
     get_daily_posted_count,
+    get_daily_scheduled_count,
     get_db_connection,
     get_due_approved_videos,
     init_account,
@@ -214,7 +215,8 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
     Computes scheduled_at ISO UTC time based on active hours (in MSK), posts_per_day,
     existing approved schedule for this account, and jitter.
     Guarantees natural, evenly spaced publications across active hours without collisions.
-    Follows Instagram/Meta anti-spam guidelines: no duplicate bursts, reasonable intervals.
+    Follows Instagram/Meta anti-spam guidelines: no duplicate bursts, reasonable intervals,
+    strict daily quota per calendar day (MSK).
     """
     if cfg is None:
         cfg = load_config()
@@ -230,7 +232,7 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
 
     # Calculate optimal interval between posts in minutes
     total_active_minutes = max(60, (end_h - start_h) * 60)
-    interval_minutes = max(10, total_active_minutes // posts_per_day)
+    interval_minutes = max(15, total_active_minutes // posts_per_day)
 
     now_msk = get_now_msk()
 
@@ -249,37 +251,24 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
         ).fetchone()
         if row and row["scheduled_at"]:
             try:
-                dt = datetime.datetime.fromisoformat(row["scheduled_at"])
+                dt = datetime.datetime.fromisoformat(row["scheduled_at"].replace("Z", "+00:00"))
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
                 latest_sched_dt_msk = dt.astimezone(MSK_TZ)
             except Exception:
                 latest_sched_dt_msk = None
 
-    # 2. Determine target scheduled time in MSK
+    # 2. Determine base candidate time in MSK
     if latest_sched_dt_msk and latest_sched_dt_msk > now_msk:
-        # Schedule after the last scheduled video
+        # Schedule after the last scheduled video with jitter
         max_j = min(jitter_min, max(3, interval_minutes // 4))
         jitter = random.randint(-max_j, max_j)
-        target_dt_msk = latest_sched_dt_msk + datetime.timedelta(minutes=interval_minutes + jitter)
+        candidate_dt_msk = latest_sched_dt_msk + datetime.timedelta(minutes=interval_minutes + jitter)
     else:
-        # No upcoming approved videos in queue. Check today's posts count in MSK.
-        today_msk_str = now_msk.strftime("%Y-%m-%d")
-        today_posted = get_daily_posted_count(account_name=account_name, target_date=today_msk_str)
-        if today_posted >= posts_per_day or now_msk.hour >= end_h:
-            # Daily quota reached or active window ended -> schedule for tomorrow at start_h
-            tomorrow = now_msk.date() + datetime.timedelta(days=1)
-            target_dt_msk = datetime.datetime(
-                year=tomorrow.year,
-                month=tomorrow.month,
-                day=tomorrow.day,
-                hour=start_h,
-                minute=random.randint(5, 25),
-                tzinfo=MSK_TZ,
-            )
-        elif now_msk.hour < start_h:
-            # Before active hours -> start today at start_h (e.g. 09:15 MSK)
-            target_dt_msk = datetime.datetime(
+        # No upcoming approved videos in queue
+        if now_msk.hour < start_h:
+            # Before active hours today -> start today at start_h (e.g. 09:15 MSK)
+            candidate_dt_msk = datetime.datetime(
                 year=now_msk.year,
                 month=now_msk.month,
                 day=now_msk.day,
@@ -287,32 +276,61 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
                 minute=random.randint(5, 25),
                 tzinfo=MSK_TZ,
             )
+        elif now_msk.hour >= end_h:
+            # After active hours today -> move to tomorrow at start_h
+            tomorrow = now_msk.date() + datetime.timedelta(days=1)
+            candidate_dt_msk = datetime.datetime(
+                year=tomorrow.year,
+                month=tomorrow.month,
+                day=tomorrow.day,
+                hour=start_h,
+                minute=random.randint(5, 25),
+                tzinfo=MSK_TZ,
+            )
         else:
-            # Active hours right now: schedule for now + interval or quick lead-in (10-25 min)
-            lead = max(10, min(interval_minutes, 30))
-            target_dt_msk = now_msk + datetime.timedelta(minutes=lead + random.randint(-3, 8))
+            # Active hours right now: schedule with a short lead (10-30 min)
+            lead = max(10, min(interval_minutes // 2, 30))
+            candidate_dt_msk = now_msk + datetime.timedelta(minutes=lead + random.randint(-2, 5))
 
-    # 3. Check if target_dt_msk is past end_h of that day
-    if target_dt_msk.hour >= end_h:
-        next_day = target_dt_msk.date() + datetime.timedelta(days=1)
-        target_dt_msk = datetime.datetime(
-            year=next_day.year,
-            month=next_day.month,
-            day=next_day.day,
-            hour=start_h,
-            minute=random.randint(5, 25),
-            tzinfo=MSK_TZ,
-        )
-    elif target_dt_msk.hour < start_h:
-        target_dt_msk = target_dt_msk.replace(hour=start_h, minute=random.randint(5, 25))
+    # 3. Strictly enforce daily capacity and active window (advance across days if day is full)
+    # Loop until we find a calendar day that has available capacity and time within [start_h, end_h)
+    max_days_forward = 45
+    days_checked = 0
 
-    # 4. Final safety guard: ensure target_dt_msk is at least 3 minutes in the future
-    if target_dt_msk <= now_msk:
-        target_dt_msk = now_msk + datetime.timedelta(minutes=5)
+    while days_checked < max_days_forward:
+        cand_date_str = candidate_dt_msk.strftime("%Y-%m-%d")
+        posted_count = get_daily_posted_count(account_name=account_name, target_date=cand_date_str)
+        scheduled_count = get_daily_scheduled_count(account_name=account_name, target_date=cand_date_str)
+        total_on_day = posted_count + scheduled_count
+
+        # If day is already full OR candidate time is at or beyond end_h:
+        if total_on_day >= posts_per_day or candidate_dt_msk.hour >= end_h:
+            next_day = candidate_dt_msk.date() + datetime.timedelta(days=1)
+            candidate_dt_msk = datetime.datetime(
+                year=next_day.year,
+                month=next_day.month,
+                day=next_day.day,
+                hour=start_h,
+                minute=random.randint(5, 25),
+                tzinfo=MSK_TZ,
+            )
+            days_checked += 1
+            continue
+
+        # If candidate time is earlier than start_h on this day:
+        if candidate_dt_msk.hour < start_h:
+            candidate_dt_msk = candidate_dt_msk.replace(hour=start_h, minute=random.randint(5, 25))
+
+        # Valid day and slot found
+        break
+
+    # 4. Final safety guard: ensure candidate_dt_msk is at least 3 minutes in the future
+    if candidate_dt_msk <= now_msk:
+        candidate_dt_msk = now_msk + datetime.timedelta(minutes=5)
 
     # 5. Convert to UTC ISO format for standard persistence and querying
-    target_dt_utc = target_dt_msk.astimezone(timezone.utc)
-    return target_dt_utc.isoformat()
+    candidate_dt_utc = candidate_dt_msk.astimezone(timezone.utc)
+    return candidate_dt_utc.isoformat()
 
 
 async def send_telegram_alert(message: str, parse_mode: Optional[str] = "HTML", is_alert: bool = False):
