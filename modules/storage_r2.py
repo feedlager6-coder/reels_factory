@@ -67,7 +67,11 @@ def upload_to_r2(local_path: Path, key: Optional[str] = None, content_type: Opti
     public_base = os.getenv("R2_PUBLIC_BASE_URL", "").rstrip("/")
 
     if not key:
-        key = f"reels/{uuid.uuid4().hex}_{local_path.name}"
+        import re
+        safe_name = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', local_path.name)
+        if not safe_name or safe_name.startswith('.'):
+            safe_name = f"media{local_path.suffix.lower() or '.bin'}"
+        key = f"reels/{uuid.uuid4().hex}_{safe_name}"
 
     if not content_type:
         ext = local_path.suffix.lower()

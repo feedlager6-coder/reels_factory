@@ -69,6 +69,9 @@ def publish_reel(
     }
     if cover_public_url:
         payload["cover_url"] = cover_public_url
+        print(f"   📦 [publish_reel] Creating Reel container with cover_url: {cover_public_url}")
+    else:
+        print(f"   📦 [publish_reel] Creating Reel container without custom cover")
 
     r1 = requests.post(
         f"{base_url}/{ig_user_id}/media",
@@ -556,7 +559,7 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
         with temp_public_video_url(rendered_path) as public_url:
             print(f"   Public Video URL: {public_url}")
             if effective_cover and effective_cover.exists():
-                print(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name}")
+                print(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name} ({effective_cover})")
                 with temp_public_cover_url(effective_cover) as public_cover_url:
                     print(f"   Public Cover URL: {public_cover_url}")
                     media_id = await asyncio.to_thread(
@@ -568,12 +571,14 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
                         cover_public_url=public_cover_url,
                     )
             else:
+                print(f"   ℹ️ [Publisher] No custom cover image found for Reel #{vid_id} (account: {account_name}). Publishing with first video frame.")
                 media_id = await asyncio.to_thread(
                     publish_reel,
                     ig_user_id=ig_user_id,
                     access_token=access_token,
                     video_public_url=public_url,
                     caption=caption,
+                    cover_public_url=None,
                 )
 
         now_str = datetime.datetime.now(timezone.utc).isoformat()

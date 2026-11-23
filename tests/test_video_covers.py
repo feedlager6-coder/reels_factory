@@ -170,6 +170,75 @@ class TestVideoCovers(unittest.TestCase):
         self.assertEqual(res_reset["status"], "ok")
         self.assertEqual(res_reset["default_cover"], "")
 
+    def test_auto_discovery_fallback_when_config_empty(self):
+        covers_dir = PROJECT_ROOT / "data" / "uploads" / "covers"
+        covers_dir.mkdir(parents=True, exist_ok=True)
+        test_file = covers_dir / "autodiscover_test_cover.jpg"
+        test_file.write_bytes(b"A" * 1024)
+
+        try:
+            eff = get_effective_cover_path(None, cfg={"default_cover": ""})
+            self.assertIsNotNone(eff)
+            self.assertTrue(eff.exists())
+            self.assertEqual(eff.name, "autodiscover_test_cover.jpg")
+        finally:
+            test_file.unlink(missing_ok=True)
+
+    def test_api_save_config_preserves_default_cover(self):
+        from modules.config import PROJECT_ROOT, get_config_path, load_config, save_config
+        from modules.studio_ui import api_save_config
+        import asyncio
+
+        cfg_path = get_config_path()
+        original_cfg = load_config(cfg_path)
+        root_cfg = PROJECT_ROOT / "config.yaml"
+        original_root_bytes = root_cfg.read_bytes() if root_cfg.exists() else None
+
+        try:
+            # Set a default_cover
+            seeded_cfg = dict(original_cfg)
+            seeded_cfg["default_cover"] = "data/uploads/covers/keeper.jpg"
+            save_config(seeded_cfg, cfg_path)
+
+            # Send empty default_cover from client
+            client_payload = {"accounts": {"acc1": {}}, "default_cover": ""}
+            asyncio.run(api_save_config(client_payload))
+
+            # Verify keeper.jpg was preserved
+            saved = load_config(cfg_path)
+            self.assertEqual(saved.get("default_cover"), "data/uploads/covers/keeper.jpg")
+        finally:
+            save_config(original_cfg, cfg_path)
+            if original_root_bytes is not None:
+                root_cfg.write_bytes(original_root_bytes)
+
+    def test_api_upload_cover_image_resizing_to_9_16(self):
+        import asyncio
+        from fastapi import UploadFile
+        from modules.studio_ui import api_upload_cover
+
+        # Create a horizontal 800x600 test image
+        test_img = Image.new("RGB", (800, 600), color=(255, 0, 0))
+        buf = io.BytesIO()
+        test_img.save(buf, format="JPEG")
+        buf.seek(0)
+
+        upload_file = UploadFile(filename="Тестовая Обложка 800x600.jpg", file=buf)
+        res = asyncio.run(api_upload_cover(upload_file, set_as_default=False))
+
+        self.assertEqual(res["status"], "ok")
+        saved_path = PROJECT_ROOT / res["rel_path"]
+        self.assertTrue(saved_path.exists())
+
+        try:
+            with Image.open(saved_path) as saved_img:
+                self.assertEqual(saved_img.size, (1080, 1920))
+                self.assertEqual(saved_img.format, "JPEG")
+        finally:
+            saved_path.unlink(missing_ok=True)
+            # Also clean backup in assets/covers
+            (PROJECT_ROOT / "assets" / "covers" / res["filename"]).unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

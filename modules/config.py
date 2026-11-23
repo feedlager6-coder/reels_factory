@@ -875,6 +875,8 @@ def get_effective_cover_path(
     1. Video-specific cover (from video_record["cover_path"])
     2. Account-specific cover (from cfg["accounts"][acc]["cover_path"])
     3. Global default cover (from cfg["default_cover"] or cfg["paths"]["default_cover"])
+    4. Auto-discovery fallback: if no cover is set in config, scans data/uploads/covers/
+       and assets/covers/ for the most recent valid cover image.
     Returns resolved Path if file exists on disk, otherwise None.
     """
     if cfg is None:
@@ -908,5 +910,35 @@ def get_effective_cover_path(
             p = PROJECT_ROOT / p
         if p.exists() and p.is_file():
             return p
+
+    # 4. Auto-discovery fallback: scan covers directories for most recent valid image
+    cover_dirs = [
+        PROJECT_ROOT / "data" / "uploads" / "covers",
+        PROJECT_ROOT / "assets" / "covers",
+    ]
+    found_covers = []
+    for cdir in cover_dirs:
+        if cdir.exists():
+            for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
+                for cp in cdir.glob(ext):
+                    if cp.is_file() and cp.stat().st_size > 500:
+                        found_covers.append(cp)
+
+    if found_covers:
+        # Sort by modification time DESC (newest first)
+        found_covers.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+        chosen = found_covers[0]
+        # Self-heal default_cover in active config if missing
+        try:
+            rel = str(chosen.relative_to(PROJECT_ROOT)).replace("\\", "/")
+            if not cfg.get("default_cover"):
+                cfg["default_cover"] = rel
+                if "paths" not in cfg:
+                    cfg["paths"] = {}
+                cfg["paths"]["default_cover"] = rel
+                save_config(cfg)
+        except Exception:
+            pass
+        return chosen
 
     return None

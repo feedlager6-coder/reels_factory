@@ -336,6 +336,16 @@ def api_get_config():
 @app.post("/api/config")
 async def api_save_config(config_data: Dict[str, Any]):
     try:
+        cur_cfg = load_config(get_config_path())
+        # Preserve default_cover and paths.default_cover if omitted or empty from frontend
+        if not config_data.get("default_cover") and cur_cfg.get("default_cover"):
+            config_data["default_cover"] = cur_cfg["default_cover"]
+        if "paths" in cur_cfg:
+            if "paths" not in config_data:
+                config_data["paths"] = cur_cfg["paths"]
+            elif not config_data["paths"].get("default_cover") and cur_cfg["paths"].get("default_cover"):
+                config_data["paths"]["default_cover"] = cur_cfg["paths"]["default_cover"]
+
         active_accs = list(config_data.get("accounts", {}).keys())
         save_config(config_data, get_config_path())
 
@@ -843,33 +853,82 @@ def api_preview_cover(filename: str):
 
 @app.post("/api/assets/covers/upload")
 async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = Query(True)):
-    """Uploads a cover image, automatically converts/optimizes to standard RGB JPEG for Meta Reels."""
+    """
+    Uploads a cover image, automatically corrects EXIF rotation,
+    crops/resizes to standard 9:16 vertical 1080x1920 JPEG for Meta Reels API,
+    and backs up to assets/covers.
+    """
     upload_dir = PROJECT_ROOT / "data" / "uploads" / "covers"
     upload_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir = PROJECT_ROOT / "assets" / "covers"
+    assets_dir.mkdir(parents=True, exist_ok=True)
 
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-    stem = Path(file.filename).stem
-    safe_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in stem)
-    target_filename = f"{safe_stem}.jpg"
+    import re, uuid
+    orig_stem = Path(file.filename or "cover").stem
+    safe_stem = re.sub(r'[^a-zA-Z0-9_\-]', '', orig_stem)[:20]
+    if not safe_stem:
+        safe_stem = "cover"
+    target_filename = f"{safe_stem}_{uuid.uuid4().hex[:8]}.jpg"
     target_path = upload_dir / target_filename
 
     try:
         import io
-        from PIL import Image
+        from PIL import Image, ImageOps
         img = Image.open(io.BytesIO(raw_bytes))
+
+        # 1. Correct EXIF orientation (crucial for smartphone portrait photos)
+        try:
+            img = ImageOps.exif_transpose(img)
+        except Exception:
+            pass
+
+        # 2. Convert to standard RGB (handle alpha, grayscale, palette, CMYK)
         if img.mode in ("RGBA", "LA", "P"):
             bg = Image.new("RGB", img.size, (0, 0, 0))
-            bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
+            if "A" in img.mode:
+                bg.paste(img, mask=img.split()[-1])
+            else:
+                bg.paste(img.convert("RGB"))
             img = bg
         elif img.mode != "RGB":
             img = img.convert("RGB")
-        img.save(target_path, "JPEG", quality=95, optimize=True)
-    except Exception:
+
+        # 3. Fit and center-crop to standard 9:16 vertical ratio (1080x1920)
+        target_w, target_h = 1080, 1920
+        target_ratio = target_w / target_h
+        current_ratio = img.width / img.height
+
+        if abs(current_ratio - target_ratio) > 0.01:
+            if current_ratio > target_ratio:
+                # Image is wider: center-crop sides
+                crop_w = int(img.height * target_ratio)
+                offset = (img.width - crop_w) // 2
+                img = img.crop((offset, 0, offset + crop_w, img.height))
+            else:
+                # Image is taller: center-crop top/bottom
+                crop_h = int(img.width / target_ratio)
+                offset = (img.height - crop_h) // 2
+                img = img.crop((0, offset, img.width, offset + crop_h))
+
+        # 4. Resize to exactly 1080x1920 using high-quality Lanczos interpolation
+        img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+        # 5. Save as optimized baseline JPEG
+        img.save(target_path, "JPEG", quality=92, optimize=True)
+    except Exception as e:
+        logger.warning(f"Error processing cover image with PIL: {e}. Writing raw bytes.")
         with open(target_path, "wb") as f:
             f.write(raw_bytes)
+
+    # 6. Also backup copy to assets/covers so the cover survives container redeployments
+    try:
+        shutil.copy2(target_path, assets_dir / target_filename)
+    except Exception:
+        pass
 
     rel_path = str(target_path.relative_to(PROJECT_ROOT)).replace("\\", "/")
 
@@ -886,6 +945,9 @@ async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = 
             try:
                 rcfg = load_config(root_cfg)
                 rcfg["default_cover"] = rel_path
+                if "paths" not in rcfg:
+                    rcfg["paths"] = {}
+                rcfg["paths"]["default_cover"] = rel_path
                 save_config(rcfg, root_cfg)
             except Exception:
                 pass
@@ -915,9 +977,14 @@ def api_set_default_cover(payload: SetDefaultCoverRequest):
         try:
             rcfg = load_config(root_cfg)
             rcfg["default_cover"] = cover_path
+            if "paths" not in rcfg:
+                rcfg["paths"] = {}
+            rcfg["paths"]["default_cover"] = cover_path
             save_config(rcfg, root_cfg)
         except Exception:
             pass
+
+    return {"status": "ok", "default_cover": cover_path}
 
     return {"status": "ok", "default_cover": cover_path}
 
@@ -3440,6 +3507,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </div>
         </div>
+
+        <!-- Available covers gallery -->
+        <div id="coversGalleryWrap" style="margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; display: none;">
+          <div style="font-size: 12px; font-weight: 600; color: var(--text-muted); margin-bottom: 8px;">
+            Доступные обложки на сервере (<span id="coversCountText">0</span>):
+          </div>
+          <div id="coversGalleryList" style="display: flex; gap: 12px; overflow-x: auto; padding-bottom: 8px;"></div>
+        </div>
       </div>
 
     </div>
@@ -3675,6 +3750,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const pathEl = document.getElementById("defaultCoverPathText");
         const btnDelete = document.getElementById("btnDeleteCover");
 
+        // Keep config in memory in sync so subsequent saves never wipe default_cover
+        if (typeof config !== "undefined" && config) {
+          config.default_cover = defCover;
+          if (!config.paths) config.paths = {};
+          config.paths.default_cover = defCover;
+        }
+
         if (defCover && data.default_cover_url) {
           if (imgEl) {
             imgEl.src = data.default_cover_url + "?t=" + Date.now();
@@ -3700,8 +3782,85 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (pathEl) pathEl.textContent = "";
           if (btnDelete) btnDelete.style.display = "none";
         }
+
+        // Render covers gallery list
+        const galleryWrap = document.getElementById("coversGalleryWrap");
+        const galleryList = document.getElementById("coversGalleryList");
+        const countText = document.getElementById("coversCountText");
+        const covers = data.covers || [];
+
+        if (countText) countText.textContent = covers.length;
+
+        if (galleryWrap && galleryList) {
+          if (covers.length > 0) {
+            galleryWrap.style.display = "block";
+            galleryList.innerHTML = covers.map(c => {
+              const isActive = (defCover === c.rel_path || defCover.endsWith(c.name));
+              return `
+                <div style="width: 100px; flex-shrink: 0; background: rgba(0,0,0,0.3); border-radius: 8px; border: 1px solid ${isActive ? 'var(--accent)' : 'var(--border)'}; padding: 6px; display: flex; flex-direction: column; align-items: center; gap: 4px; position: relative;">
+                  <img src="${c.url}?t=${Date.now()}" style="width: 100%; height: 130px; object-fit: cover; border-radius: 4px;">
+                  <div style="font-size: 10px; color: var(--text-muted); text-overflow: ellipsis; overflow: hidden; white-space: nowrap; width: 100%; text-align: center;" title="${c.name}">
+                    ${c.name}
+                  </div>
+                  <div style="font-size: 9px; color: var(--text-muted);">${c.size_kb} KB</div>
+                  ${isActive ? `
+                    <span style="font-size: 10px; color: var(--success); font-weight: 600; margin-top: 2px;">✅ Активна</span>
+                  ` : `
+                    <button type="button" class="btn-secondary" style="font-size: 10px; padding: 3px 8px; width: 100%; margin-top: 2px;" onclick="setDefaultCoverPath('${c.rel_path}')">
+                      Выбрать
+                    </button>
+                  `}
+                  <button type="button" class="btn-secondary" style="position: absolute; top: 4px; right: 4px; padding: 2px 4px; font-size: 9px; color: var(--danger); background: rgba(0,0,0,0.6);" title="Удалить файл" onclick="deleteCoverFile('${c.name}')">
+                    ✕
+                  </button>
+                </div>
+              `;
+            }).join("");
+          } else {
+            galleryWrap.style.display = "none";
+            galleryList.innerHTML = "";
+          }
+        }
       } catch (e) {
         console.error("Failed to load covers:", e);
+      }
+    }
+
+    async function setDefaultCoverPath(coverPath) {
+      try {
+        const res = await fetch("/api/settings/default-cover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cover_path: coverPath }),
+        });
+        const data = await res.json();
+        if (data.status === "ok") {
+          showToast("✅ Обложка активирована для всех видео!");
+          if (typeof config !== "undefined" && config) {
+            config.default_cover = coverPath;
+            if (!config.paths) config.paths = {};
+            config.paths.default_cover = coverPath;
+          }
+          await loadCoversUI();
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    async function deleteCoverFile(filename) {
+      if (!confirm(`Удалить файл обложки «${filename}»?`)) return;
+      try {
+        const res = await fetch(`/api/assets/covers/${encodeURIComponent(filename)}`, {
+          method: "DELETE",
+        });
+        const data = await res.json();
+        if (data.status === "ok") {
+          showToast("Файл обложки удалён");
+          await loadCoversUI();
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
       }
     }
 
@@ -3711,7 +3870,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const formData = new FormData();
       formData.append("file", file);
 
-      showToast("⏳ Загрузка и оптимизация обложки...");
+      showToast("⏳ Загрузка и оптимизация обложки (9:16 1080x1920)...");
       try {
         const res = await fetch("/api/assets/covers/upload?set_as_default=true", {
           method: "POST",
@@ -3719,8 +3878,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
         const data = await res.json();
         if (data.status === "ok") {
-          showToast(`✅ Обложка «${data.filename}» установлена для всех видео!`);
-          loadCoversUI();
+          showToast(`✅ Обложка установлена для всех видео!`);
+          if (typeof config !== "undefined" && config) {
+            config.default_cover = data.rel_path;
+            if (!config.paths) config.paths = {};
+            config.paths.default_cover = data.rel_path;
+          }
+          await loadCoversUI();
         } else {
           showToast("❌ Ошибка загрузки обложки");
         }
@@ -3742,7 +3906,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const data = await res.json();
         if (data.status === "ok") {
           showToast("Обложка по умолчанию отключена");
-          loadCoversUI();
+          if (typeof config !== "undefined" && config) {
+            config.default_cover = "";
+            if (config.paths) config.paths.default_cover = "";
+          }
+          await loadCoversUI();
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
