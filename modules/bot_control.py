@@ -22,6 +22,7 @@ from aiogram.types import (
 from modules.config import (
     PROJECT_ROOT,
     add_telegram_channel,
+    get_config_path,
     get_ffmpeg_bin,
     get_logger,
     get_telegram_channels,
@@ -47,7 +48,12 @@ from modules.database import (
     set_account_paused,
     update_video,
 )
-from modules.publisher import schedule_video_time, format_scheduled_time_human
+from modules.publisher import (
+    MSK_TZ,
+    format_scheduled_time_human,
+    get_now_msk,
+    schedule_video_time,
+)
 
 logger = get_logger("bot_control")
 dp = Dispatcher()
@@ -56,6 +62,8 @@ RAW_DIR = PROJECT_ROOT / "data" / "raw"
 # User interaction state buffers
 user_waiting_caption: Dict[int, int] = {}       # user_id -> video_id (editing specific Reel caption)
 user_waiting_base_caption: Dict[int, str] = {}  # user_id -> account_name (editing default caption)
+
+_bot_instance: Optional[Bot] = None
 
 
 def is_admin(user_id: int) -> bool:
@@ -72,10 +80,25 @@ def is_bot_configured() -> bool:
 
 
 def get_bot() -> Optional[Bot]:
+    """Returns singleton Bot instance to prevent connection leaks across tasks."""
+    global _bot_instance
     token = os.getenv("BOT_TOKEN", "").strip()
     if not token:
         return None
-    return Bot(token=token)
+    if _bot_instance is None:
+        _bot_instance = Bot(token=token)
+    return _bot_instance
+
+
+async def close_bot():
+    """Safely closes the bot aiohttp session."""
+    global _bot_instance
+    if _bot_instance is not None:
+        try:
+            await _bot_instance.session.close()
+        except Exception:
+            pass
+        _bot_instance = None
 
 
 def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
@@ -121,33 +144,52 @@ def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str
 
 
 def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
-    """Returns reply keyboard with main quick action buttons (collapsible and closeable by user in Telegram)."""
+    """Returns compact 2x2 reply keyboard (collapsible and closeable by user in Telegram)."""
     return ReplyKeyboardMarkup(
         keyboard=[
             [
                 KeyboardButton(text="📊 Статус"),
-                KeyboardButton(text="📋 На проверке"),
+                KeyboardButton(text="🎬 На проверке"),
             ],
             [
-                KeyboardButton(text="📋 Очередь"),
-                KeyboardButton(text="⚡ Автопилот"),
-            ],
-            [
-                KeyboardButton(text="📊 Отчёт дня"),
-                KeyboardButton(text="📢 Каналы"),
-            ],
-            [
-                KeyboardButton(text="⚙️ Постов в день"),
-                KeyboardButton(text="✏️ Базовое описание"),
-            ],
-            [
-                KeyboardButton(text="⏸️ Пауза / Пуск"),
-                KeyboardButton(text="❓ Меню команд"),
+                KeyboardButton(text="📅 Очередь"),
+                KeyboardButton(text="⚙️ Управление"),
             ],
         ],
         resize_keyboard=True,
         is_persistent=False,
     )
+
+
+def get_settings_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKeyboardMarkup]:
+    """Generates clean settings panel with 1-click toggles and management buttons."""
+    if cfg is None:
+        cfg = load_config()
+    autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
+    ap_btn_text = "⚡ Автопилот: ВКЛ ✅ (выключить)" if autopilot else "⚡ Автопилот: ВЫКЛ 🛡️ (включить)"
+
+    text = (
+        "⚙️ <b>Панель управления Reels Factory</b>\n\n"
+        "Здесь собраны все ключевые настройки системы:\n"
+        "• <b>Автопилот</b>: мгновенный постинг без ручной модерации.\n"
+        "• <b>Каналы</b>: управление донорами и парсингом кружков.\n"
+        "• <b>Параметры</b>: лимиты постов и подписи.\n"
+    )
+    buttons = [
+        [InlineKeyboardButton(text=ap_btn_text, callback_data="toggle_autopilot_quick")],
+        [InlineKeyboardButton(text="📢 Каналы-доноры (сбор кружков)", callback_data="menu_channels")],
+        [
+            InlineKeyboardButton(text="⚙️ Постов в день", callback_data="menu_posts"),
+            InlineKeyboardButton(text="✏️ Базовая подпись", callback_data="menu_base_caption"),
+        ],
+        [
+            InlineKeyboardButton(text="⏸️ Пауза аккаунтов", callback_data="menu_pause_resume"),
+            InlineKeyboardButton(text="⚠️ Ошибки", callback_data="view_failed_errors"),
+        ],
+        [InlineKeyboardButton(text="🧹 Очистить историю тестов", callback_data="clear_history")],
+        [InlineKeyboardButton(text="📊 Назад к статусу", callback_data="refresh_status")],
+    ]
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def get_daily_summary_text(cfg: Optional[Dict[str, Any]] = None) -> str:
@@ -634,6 +676,67 @@ async def cmd_start_help(message: types.Message):
     await message.answer(HELP_TEXT, reply_markup=get_main_reply_keyboard(), parse_mode="HTML")
 
 
+@dp.message(Command("settings"))
+@dp.message(F.text == "⚙️ Управление")
+@dp.callback_query(F.data == "open_settings")
+async def cmd_settings(target: types.Message | types.CallbackQuery):
+    user_id = target.from_user.id if target.from_user else 0
+    if not is_admin(user_id):
+        return
+    text, kb = get_settings_view()
+    if isinstance(target, types.CallbackQuery):
+        try:
+            await target.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "toggle_autopilot_quick")
+async def cb_toggle_autopilot_quick(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        cfg = load_config()
+        current = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
+        new_val = not current
+        cfg.setdefault("telegram", {})["autopilot"] = new_val
+        cfg["autopilot"] = new_val
+        save_config(cfg)
+        await callback.answer(f"Автопилот: {'ВКЛ ✅' if new_val else 'ВЫКЛ 🛡️'}")
+        text, kb = get_settings_view(cfg)
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error toggling autopilot quick: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data == "refresh_status")
+async def cb_refresh_status(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        msg, kb = get_status_view()
+        try:
+            await callback.message.edit_text(msg, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(msg, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"Error in refresh_status: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data == "noop")
+async def cb_noop(callback: types.CallbackQuery):
+    await callback.answer()
+
+
 # --- Handlers: Status & Reviews ---
 
 @dp.message(Command("status"))
@@ -679,6 +782,7 @@ async def cb_view_report(callback: types.CallbackQuery):
 @dp.message(Command("reviews"))
 @dp.message(Command("pending"))
 @dp.message(F.text == "📋 На проверке")
+@dp.message(F.text == "🎬 На проверке")
 async def cmd_reviews(message: types.Message):
     if not is_admin(message.from_user.id):
         return
@@ -763,6 +867,7 @@ async def cb_reject_all_pending(callback: types.CallbackQuery):
 
 @dp.message(Command("queue"))
 @dp.message(F.text == "📋 Очередь")
+@dp.message(F.text == "📅 Очередь")
 @dp.callback_query(F.data == "view_approved_queue")
 async def cmd_queue(target: types.Message | types.CallbackQuery):
     user_id = target.from_user.id if target.from_user else 0
@@ -939,9 +1044,9 @@ async def cb_set_ppd(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
     try:
-        parts = callback.data.split("_")
-        acc = parts[1]
-        new_val = int(parts[2])
+        payload = callback.data[4:]
+        acc, val_str = payload.rsplit("_", 1)
+        new_val = int(val_str)
         cfg = load_config()
         cfg.setdefault("accounts", {}).setdefault(acc, {})["posts_per_day"] = new_val
         save_config(cfg)
@@ -1337,7 +1442,7 @@ async def handle_forwarded_circle(message: types.Message):
         duration=float(dur),
     )
     await message.reply(
-        f"✅ Кружок <b>#{vid_id}</b> принят для профиля <code>{html.escape(account_name)}</code> ({dur}с). Отправлен в рендер!",
+        f"📥 Кружок <b>#{vid_id}</b> принят для <code>{html.escape(account_name)}</code> ({dur}с) — отправлен в рендер.",
         parse_mode="HTML",
     )
 
@@ -1386,7 +1491,7 @@ async def handle_forwarded_video(message: types.Message):
         duration=float(dur),
     )
     await message.reply(
-        f"✅ Видео <b>#{vid_id}</b> принято для профиля <code>{html.escape(account_name)}</code> ({dur}с). Отправлено в рендер!",
+        f"📥 Видео <b>#{vid_id}</b> принято для <code>{html.escape(account_name)}</code> ({dur}с) — отправлен в рендер.",
         parse_mode="HTML",
     )
 
@@ -1403,6 +1508,10 @@ async def cb_approve(callback: types.CallbackQuery):
         vid = get_video_by_id(vid_id)
         if not vid:
             await callback.answer("Ролик не найден.")
+            return
+
+        if vid.get("status") not in ("NEEDS_REVIEW", "NEW"):
+            await callback.answer("Ролик уже одобрен или опубликован!")
             return
 
         cfg = load_config()
@@ -1460,6 +1569,10 @@ async def cb_publish_now(callback: types.CallbackQuery):
             await callback.answer("Ролик не найден.")
             return
 
+        if vid.get("status") in ("PUBLISHING", "POSTED"):
+            await callback.answer("Ролик уже публикуется или опубликован!")
+            return
+
         now_past = (datetime.datetime.now(timezone.utc) - datetime.timedelta(seconds=5)).isoformat()
         update_video(vid_id, status="APPROVED", scheduled_at=now_past)
 
@@ -1487,14 +1600,47 @@ async def cb_reject(callback: types.CallbackQuery):
 
     try:
         vid_id = int(callback.data.split("_")[1])
+        vid = get_video_by_id(vid_id)
         update_video(vid_id, status="REJECTED")
 
-        old_caption = html.escape(callback.message.caption or "")
-        await callback.message.edit_caption(
-            caption=f"{old_caption}\n\n❌ <b>ОТКЛОНЕНО И УДАЛЕНО</b>",
-            parse_mode="HTML",
-        )
-        await callback.answer("Ролик отклонён.")
+        # Delete physical files to free disk space immediately
+        if vid:
+            for p_key in ("rendered_path", "raw_path"):
+                p_val = vid.get(p_key)
+                if p_val:
+                    try:
+                        p = Path(p_val)
+                        if p.exists():
+                            p.unlink(missing_ok=True)
+                        thumb = p.with_suffix(".thumb.jpg")
+                        if thumb.exists():
+                            thumb.unlink(missing_ok=True)
+                    except Exception as fe:
+                        logger.warning(f"Error removing file {p_val} on reject: {fe}")
+
+        if callback.message:
+            if callback.message.caption is not None:
+                old_caption = html.escape(callback.message.caption or "")
+                try:
+                    await callback.message.edit_caption(
+                        caption=f"{old_caption}\n\n❌ <b>ОТКЛОНЕНО И УДАЛЕНО</b>",
+                        reply_markup=None,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+            elif callback.message.text is not None:
+                old_text = html.escape(callback.message.text or "")
+                try:
+                    await callback.message.edit_text(
+                        text=f"{old_text}\n\n❌ <b>ОТКЛОНЕНО И УДАЛЕНО</b>",
+                        reply_markup=None,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+
+        await callback.answer("Ролик отклонён и удалён.")
     except Exception as e:
         logger.error(f"Error in cb_reject: {e}", exc_info=True)
         await callback.answer(f"Ошибка: {e}")
@@ -1680,10 +1826,7 @@ async def send_video_for_review(bot: Bot, video_record: dict):
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="✅ В очередь", callback_data=f"approve_{vid_id}"),
-                InlineKeyboardButton(text="✏️ Изменить описание", callback_data=f"edit_cap_{vid_id}"),
-            ],
-            [
-                InlineKeyboardButton(text="🔄 Перерендерить", callback_data=f"rerender_{vid_id}"),
+                InlineKeyboardButton(text="✏️ Подпись", callback_data=f"edit_cap_{vid_id}"),
                 InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
             ],
         ]
@@ -1757,4 +1900,7 @@ async def start_bot_polling():
         logger.warning(f"Failed deleting bot commands: {e}")
 
     logger.info("🤖 Telegram Bot Control started polling...")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await close_bot()

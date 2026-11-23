@@ -1,6 +1,7 @@
 import logging
 import os
 import shutil
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -90,17 +91,19 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                 pass
 
         # 3. Clean rendered reels safely:
-        # Never delete rendered files of active videos (APPROVED or NEEDS_REVIEW) waiting in queue!
+        # Never delete rendered files of active videos ('PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING'),
+        # the latest 3 test_reel_*.mp4 files, or any files younger than 10 minutes (600s)!
         active_rendered = set()
         active_raw = set()
         rendered_dir = resolved / "rendered"
+        now_ts = time.time()
         if rendered_dir.exists():
             try:
                 try:
                     from modules.database import get_db_connection
                     with get_db_connection() as conn:
                         rows = conn.execute(
-                            "SELECT rendered_path FROM videos WHERE status IN ('APPROVED', 'NEEDS_REVIEW') AND rendered_path IS NOT NULL"
+                            "SELECT rendered_path FROM videos WHERE status IN ('PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING') AND rendered_path IS NOT NULL"
                         ).fetchall()
                         for r in rows:
                             if r["rendered_path"]:
@@ -108,30 +111,48 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                 except Exception:
                     pass
 
+                # Protect last 3 test_reel_*.mp4 files from deletion
+                test_reels = sorted(
+                    [f for f in rendered_dir.glob("test_reel_*.mp4") if f.is_file()],
+                    key=lambda x: x.stat().st_mtime,
+                    reverse=True,
+                )
+                for tr in test_reels[:3]:
+                    active_rendered.add(tr.resolve())
+
                 for f in rendered_dir.glob("*.mp4"):
                     try:
                         resolved_f = f.resolve()
-                        if resolved_f not in active_rendered:
-                            sz = f.stat().st_size
-                            f.unlink()
-                            freed_bytes += sz
-                            cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+                        if resolved_f in active_rendered:
+                            continue
+                        # Protect any rendered file created or touched within the last 10 minutes
+                        if (now_ts - f.stat().st_mtime) < 600:
+                            continue
+
+                        sz = f.stat().st_size
+                        f.unlink()
+                        # Clean associated thumbnail if present
+                        thumb = f.with_suffix(".thumb.jpg")
+                        if thumb.exists():
+                            thumb.unlink(missing_ok=True)
+                        freed_bytes += sz
+                        cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
                     except Exception:
                         pass
             except Exception:
                 pass
 
         # 4. Clean raw queue files safely:
-        # Protect raw files that belong to unrendered 'NEW' videos
+        # Protect raw files belonging to unrendered or currently processing videos ('NEW', 'PROCESSING')
+        # and any raw files younger than 10 minutes
         raw_dir = resolved / "raw"
         if raw_dir.exists():
             try:
-                active_raw = set()
                 try:
                     from modules.database import get_db_connection
                     with get_db_connection() as conn:
                         rows = conn.execute(
-                            "SELECT raw_path FROM videos WHERE status = 'NEW' AND raw_path IS NOT NULL"
+                            "SELECT raw_path FROM videos WHERE status IN ('NEW', 'PROCESSING') AND raw_path IS NOT NULL"
                         ).fetchall()
                         for r in rows:
                             if r["raw_path"]:
@@ -142,11 +163,15 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                 for f in raw_dir.glob("*.mp4"):
                     try:
                         resolved_f = f.resolve()
-                        if resolved_f not in active_raw:
-                            sz = f.stat().st_size
-                            f.unlink()
-                            freed_bytes += sz
-                            cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+                        if resolved_f in active_raw:
+                            continue
+                        if (now_ts - f.stat().st_mtime) < 600:
+                            continue
+
+                        sz = f.stat().st_size
+                        f.unlink()
+                        freed_bytes += sz
+                        cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
                     except Exception:
                         pass
             except Exception:
@@ -164,7 +189,7 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                 pass
 
         # 6. Safety catch: remove large temporary files (> 25 MB) on volume
-        # NEVER delete active rendered videos, raw queue circles, databases, or user assets!
+        # NEVER delete active rendered videos, raw queue circles, databases, user assets, or fresh files (< 10 min)!
         try:
             protected_dirs = {"backgrounds", "music", "fonts", "covers", "assets", "uploads"}
             for f in resolved.rglob("*"):
@@ -172,6 +197,8 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                     res_path = f.resolve()
                     # Skip protected files
                     if res_path in active_rendered or res_path in active_raw:
+                        continue
+                    if (now_ts - f.stat().st_mtime) < 600:
                         continue
                     if f.suffix in (".db", ".db-wal", ".db-shm", ".yaml", ".yml", ".json"):
                         continue
@@ -245,8 +272,6 @@ def ensure_data_dirs():
     ]
     for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
-
-    cleanup_volume_storage()
 
 
 # Ensure directories exist on module import

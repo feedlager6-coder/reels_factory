@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+import asyncio
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -14,6 +15,7 @@ from modules.config import get_ffmpeg_bin, get_ffprobe_bin, get_logger
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 logger = get_logger("renderer")
+RENDER_LOCK = asyncio.Lock()
 
 
 def get_duration(file_path: Path) -> float:

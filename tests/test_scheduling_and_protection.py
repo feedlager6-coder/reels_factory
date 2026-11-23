@@ -1,5 +1,7 @@
 import unittest
 import datetime
+import os
+import time
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -83,7 +85,9 @@ class TestSchedulingAndProtection(unittest.TestCase):
                     cnt += 1
             return cnt
 
-        with patch("modules.publisher.get_db_connection") as mock_conn, \
+        mock_now = datetime.datetime(2026, 11, 23, 8, 30, tzinfo=MSK_TZ)
+        with patch("modules.publisher.get_now_msk", return_value=mock_now), \
+             patch("modules.publisher.get_db_connection") as mock_conn, \
              patch("modules.publisher.get_daily_posted_count", side_effect=mock_posted_count), \
              patch("modules.publisher.get_daily_scheduled_count", side_effect=mock_scheduled_count):
             
@@ -138,7 +142,8 @@ class TestSchedulingAndProtection(unittest.TestCase):
             self.assertNotIn(2, due_ids)
 
     def test_cleanup_volume_storage_protects_approved_files(self):
-        """Ensures that cleanup_volume_storage never deletes files belonging to APPROVED or NEEDS_REVIEW videos."""
+        """Ensures that cleanup_volume_storage never deletes files belonging to APPROVED or NEEDS_REVIEW videos,
+        and protects files created within the last 10 minutes."""
         test_dir = PROJECT_ROOT / "data" / "rendered"
         test_dir.mkdir(parents=True, exist_ok=True)
         dummy_approved = test_dir / "protected_approved_test.mp4"
@@ -146,6 +151,14 @@ class TestSchedulingAndProtection(unittest.TestCase):
 
         dummy_orphan = test_dir / "orphan_test_file.mp4"
         dummy_orphan.write_bytes(b"0" * 1024)
+
+        dummy_recent_orphan = test_dir / "recent_orphan_test.mp4"
+        dummy_recent_orphan.write_bytes(b"0" * 1024)
+
+        # Set old timestamps for dummy_approved and dummy_orphan (> 10 min old)
+        old_time = time.time() - 1200
+        os.utime(dummy_approved, (old_time, old_time))
+        os.utime(dummy_orphan, (old_time, old_time))
 
         try:
             with patch("modules.database.get_db_connection") as mock_conn:
@@ -157,13 +170,16 @@ class TestSchedulingAndProtection(unittest.TestCase):
                 mock_conn.return_value.__enter__.return_value = mock_db
 
                 res = cleanup_volume_storage()
-                # dummy_approved must STILL EXIST
+                # dummy_approved must STILL EXIST even if old
                 self.assertTrue(dummy_approved.exists(), "Approved video file was deleted by cleanup!")
-                # orphan file should be cleaned
-                self.assertFalse(dummy_orphan.exists(), "Orphan file was not cleaned!")
+                # recent orphan must STILL EXIST due to 10-minute safety window
+                self.assertTrue(dummy_recent_orphan.exists(), "Recent file (<10 min) was deleted by cleanup!")
+                # old orphan file should be cleaned
+                self.assertFalse(dummy_orphan.exists(), "Old orphan file was not cleaned!")
         finally:
             dummy_approved.unlink(missing_ok=True)
             dummy_orphan.unlink(missing_ok=True)
+            dummy_recent_orphan.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

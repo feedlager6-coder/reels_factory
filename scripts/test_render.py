@@ -6,7 +6,11 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from modules.config import load_config
+from modules.config import (
+    get_available_backgrounds,
+    get_available_music,
+    load_config,
+)
 from modules.renderer import crop_white_borders_if_needed, ensure_mask, render_reel
 from modules.reviewer import review_video
 from modules.studio_ui import cleanup_old_test_renders, get_test_circle_path
@@ -32,23 +36,10 @@ def run_test_render(account_name: str = "acc1"):
     # 2. Check and crop white borders if needed
     circle_path = crop_white_borders_if_needed(circle_path)
 
-    # 3. Background path (check data/uploads/ and assets/)
-    bg_candidates = []
-    bg_dirs = [
-        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account_name,
-        PROJECT_ROOT / acc_cfg.get("bg_dir", f"assets/backgrounds/{account_name}"),
-        PROJECT_ROOT / "assets" / "backgrounds" / account_name,
-    ]
-    for d in bg_dirs:
-        if d.exists():
-            bg_candidates.extend(list(d.glob("*.mov")) + list(d.glob("*.mp4")))
-
+    # 3. Background path via get_available_backgrounds (filters out hidden_assets)
+    bg_candidates = get_available_backgrounds(account_name, cfg)
     if not bg_candidates:
-        # Fallback to any background in assets/backgrounds
-        bg_candidates = list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mp4")) + list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mov"))
-
-    if not bg_candidates:
-        print(f"❌ No background video found in {[str(d) for d in bg_dirs]}")
+        print(f"❌ No background video found for account {account_name}")
         return None
 
     bg_path = bg_candidates[0]
@@ -79,25 +70,17 @@ def run_test_render(account_name: str = "acc1"):
 
     print(f"🎬 Using alpha banner: {banner_alpha}")
 
-    # 5. Music path (check data/uploads/music and assets/music)
+    # 5. Music path via get_available_music (filters out hidden_assets)
     music_vol = float(acc_cfg.get("music_volume", 0.25))
     music_path = None
 
     if music_vol > 0.0:
-        music_candidates = []
-        music_dirs = [
-            PROJECT_ROOT / "data" / "uploads" / "music",
-            PROJECT_ROOT / paths.get("music_dir", "assets/music"),
-            PROJECT_ROOT / "assets" / "music",
-        ]
-        for md in music_dirs:
-            if md.exists():
-                music_candidates.extend(list(md.glob("*.mp3")) + list(md.glob("*.wav")))
-
+        music_candidates = get_available_music(cfg)
         if music_candidates:
             music_path = music_candidates[0]
             print(f"🎵 Using music: {music_path} (volume={music_vol})")
         else:
+            print("ℹ️ No music tracks found, rendering without music.")
             print(f"⚠️ No music files found; proceeding with voice audio only.")
     else:
         print(f"🔇 Music disabled (volume={music_vol}); rendering voice audio only.")

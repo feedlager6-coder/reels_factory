@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import os
 import random
@@ -16,6 +17,7 @@ from modules.database import (
     get_daily_scheduled_count,
     get_db_connection,
     get_due_approved_videos,
+    get_video_by_id,
     init_account,
     set_account_paused,
     update_account_state,
@@ -347,7 +349,7 @@ async def send_telegram_alert(message: str, parse_mode: Optional[str] = "HTML", 
 
     try:
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        requests.post(url, json=payload, timeout=10)
+        await asyncio.to_thread(requests.post, url, json=payload, timeout=10)
     except Exception as e:
         print(f"Failed sending alert: {e}")
 
@@ -414,11 +416,21 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
     """
     Publishes a single due video:
     Uploads to R2 / Direct server -> Instagram API -> Deletes temporary media.
+    Guarantees atomic duplicate protection and non-blocking background thread execution.
     """
     vid_id = video_record["id"]
     account_name = video_record.get("account_name", "acc1")
     rendered_path_str = video_record.get("rendered_path")
     caption = video_record.get("caption", "")
+
+    # Atomic protection against double publication / race conditions
+    cur_rec = get_video_by_id(vid_id)
+    if not cur_rec or cur_rec.get("status") in ("PUBLISHING", "POSTED"):
+        print(f"⚠️ Video #{vid_id} is already in state '{cur_rec.get('status') if cur_rec else 'None'}'. Skipping.")
+        return False
+
+    # Immediately lock video in PUBLISHING state
+    update_video(vid_id, status="PUBLISHING")
 
     if not rendered_path_str or not Path(rendered_path_str).exists():
         update_video(vid_id, status="FAILED", error_msg="Rendered file does not exist")
@@ -430,6 +442,8 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
     acc_state = get_account_state(account_name)
     if acc_state and acc_state.get("is_paused"):
         print(f"⏸️ Account {account_name} is paused. Skipping video ID {vid_id}")
+        # Return to APPROVED so it can be published after unpausing
+        update_video(vid_id, status="APPROVED")
         return False
 
     # Get credentials for this account
@@ -446,10 +460,12 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
 
     if not (ig_user_id and access_token):
         print(f"⚠️ Instagram credentials for {account_name} not configured in .env (IG_{account_name.upper()}_USER_ID/ACCESS_TOKEN)")
+        update_video(vid_id, status="APPROVED", error_msg=f"Instagram credentials missing for {account_name}")
         return False
 
     if not is_r2_configured() and not os.getenv("PUBLIC_BASE_URL", "").strip():
         print(f"⚠️ Neither Cloudflare R2 nor PUBLIC_BASE_URL configured, cannot publish video ID {vid_id}")
+        update_video(vid_id, status="APPROVED", error_msg="Public media serving not configured")
         return False
 
     # Check if a custom cover is available (video-specific -> account-specific -> global default)
@@ -466,7 +482,8 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
                 print(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name}")
                 with temp_public_cover_url(effective_cover) as public_cover_url:
                     print(f"   Public Cover URL: {public_cover_url}")
-                    media_id = publish_reel(
+                    media_id = await asyncio.to_thread(
+                        publish_reel,
                         ig_user_id=ig_user_id,
                         access_token=access_token,
                         video_public_url=public_url,
@@ -474,7 +491,8 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
                         cover_public_url=public_cover_url,
                     )
             else:
-                media_id = publish_reel(
+                media_id = await asyncio.to_thread(
+                    publish_reel,
                     ig_user_id=ig_user_id,
                     access_token=access_token,
                     video_public_url=public_url,
@@ -486,8 +504,9 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
         update_account_state(account_name, last_post_at=now_str)
         print(f"🎉 Successfully published Reel! IG Media ID: {media_id}")
 
-        # Immediately delete rendered_path to save 500 MB Volume space
+        # Immediately delete rendered_path and thumbnail to save 500 MB Volume space
         rendered_path.unlink(missing_ok=True)
+        rendered_path.with_suffix(".thumb.jpg").unlink(missing_ok=True)
 
         # Notify admin of publication progress and daily quota
         try:
@@ -525,6 +544,7 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
         print(f"❌ [Publisher] Unexpected error: {err_msg}")
         update_video(vid_id, status="FAILED", error_msg=err_msg)
         rendered_path.unlink(missing_ok=True)
+        rendered_path.with_suffix(".thumb.jpg").unlink(missing_ok=True)
         return False
 
 

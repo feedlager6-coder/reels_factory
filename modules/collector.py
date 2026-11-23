@@ -21,6 +21,7 @@ from modules.database import (
     add_video,
     count_active_queue,
     exists_source_key,
+    get_account_state,
     get_channel_cursor,
     init_db,
     update_channel_cursor,
@@ -43,13 +44,50 @@ HEADERS = {
 _rr_index = 0
 
 
+def is_account_configured(account_name: str, cfg: Dict[str, Any]) -> bool:
+    """Checks whether the account is not paused and has valid Instagram credentials."""
+    acc_state = get_account_state(account_name)
+    if acc_state and acc_state.get("is_paused"):
+        return False
+
+    sanitized = account_name.upper().replace(".", "_").replace("-", "_")
+    acc_dict = cfg.get("accounts", {}).get(account_name, {})
+
+    ig_user_id = (
+        os.getenv(f"IG_{account_name.upper()}_USER_ID")
+        or os.getenv(f"IG_{sanitized}_USER_ID")
+        or str(acc_dict.get("instagram_account_id", "")).strip()
+        or str(acc_dict.get("ig_user_id", "")).strip()
+        or (str(acc_dict.get("credentials", {}).get("ig_user_id", "")).strip() if isinstance(acc_dict.get("credentials"), dict) else "")
+        or (os.getenv("IG_USER_ID", "").strip() if len(cfg.get("accounts", {})) == 1 else "")
+    )
+    access_token = (
+        (acc_state.get("access_token") if acc_state else "")
+        or os.getenv(f"IG_{account_name.upper()}_ACCESS_TOKEN")
+        or os.getenv(f"IG_{sanitized}_ACCESS_TOKEN")
+        or str(acc_dict.get("access_token", "")).strip()
+        or (str(acc_dict.get("credentials", {}).get("access_token", "")).strip() if isinstance(acc_dict.get("credentials"), dict) else "")
+        or (os.getenv("IG_ACCESS_TOKEN", "").strip() if len(cfg.get("accounts", {})) == 1 else "")
+    )
+    return bool(ig_user_id and access_token)
+
+
 def pick_next_account(cfg: Optional[Dict[str, Any]] = None) -> str:
-    """Returns next account name in round-robin order."""
+    """
+    Returns next ready account name in round-robin order.
+    Strictly filters out accounts that are paused or missing Instagram credentials.
+    If no accounts are ready yet, falls back to the primary account.
+    """
     global _rr_index
     if cfg is None:
         cfg = load_config()
-    accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
-    acc = accounts[_rr_index % len(accounts)]
+    all_accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
+
+    # Filter only accounts that are configured with credentials and not on pause
+    ready_accounts = [acc for acc in all_accounts if is_account_configured(acc, cfg)]
+
+    target_pool = ready_accounts if ready_accounts else all_accounts
+    acc = target_pool[_rr_index % len(target_pool)]
     _rr_index += 1
     return acc
 
@@ -385,6 +423,11 @@ def scan_input_local() -> int:
     count = 0
     for ext in ("*.mp4", "*.mov"):
         for filepath in INPUT_LOCAL_DIR.glob(ext):
+            fname = filepath.name.lower()
+            # Do NOT send test_circle.mp4 or test_* files to the real Instagram queue
+            if fname == "test_circle.mp4" or fname.startswith("test_"):
+                continue
+
             try:
                 # Compute hash for unique key
                 with open(filepath, "rb") as f:

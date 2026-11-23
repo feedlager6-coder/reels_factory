@@ -168,26 +168,19 @@ class BasicAuthMiddleware(BaseHTTPMiddleware):
     Open without password: /health and /public_media/* (needed by Instagram API).
     """
     async def dispatch(self, request: Request, call_next):
+        # Allow OPTIONS for CORS preflights
         if request.method == "OPTIONS":
-            return await call_next(request)
-
-        path = request.url.path
-        user_agent = request.headers.get("user-agent", "")
-
-        # Allow open access to healthcheck and public media (GET, HEAD, etc. without auth for Meta crawler)
-        if (
-            path in ("/health", "/ping")
-            or path.startswith("/public_media/")
-            or "HealthCheck" in user_agent
-            or "Railway" in user_agent
-            or "facebookexternalhit" in user_agent
-            or "Meta" in user_agent
-        ):
             return await call_next(request)
 
         # Allow HEAD requests without auth (used by load balancers and Railway health checks)
         if request.method == "HEAD":
             return Response(status_code=200)
+
+        path = request.url.path
+
+        # Allow open access strictly to healthcheck and public media for Meta crawler
+        if path in ("/health", "/ping") or path.startswith("/public_media/"):
+            return await call_next(request)
 
         expected_user = os.getenv("STUDIO_USER", "admin").strip()
         expected_pass = os.getenv("STUDIO_PASSWORD", "changeme").strip()
@@ -244,7 +237,8 @@ CACHE_DIR = PROJECT_ROOT / "data" / "studio_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
+@app.api_route("/ping", methods=["GET", "HEAD"])
 def health_check():
     """Healthcheck endpoint for Railway / Docker container checks."""
     return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
@@ -620,12 +614,9 @@ def api_collector_scan():
 
 @app.post("/api/collector/backfill")
 async def api_collector_backfill(limit: int = Query(10)):
-    """Triggers background backfill from Telethon channels."""
-    from modules.collector import is_telethon_configured, run_backfill
-    if not is_telethon_configured():
-        return {"status": "error", "message": "Telethon не настроен в .env (нужны TELEGRAM_API_ID и TELEGRAM_API_HASH)"}
-
-    asyncio.create_task(run_backfill(limit=limit))
+    """Triggers background backfill from Telegram channels."""
+    from modules.collector import run_backfill
+    asyncio.create_task(asyncio.to_thread(run_backfill, limit=limit))
     return {"status": "ok", "message": f"Запущен сбор {limit} кружков из каналов в фоновом режиме"}
 
 
@@ -1326,10 +1317,11 @@ def api_get_rendered_video(filename: str, download: int = Query(0)):
 async def api_render_preview(account: str = Query("acc1")):
     """Executes a real test render with the current configuration of the account profile."""
     from scripts.test_render import run_test_render
+    from modules.renderer import RENDER_LOCK
     try:
         cleanup_old_test_renders(PROJECT_ROOT / "data" / "rendered", keep_count=3)
-        loop = asyncio.get_event_loop()
-        rendered_path = await loop.run_in_executor(None, run_test_render, account)
+        async with RENDER_LOCK:
+            rendered_path = await asyncio.to_thread(run_test_render, account)
         if not rendered_path or not rendered_path.exists():
             raise HTTPException(status_code=500, detail="Render produced no output file")
 
@@ -1761,6 +1753,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .btn-secondary:hover {
       background: rgba(255, 255, 255, 0.14);
     }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: var(--radius-sm);
+      padding: 8px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.2s ease;
+    }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      box-shadow: 0 0 12px var(--accent-glow);
+      transform: translateY(-1px);
+    }
+    .btn-primary:active {
+      transform: translateY(0);
+    }
+    .grid-2col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
     .btn-render-action {
       background: linear-gradient(135deg, #0A84FF 0%, #0066CC 100%);
       color: #FFF;
@@ -2035,6 +2054,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .bg-thumb-del {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: rgba(255, 69, 58, 0.85);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      font-weight: bold;
+      border: none;
+      cursor: pointer;
+      opacity: 0;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 5;
+    }
+    .bg-thumb:hover .bg-thumb-del {
+      opacity: 1;
+    }
+    .bg-thumb-del:hover {
+      transform: scale(1.15);
+      background: #ff453a;
     }
 
     .dropzone {
@@ -2458,6 +2504,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         padding: 20px 14px;
         gap: 18px;
         overflow-y: visible;
+      }
+
+      .grid-2col {
+        grid-template-columns: 1fr;
+      }
+
+      #defaultCoverPreviewWrap {
+        flex-direction: column !important;
       }
 
       .section-card {
@@ -2974,10 +3028,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="form-row">
             <div>
               <div class="form-label">Громкость музыки</div>
-              <div class="form-desc">Фоновый уровень трека (0.05 – 0.60)</div>
+              <div class="form-desc">Фоновый уровень трека (0.00 – 0.60, 0 = без музыки)</div>
             </div>
             <div class="control-wrap">
-              <input type="range" id="music_volume" min="0.05" max="0.6" step="0.01" oninput="updateParam('music_volume', this.value);">
+              <input type="range" id="music_volume" min="0" max="0.6" step="0.01" oninput="updateParam('music_volume', this.value);">
               <span class="value-pill" id="val_music_volume">0.25</span>
             </div>
           </div>
@@ -3036,6 +3090,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <input type="checkbox" id="trim_start_silence" onchange="updateParam('trim_start_silence', this.checked);">
               <span class="slider"></span>
             </label>
+          </div>
+
+          <div style="margin-top: 14px; margin-bottom: 8px;">
+            <div class="form-label" style="margin-bottom: 6px;">Фоновые музыкальные треки:</div>
+            <div id="musicList" style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px;"></div>
+            <div class="dropzone" onclick="document.getElementById('musicUploadInput').click()">
+              <input type="file" id="musicUploadInput" accept="audio/*,.mp3,.m4a,.wav" style="display: none;" onchange="uploadMusic(this)">
+              🎵 Нажмите или перетащите MP3-трек для добавления музыки
+            </div>
           </div>
         </div>
 
@@ -3495,6 +3558,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderAccountTabs();
       loadAccount(currentAccount);
       loadBackgrounds();
+      loadMusic();
       startPolling();
     }
 
@@ -4035,6 +4099,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             thumb.innerHTML = `
               <img src="${bg.url}" alt="${bg.name}">
               <div class="bg-thumb-label">${bg.name}</div>
+              <button class="bg-thumb-del" title="Удалить фон" onclick="event.stopPropagation(); deleteBackground('${bg.name}')">✕</button>
             `;
             thumb.onclick = () => {
               document.querySelectorAll(".bg-thumb").forEach(t => t.classList.remove("active"));
@@ -4049,6 +4114,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       } catch (e) {
         console.error("Failed to load backgrounds:", e);
+      }
+    }
+
+    async function deleteBackground(filename) {
+      if (!confirm(`Удалить фон "${filename}"?`)) return;
+      try {
+        const res = await fetch(`/api/assets/backgrounds/${currentAccount}/${filename}`, { method: "DELETE" });
+        if (res.ok) {
+          showToast(`Фон ${filename} удалён`);
+          loadBackgrounds();
+        } else {
+          showToast("Ошибка удаления фона");
+        }
+      } catch (e) {
+        showToast("Ошибка соединения");
       }
     }
 
@@ -4072,6 +4152,79 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
+      } finally {
+        input.value = "";
+      }
+    }
+
+    // --- Music Management ---
+    async function loadMusic() {
+      try {
+        const res = await fetch("/api/assets/music");
+        const data = await res.json();
+        const list = document.getElementById("musicList");
+        if (!list) return;
+        list.innerHTML = "";
+
+        if (data.tracks && data.tracks.length > 0) {
+          data.tracks.forEach((t) => {
+            const item = document.createElement("div");
+            item.style.cssText = "display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.05); padding: 8px 12px; border-radius: 10px; gap: 10px;";
+            item.innerHTML = `
+              <div style="display: flex; flex-direction: column; overflow: hidden; flex: 1;">
+                <span style="font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${t.name}</span>
+                <span style="font-size: 11px; color: var(--text-muted);">${t.size_mb} MB</span>
+              </div>
+              <audio controls src="${t.url}" preload="none" style="height: 32px; max-width: 180px;"></audio>
+              <button class="btn btn-secondary" style="color: var(--danger); padding: 4px 8px; font-size: 11px;" onclick="deleteMusic('${t.name}')" title="Удалить трек">🗑️</button>
+            `;
+            list.appendChild(item);
+          });
+        } else {
+          list.innerHTML = '<div style="font-size: 12px; color: var(--text-muted); padding: 4px 0;">Нет загруженных музыкальных треков (папка assets/music)</div>';
+        }
+      } catch (e) {
+        console.error("Failed to load music:", e);
+      }
+    }
+
+    async function uploadMusic(input) {
+      if (!input.files || input.files.length === 0) return;
+      const file = input.files[0];
+      const formData = new FormData();
+      formData.append("file", file);
+
+      showToast(`Загрузка музыки ${file.name}...`);
+      try {
+        const res = await fetch("/api/assets/music/upload", {
+          method: "POST",
+          body: formData,
+        });
+        if (res.ok) {
+          showToast("Музыка успешно загружена!");
+          loadMusic();
+        } else {
+          showToast("Ошибка загрузки музыки");
+        }
+      } catch (e) {
+        showToast("Ошибка соединения");
+      } finally {
+        input.value = "";
+      }
+    }
+
+    async function deleteMusic(filename) {
+      if (!confirm(`Удалить аудио-трек "${filename}"?`)) return;
+      try {
+        const res = await fetch(`/api/assets/music/${filename}`, { method: "DELETE" });
+        if (res.ok) {
+          showToast(`Трек ${filename} удалён`);
+          loadMusic();
+        } else {
+          showToast("Ошибка удаления трека");
+        }
+      } catch (e) {
+        showToast("Ошибка соединения");
       }
     }
 

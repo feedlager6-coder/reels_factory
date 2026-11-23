@@ -143,12 +143,12 @@ def exists_source_key(source_key: str, db_path: Optional[Path] = None) -> bool:
 
 
 def count_active_queue(db_path: Optional[Path] = None) -> int:
-    """Returns count of active videos in queue ('NEW', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED')."""
+    """Returns count of active videos in queue ('NEW', 'PROCESSING', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')."""
     with get_db_connection(db_path) as conn:
         row = conn.execute(
             """
             SELECT COUNT(*) as cnt FROM videos
-            WHERE status IN ('NEW', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED')
+            WHERE status IN ('NEW', 'PROCESSING', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')
             """
         ).fetchone()
         return int(row["cnt"]) if row else 0
@@ -422,39 +422,103 @@ def set_account_paused(account_name: str, is_paused: bool, reason: Optional[str]
 
 
 def get_daily_posted_count(account_name: Optional[str] = None, target_date: Optional[str] = None, db_path: Optional[Path] = None) -> int:
-    """Returns number of videos posted on the given date (default: today MSK YYYY-MM-DD)."""
+    """Returns number of videos posted on the given date (default: today MSK YYYY-MM-DD), converting UTC timestamps to MSK."""
     if target_date is None:
         target_date = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
     with get_db_connection(db_path) as conn:
         if account_name:
-            row = conn.execute(
-                "SELECT COUNT(*) as cnt FROM videos WHERE status = 'POSTED' AND substr(updated_at, 1, 10) = ? AND account_name = ?",
-                (target_date, account_name),
-            ).fetchone()
+            cur = conn.execute(
+                "SELECT updated_at FROM videos WHERE status = 'POSTED' AND account_name = ?",
+                (account_name,),
+            )
         else:
-            row = conn.execute(
-                "SELECT COUNT(*) as cnt FROM videos WHERE status = 'POSTED' AND substr(updated_at, 1, 10) = ?",
-                (target_date,),
-            ).fetchone()
-        return int(row["cnt"]) if row else 0
+            cur = conn.execute(
+                "SELECT updated_at FROM videos WHERE status = 'POSTED'"
+            )
+        cnt = 0
+        for r in cur.fetchall():
+            ts_str = r["updated_at"]
+            if not ts_str:
+                continue
+            try:
+                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt.astimezone(MSK_TZ).strftime("%Y-%m-%d") == target_date:
+                    cnt += 1
+            except Exception:
+                if str(ts_str)[:10] == target_date:
+                    cnt += 1
+        return cnt
 
 
 def get_daily_scheduled_count(account_name: Optional[str] = None, target_date: Optional[str] = None, db_path: Optional[Path] = None) -> int:
-    """Returns number of APPROVED videos scheduled for the given date (default: today MSK YYYY-MM-DD)."""
+    """Returns number of APPROVED videos scheduled for the given date (default: today MSK YYYY-MM-DD), converting UTC timestamps to MSK."""
     if target_date is None:
         target_date = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
     with get_db_connection(db_path) as conn:
         if account_name:
-            row = conn.execute(
-                "SELECT COUNT(*) as cnt FROM videos WHERE status = 'APPROVED' AND substr(scheduled_at, 1, 10) = ? AND account_name = ?",
-                (target_date, account_name),
-            ).fetchone()
+            cur = conn.execute(
+                "SELECT scheduled_at FROM videos WHERE status = 'APPROVED' AND scheduled_at IS NOT NULL AND account_name = ?",
+                (account_name,),
+            )
         else:
-            row = conn.execute(
-                "SELECT COUNT(*) as cnt FROM videos WHERE status = 'APPROVED' AND substr(scheduled_at, 1, 10) = ?",
-                (target_date,),
-            ).fetchone()
-        return int(row["cnt"]) if row else 0
+            cur = conn.execute(
+                "SELECT scheduled_at FROM videos WHERE status = 'APPROVED' AND scheduled_at IS NOT NULL"
+            )
+        cnt = 0
+        for r in cur.fetchall():
+            ts_str = r["scheduled_at"]
+            if not ts_str:
+                continue
+            try:
+                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt.astimezone(MSK_TZ).strftime("%Y-%m-%d") == target_date:
+                    cnt += 1
+            except Exception:
+                if str(ts_str)[:10] == target_date:
+                    cnt += 1
+        return cnt
+
+
+def recover_stuck_videos(db_path: Optional[Path] = None) -> Dict[str, int]:
+    """
+    Recovers videos stuck in intermediate states due to crashes or container restarts:
+    - PROCESSING -> NEW (if raw_path exists, otherwise FAILED)
+    - PUBLISHING -> APPROVED (so they can be safely retried)
+    """
+    recovered_proc = 0
+    failed_proc = 0
+    recovered_pub = 0
+
+    with get_db_connection(db_path) as conn:
+        proc_rows = conn.execute("SELECT id, raw_path FROM videos WHERE status = 'PROCESSING'").fetchall()
+        for r in proc_rows:
+            vid_id = r["id"]
+            raw_path = r["raw_path"]
+            if raw_path and Path(raw_path).exists():
+                conn.execute("UPDATE videos SET status = 'NEW', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (vid_id,))
+                recovered_proc += 1
+            else:
+                conn.execute(
+                    "UPDATE videos SET status = 'FAILED', error_msg = 'Raw input file missing after restart', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (vid_id,)
+                )
+                failed_proc += 1
+
+        pub_cur = conn.execute(
+            "UPDATE videos SET status = 'APPROVED', updated_at = CURRENT_TIMESTAMP WHERE status = 'PUBLISHING'"
+        )
+        recovered_pub = pub_cur.rowcount
+        conn.commit()
+
+    return {
+        "recovered_processing": recovered_proc,
+        "failed_processing": failed_proc,
+        "recovered_publishing": recovered_pub,
+    }
 
 
 def delete_account(account_name: str, db_path: Optional[Path] = None) -> bool:
