@@ -155,6 +155,140 @@ class TestAuditFixes(unittest.TestCase):
             self.assertIs(bot1, bot2)
             bc._bot_instance = None
 
+    def test_seen_sources_persists_across_clear_history(self):
+        import gc
+        import tempfile
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+        try:
+            from modules.database import init_db, get_db_connection, add_video, clear_history, exists_source_key
+            init_db(temp_db)
+
+            # Verify journal mode is delete
+            with get_db_connection(temp_db) as conn:
+                mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+                self.assertEqual(mode.lower(), "delete")
+
+            # Add a video with a unique source_key
+            vid_id = add_video("test_source_unique_123", raw_path="test.mp4", db_path=temp_db)
+            self.assertIsNotNone(vid_id)
+            self.assertTrue(exists_source_key("test_source_unique_123", db_path=temp_db))
+
+            # Mark as REJECTED so clear_history can remove it from videos table
+            with get_db_connection(temp_db) as conn:
+                conn.execute("UPDATE videos SET status = 'REJECTED' WHERE id = ?", (vid_id,))
+                conn.commit()
+
+            # Clear history
+            res = clear_history(db_path=temp_db)
+            self.assertEqual(res.get("REJECTED", 0), 1)
+
+            # Video row is gone from videos
+            with get_db_connection(temp_db) as conn:
+                row = conn.execute("SELECT * FROM videos WHERE id = ?", (vid_id,)).fetchone()
+                self.assertIsNone(row)
+
+            # BUT exists_source_key MUST still return True because of seen_sources!
+            self.assertTrue(exists_source_key("test_source_unique_123", db_path=temp_db))
+        finally:
+            gc.collect()
+            try:
+                temp_db.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def test_renderer_bitrate_and_crf_settings(self):
+        from modules.renderer import render_reel
+        with patch("subprocess.run") as mock_run, \
+             patch("modules.renderer.get_duration", return_value=10.0), \
+             patch("modules.renderer.has_audio_stream", return_value=True), \
+             patch("modules.renderer.measure_audio_loudness", return_value={"mean_volume": -20.0, "max_volume": -1.0}), \
+             patch("pathlib.Path.exists", return_value=True):
+
+            mock_proc = MagicMock()
+            mock_proc.returncode = 0
+            mock_proc.stdout = ""
+            mock_proc.stderr = ""
+            mock_run.return_value = mock_proc
+
+            dummy_circle = Path("dummy_circle.mp4")
+            dummy_bg = Path("dummy_bg.mp4")
+            dummy_banner = Path("dummy_banner.mov")
+            dummy_out = Path("dummy_out.mp4")
+
+            render_reel(
+                circle_path=dummy_circle,
+                bg_path=dummy_bg,
+                banner_alpha_path=dummy_banner,
+                output_path=dummy_out,
+            )
+
+            self.assertTrue(mock_run.called)
+            cmd = mock_run.call_args[0][0]
+            cmd_str = " ".join(str(c) for c in cmd)
+
+            self.assertIn("-crf 25", cmd_str)
+            self.assertIn("-maxrate 4000k", cmd_str)
+            self.assertIn("-bufsize 8000k", cmd_str)
+            self.assertIn("-preset ultrafast", cmd_str)
+            self.assertIn("-threads 1", cmd_str)
+
+    def test_volume_breakdown_and_disk_view(self):
+        from modules.config import get_volume_breakdown
+        from modules.bot_control import get_disk_view
+
+        vb = get_volume_breakdown()
+        for key in ["used_mb", "free_mb", "total_mb", "used_pct", "rendered_mb", "raw_mb", "uploads_mb", "db_mb", "other_mb"]:
+            self.assertIn(key, vb)
+
+        text, kb = get_disk_view()
+        self.assertIn("Состояние диска Volume", text)
+        callback_datas = [b.callback_data for row in kb.inline_keyboard for b in row]
+        self.assertIn("clean_disk_garbage", callback_datas)
+        self.assertIn("clean_disk_all_queue", callback_datas)
+        self.assertIn("open_settings", callback_datas)
+
+    def test_channel_collection_enabled_default_false(self):
+        from modules.config import load_config
+        cfg = load_config()
+        self.assertFalse(cfg.get("telegram", {}).get("channel_collection_enabled", True))
+
+    def test_init_db_migrates_existing_source_keys(self):
+        import gc
+        import sqlite3
+        import tempfile
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+        try:
+            # Simulate legacy database with videos table and NO seen_sources table
+            conn = sqlite3.connect(str(temp_db))
+            conn.execute("""
+                CREATE TABLE videos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_key TEXT UNIQUE,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("INSERT INTO videos (source_key, status, created_at) VALUES ('legacy_src_99', 'POSTED', '2026-01-01T00:00:00Z')")
+            conn.commit()
+            conn.close()
+
+            # Now call init_db
+            from modules.database import init_db, exists_source_key
+            init_db(temp_db)
+
+            # Check that seen_sources now contains 'legacy_src_99'
+            self.assertTrue(exists_source_key("legacy_src_99", db_path=temp_db))
+        finally:
+            gc.collect()
+            try:
+                temp_db.unlink(missing_ok=True)
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

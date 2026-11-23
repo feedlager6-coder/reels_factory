@@ -57,7 +57,8 @@ accounts:
 telegram:
   channels:
   - krugodon
-  max_queue_buffer: 10
+  channel_collection_enabled: false
+  max_queue_buffer: 5
   min_duration: 6
   max_duration: 58
   autopilot: false

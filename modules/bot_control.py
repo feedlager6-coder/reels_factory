@@ -32,6 +32,7 @@ from modules.config import (
     save_config,
 )
 from modules.database import (
+    DB_WRITE_LOCK,
     add_video,
     clear_history,
     exists_source_key,
@@ -186,8 +187,31 @@ def get_settings_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
             InlineKeyboardButton(text="⏸️ Пауза аккаунтов", callback_data="menu_pause_resume"),
             InlineKeyboardButton(text="⚠️ Ошибки", callback_data="view_failed_errors"),
         ],
-        [InlineKeyboardButton(text="🧹 Очистить историю тестов", callback_data="clear_history")],
+        [InlineKeyboardButton(text="💾 Диск и очистка", callback_data="menu_disk")],
         [InlineKeyboardButton(text="📊 Назад к статусу", callback_data="refresh_status")],
+    ]
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_disk_view() -> Tuple[str, InlineKeyboardMarkup]:
+    """Generates detailed disk space breakdown and cleanup options."""
+    from modules.config import get_volume_breakdown
+    vb = get_volume_breakdown()
+    text = (
+        "💾 <b>Состояние диска Volume (500 МБ)</b>\n\n"
+        f"• 🎬 Отрендеренные видео: <b>{vb['rendered_mb']} МБ</b>\n"
+        f"• 📥 Исходники (raw): <b>{vb['raw_mb']} МБ</b>\n"
+        f"• 🎵 Фоны и музыка: <b>{vb['uploads_mb']} МБ</b>\n"
+        f"• 🗄️ База и кэш: <b>{vb['db_mb']} МБ</b>\n"
+        f"• 📄 Прочее (логи, конфиг): <b>{vb['other_mb']} МБ</b>\n\n"
+        f"📊 <b>Всего занято:</b> <code>{vb['used_mb']} / {vb['total_mb']} МБ ({vb['used_pct']}%)</code>\n"
+        f"🟢 <b>Свободно:</b> <code>{vb['free_mb']} МБ</code>\n\n"
+        "💡 <i>Если свободно менее 50 МБ, рендеринг автоматически приостанавливается для защиты базы данных SQLite.</i>"
+    )
+    buttons = [
+        [InlineKeyboardButton(text="🧹 Очистить мусор и историю", callback_data="clean_disk_garbage")],
+        [InlineKeyboardButton(text="🗑️ Очистить ВСЮ очередь", callback_data="clean_disk_all_queue")],
+        [InlineKeyboardButton(text="⚙️ Назад в управление", callback_data="open_settings")],
     ]
     return text, InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -971,6 +995,90 @@ async def cb_clear_history(callback: types.CallbackQuery):
         await callback.answer(f"Ошибка: {e}")
 
 
+@dp.callback_query(F.data == "menu_disk")
+async def cb_menu_disk(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        text, kb = get_disk_view()
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"Error in cb_menu_disk: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data == "clean_disk_garbage")
+async def cb_clean_disk_garbage(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        from modules.config import cleanup_volume_storage
+        cleanup_volume_storage(force=True)
+        res = clear_history()
+        await callback.answer("🧹 Мусор и история очищены!")
+        text, kb = get_disk_view()
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in cb_clean_disk_garbage: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data == "clean_disk_all_queue")
+async def cb_clean_disk_all_queue(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        from modules.config import cleanup_volume_storage
+        count = 0
+        with DB_WRITE_LOCK:
+            with get_db_connection() as conn:
+                rows = conn.execute(
+                    "SELECT id, rendered_path, raw_path FROM videos WHERE status IN ('NEEDS_REVIEW', 'APPROVED', 'NEW')"
+                ).fetchall()
+                for r in rows:
+                    if r["rendered_path"]:
+                        try:
+                            p = Path(r["rendered_path"])
+                            if p.exists():
+                                p.unlink(missing_ok=True)
+                            thumb = p.with_suffix(".thumb.jpg")
+                            if thumb.exists():
+                                thumb.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    if r["raw_path"]:
+                        try:
+                            p_raw = Path(r["raw_path"])
+                            if p_raw.exists():
+                                p_raw.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                conn.execute(
+                    "UPDATE videos SET status = 'REJECTED' WHERE status IN ('NEEDS_REVIEW', 'APPROVED', 'NEW')"
+                )
+                conn.commit()
+                count = len(rows)
+
+        cleanup_volume_storage(force=True)
+        clear_history()
+        await callback.answer(f"🗑️ Очередь ({count} шт.) очищена!")
+        text, kb = get_disk_view()
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in cb_clean_disk_all_queue: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
 @dp.message(Command("errors"))
 @dp.callback_query(F.data == "view_failed_errors")
 async def cmd_view_errors(target: types.Message | types.CallbackQuery):
@@ -1555,7 +1663,16 @@ async def cb_approve(callback: types.CallbackQuery):
         await callback.answer(f"Одобрено! Выйдет: {human_time}")
     except Exception as e:
         logger.error(f"Error in cb_approve: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        err_lower = str(e).lower()
+        if any(k in err_lower for k in ["disk i/o", "disk full", "database or disk is full", "database is locked"]):
+            alert_text = "⚠️ Диск Volume переполнен или занят. Откройте «⚙️ Управление → 💾 Диск и очистка» и освободите место."
+            try:
+                await callback.message.answer(alert_text)
+            except Exception:
+                pass
+            await callback.answer("⚠️ Ошибка: диск переполнен!", show_alert=True)
+        else:
+            await callback.answer(f"Ошибка: {e}")
 
 
 @dp.callback_query(F.data.startswith("pubnow_"))
@@ -1590,7 +1707,16 @@ async def cb_publish_now(callback: types.CallbackQuery):
             asyncio.create_task(publish_due_video(updated_vid, cfg))
     except Exception as e:
         logger.error(f"Error in cb_publish_now: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        err_lower = str(e).lower()
+        if any(k in err_lower for k in ["disk i/o", "disk full", "database or disk is full", "database is locked"]):
+            alert_text = "⚠️ Диск Volume переполнен или занят. Откройте «⚙️ Управление → 💾 Диск и очистка» и освободите место."
+            try:
+                await callback.message.answer(alert_text)
+            except Exception:
+                pass
+            await callback.answer("⚠️ Ошибка: диск переполнен!", show_alert=True)
+        else:
+            await callback.answer(f"Ошибка: {e}")
 
 
 @dp.callback_query(F.data.startswith("reject_"))
@@ -1826,6 +1952,9 @@ async def send_video_for_review(bot: Bot, video_record: dict):
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="✅ В очередь", callback_data=f"approve_{vid_id}"),
+                InlineKeyboardButton(text="🚀 Выложить сразу", callback_data=f"pubnow_{vid_id}"),
+            ],
+            [
                 InlineKeyboardButton(text="✏️ Подпись", callback_data=f"edit_cap_{vid_id}"),
                 InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
             ],
@@ -1842,7 +1971,7 @@ async def send_video_for_review(bot: Bot, video_record: dict):
         f"Профиль: <code>{html.escape(str(acc))}</code> (ID #{vid_id})\n"
         f"Подпись: {html.escape(str(caption))}"
         f"{cover_line}\n\n"
-        f"<i>💡 Чтобы сменить описание, нажмите «✏️ Изменить описание» или просто ответьте на это видео текстом.</i>"
+        f"<i>💡 Нажмите «✏️ Подпись» или ответьте текстом на это видео, чтобы изменить описание.</i>"
     )
 
     # Use custom cover for thumbnail or generate crisp vertical 9:16 thumbnail (360x640)

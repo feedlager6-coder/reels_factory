@@ -65,6 +65,7 @@ async def render_worker_loop():
     masks_dir.mkdir(parents=True, exist_ok=True)
     rendered_dir = PROJECT_ROOT / "data" / "rendered"
     rendered_dir.mkdir(parents=True, exist_ok=True)
+    last_disk_full_alert_ts = 0.0
 
     while True:
         vid_id = None
@@ -132,6 +133,29 @@ async def render_worker_loop():
             timestamp_str = int(time.time())
             output_path = rendered_dir / f"reel_{acc_name}_{vid_id}_{timestamp_str}.mp4"
             mask_path = masks_dir / f"mask_{acc_cfg.get('shape', 'circle')}_{acc_cfg.get('circle_size', 800)}_{acc_cfg.get('corner_radius', 120)}.png"
+
+            # Check free disk space before running FFmpeg to prevent crash / disk I/O error
+            from modules.config import get_volume_breakdown, cleanup_volume_storage
+            vbreak = get_volume_breakdown()
+            if vbreak.get("free_mb", 500) < 60:
+                logger.warning(f"⚠️ Low disk space before render ({vbreak.get('free_mb')} MB free). Triggering cleanup...")
+                cleanup_volume_storage()
+                vbreak = get_volume_breakdown()
+
+            if vbreak.get("free_mb", 500) < 50:
+                now_ts = time.time()
+                if now_ts - last_disk_full_alert_ts > 3600:
+                    last_disk_full_alert_ts = now_ts
+                    from modules.publisher import send_telegram_alert
+                    await send_telegram_alert(
+                        f"🚨 <b>Авария: Диск Volume переполнен!</b>\n\n"
+                        f"Свободно всего <b>{vbreak.get('free_mb'):.1f} МБ</b> (занято {vbreak.get('used_mb'):.1f} / 500 МБ).\n"
+                        f"Рендеринг ролика #{vid_id} приостановлен, чтобы не повредить базу данных SQLite.\n\n"
+                        f"💡 Откройте в боте <b>«⚙️ Управление → 💾 Диск и очистка»</b> и освободите место."
+                    )
+                update_video(vid_id, status="NEW")
+                await asyncio.sleep(60)
+                continue
 
             # Execute FFmpeg render in separate thread to avoid blocking asyncio loop
             t0 = time.time()
@@ -395,7 +419,7 @@ async def collector_worker_loop():
     while True:
         try:
             cfg = load_config()
-            collect_enabled = cfg.get("telegram", {}).get("channel_collection_enabled", True)
+            collect_enabled = cfg.get("telegram", {}).get("channel_collection_enabled", False)
             if not collect_enabled:
                 logger.info("⏸️ [Collector Task] Channel collection is disabled in settings. Skipping.")
                 await asyncio.sleep(15 * 60)
@@ -406,7 +430,7 @@ async def collector_worker_loop():
             active_q = count_active_queue()
             if count > 0:
                 logger.info(f"📥 [Collector Task] Successfully collected {count} new round videos. (Queue: {active_q})")
-            elif active_q == 0:
+            elif active_q == 0 and collect_enabled:
                 # Active queue is completely empty AND collector found 0 new circles!
                 now_ts = time.time()
                 # Cooldown of 3 hours (10800s) to avoid spamming admin

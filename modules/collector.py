@@ -340,13 +340,23 @@ def collect_from_all_channels(limit_batch: Optional[int] = None, return_details:
     cfg = load_config()
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
+    # Disk space check: prevent filling 500 MB Volume
+    from modules.config import get_volume_breakdown
+    vbreak = get_volume_breakdown()
+    used_mb = vbreak.get("used_mb", 0)
+    free_mb = vbreak.get("free_mb", 500)
+    if used_mb >= 400 or free_mb < 70:
+        msg = f"⚠️ <b>Диск Volume почти полон ({used_mb:.0f} / 500 МБ).</b>\nУдалите лишние ролики или фоны перед продолжением сбора."
+        logger.warning(f"Disk protection triggered: used={used_mb}MB, free={free_mb}MB. Stopping collect.")
+        return (0, msg) if return_details else 0
+
     tg_cfg = cfg.get("telegram", {})
     channels = tg_cfg.get("channels", [])
-    configured_buffer = int(tg_cfg.get("max_queue_buffer", 10))
+    configured_buffer = int(tg_cfg.get("max_queue_buffer", 5))
     accounts = cfg.get("accounts", {})
     total_ppd = sum(int(a.get("posts_per_day", 3)) for a in accounts.values()) if accounts else 3
-    # Dynamic buffer: at least configured_buffer, scales with total daily target up to safe 25 limit (~125 MB)
-    max_queue_buffer = max(configured_buffer, min(25, total_ppd))
+    # Dynamic buffer: at least configured_buffer (default 5), ceiling at 8 to keep disk strictly under limits
+    max_queue_buffer = max(configured_buffer, min(8, total_ppd))
     min_dur = int(tg_cfg.get("min_duration", 6))
     max_dur = int(tg_cfg.get("max_duration", 58))
 

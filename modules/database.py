@@ -1,83 +1,128 @@
 import sqlite3
+import threading
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from modules.config import PROJECT_ROOT
+from modules.config import PROJECT_ROOT, get_logger
 
+logger = get_logger("database")
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "state.db"
 MSK_TZ = timezone(timedelta(hours=3), name="MSK")
+DB_WRITE_LOCK = threading.RLock()
 
 
 def get_db_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
-    """Returns a SQLite connection configured with WAL and row_factory."""
+    """Returns a SQLite connection configured with safe memory pragmas and row_factory."""
     if db_path is None:
         db_path = DEFAULT_DB_PATH
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
     return conn
 
 
 def init_db(db_path: Optional[Path] = None) -> None:
-    """Initializes tables and indexes in SQLite."""
-    with get_db_connection(db_path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS videos (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_key TEXT UNIQUE NOT NULL,
-                account_name TEXT,
-                raw_path TEXT,
-                rendered_path TEXT,
-                caption TEXT,
-                status TEXT NOT NULL DEFAULT 'NEW',
-                error_msg TEXT,
-                scheduled_at TEXT,
-                ig_media_id TEXT,
-                qa_score REAL,
-                duration REAL,
-                cover_path TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            """
-        )
-        # Migrate columns if DB existed earlier without them
-        for col, col_type in [("qa_score", "REAL"), ("duration", "REAL"), ("cover_path", "TEXT")]:
+    """Initializes tables, indexes, and journal mode in SQLite."""
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
             try:
-                conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {col_type};")
-            except sqlite3.OperationalError:
-                pass
+                conn.execute("PRAGMA journal_mode=DELETE;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+            except Exception as e:
+                logger.warning(f"Failed configuring SQLite journal mode in init_db: {e}")
 
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS accounts_state (
-                account_name TEXT PRIMARY KEY,
-                access_token TEXT,
-                token_updated_at TEXT,
-                is_paused INTEGER DEFAULT 0,
-                pause_reason TEXT,
-                last_post_at TEXT
-            );
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS channel_cursors (
-                channel TEXT PRIMARY KEY,
-                newest_id INTEGER DEFAULT 0,
-                oldest_id INTEGER DEFAULT 0,
-                history_exhausted INTEGER DEFAULT 0,
-                last_checked_at TEXT
-            );
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_status ON videos (status);")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_scheduled ON videos (scheduled_at);")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_acc ON videos (account_name);")
-        conn.commit()
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS videos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_key TEXT UNIQUE NOT NULL,
+                    account_name TEXT,
+                    raw_path TEXT,
+                    rendered_path TEXT,
+                    caption TEXT,
+                    status TEXT NOT NULL DEFAULT 'NEW',
+                    error_msg TEXT,
+                    scheduled_at TEXT,
+                    ig_media_id TEXT,
+                    qa_score REAL,
+                    duration REAL,
+                    cover_path TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            # Migrate columns if DB existed earlier without them
+            for col, col_type in [
+                ("qa_score", "REAL"),
+                ("duration", "REAL"),
+                ("cover_path", "TEXT"),
+                ("scheduled_at", "TEXT"),
+                ("account_name", "TEXT"),
+            ]:
+                try:
+                    conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {col_type};")
+                except sqlite3.OperationalError:
+                    pass
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS accounts_state (
+                    account_name TEXT PRIMARY KEY,
+                    access_token TEXT,
+                    token_updated_at TEXT,
+                    is_paused INTEGER DEFAULT 0,
+                    pause_reason TEXT,
+                    last_post_at TEXT
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channel_cursors (
+                    channel TEXT PRIMARY KEY,
+                    newest_id INTEGER DEFAULT 0,
+                    oldest_id INTEGER DEFAULT 0,
+                    history_exhausted INTEGER DEFAULT 0,
+                    last_checked_at TEXT
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS seen_sources (
+                    source_key TEXT PRIMARY KEY,
+                    seen_at TEXT NOT NULL
+                );
+                """
+            )
+            # One-time backfill of existing source_keys from videos to seen_sources
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO seen_sources (source_key, seen_at)
+                SELECT source_key, COALESCE(created_at, datetime('now'))
+                FROM videos
+                WHERE source_key IS NOT NULL AND source_key != '';
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_status ON videos (status);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_scheduled ON videos (scheduled_at);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_acc ON videos (account_name);")
+            conn.commit()
+
+
+def mark_source_seen(source_key: str, db_path: Optional[Path] = None) -> None:
+    """Permanently records source_key into seen_sources to avoid duplicate processing."""
+    now = datetime.now(timezone.utc).isoformat()
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                (source_key, now),
+            )
+            conn.commit()
 
 
 def add_video(
@@ -93,34 +138,43 @@ def add_video(
 ) -> Optional[int]:
     """Adds a new video record or ignores if duplicate source_key."""
     now = datetime.now(timezone.utc).isoformat()
-    with get_db_connection(db_path) as conn:
-        try:
-            cur = conn.execute(
-                """
-                INSERT INTO videos (
-                    source_key, account_name, raw_path, caption, status,
-                    duration, qa_score, cover_path, created_at, updated_at
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                    (source_key, now),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    source_key,
-                    account_name,
-                    raw_path,
-                    caption,
-                    status,
-                    duration,
-                    qa_score,
-                    cover_path,
-                    now,
-                    now,
-                ),
-            )
-            conn.commit()
-            return cur.lastrowid
-        except sqlite3.IntegrityError:
-            # Video already exists
-            return None
+            except Exception:
+                pass
+
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO videos (
+                        source_key, account_name, raw_path, caption, status,
+                        duration, qa_score, cover_path, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        source_key,
+                        account_name,
+                        raw_path,
+                        caption,
+                        status,
+                        duration,
+                        qa_score,
+                        cover_path,
+                        now,
+                        now,
+                    ),
+                )
+                conn.commit()
+                return cur.lastrowid
+            except sqlite3.IntegrityError:
+                # Video already exists
+                return None
 
 
 def get_video_by_id(video_id: int, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -136,9 +190,17 @@ def get_video_by_source_key(source_key: str, db_path: Optional[Path] = None) -> 
 
 
 def exists_source_key(source_key: str, db_path: Optional[Path] = None) -> bool:
-    """Checks whether a video with the given source_key already exists."""
+    """Checks whether a video with the given source_key already exists in videos or seen_sources."""
     with get_db_connection(db_path) as conn:
-        row = conn.execute("SELECT 1 FROM videos WHERE source_key = ?", (source_key,)).fetchone()
+        row = conn.execute(
+            """
+            SELECT 1 FROM videos WHERE source_key = ?
+            UNION
+            SELECT 1 FROM seen_sources WHERE source_key = ?
+            LIMIT 1;
+            """,
+            (source_key, source_key),
+        ).fetchone()
         return row is not None
 
 
@@ -178,31 +240,32 @@ def update_channel_cursor(
 ) -> None:
     """Updates or inserts scraper cursor state for a public channel."""
     now = datetime.now(timezone.utc).isoformat()
-    with get_db_connection(db_path) as conn:
-        cur = conn.execute("SELECT * FROM channel_cursors WHERE channel = ?", (channel,)).fetchone()
-        if not cur:
-            conn.execute(
-                """
-                INSERT INTO channel_cursors (channel, newest_id, oldest_id, history_exhausted, last_checked_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (channel, newest_id or 0, oldest_id or 0, history_exhausted or 0, now),
-            )
-        else:
-            updates = ["last_checked_at = ?"]
-            params = [now]
-            if newest_id is not None:
-                updates.append("newest_id = MAX(newest_id, ?)")
-                params.append(newest_id)
-            if oldest_id is not None and oldest_id > 0:
-                updates.append("oldest_id = CASE WHEN oldest_id = 0 THEN ? ELSE MIN(oldest_id, ?) END")
-                params.extend([oldest_id, oldest_id])
-            if history_exhausted is not None:
-                updates.append("history_exhausted = ?")
-                params.append(history_exhausted)
-            params.append(channel)
-            conn.execute(f"UPDATE channel_cursors SET {', '.join(updates)} WHERE channel = ?", params)
-        conn.commit()
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            cur = conn.execute("SELECT * FROM channel_cursors WHERE channel = ?", (channel,)).fetchone()
+            if not cur:
+                conn.execute(
+                    """
+                    INSERT INTO channel_cursors (channel, newest_id, oldest_id, history_exhausted, last_checked_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (channel, newest_id or 0, oldest_id or 0, history_exhausted or 0, now),
+                )
+            else:
+                updates = ["last_checked_at = ?"]
+                params = [now]
+                if newest_id is not None:
+                    updates.append("newest_id = MAX(newest_id, ?)")
+                    params.append(newest_id)
+                if oldest_id is not None and oldest_id > 0:
+                    updates.append("oldest_id = CASE WHEN oldest_id = 0 THEN ? ELSE MIN(oldest_id, ?) END")
+                    params.extend([oldest_id, oldest_id])
+                if history_exhausted is not None:
+                    updates.append("history_exhausted = ?")
+                    params.append(history_exhausted)
+                params.append(channel)
+                conn.execute(f"UPDATE channel_cursors SET {', '.join(updates)} WHERE channel = ?", params)
+            conn.commit()
 
 
 def update_video(
@@ -257,9 +320,10 @@ def update_video(
     params.append(video_id)
     query = f"UPDATE videos SET {', '.join(updates)} WHERE id = ?"
 
-    with get_db_connection(db_path) as conn:
-        conn.execute(query, params)
-        conn.commit()
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            conn.execute(query, params)
+            conn.commit()
 
 
 def get_stats(db_path: Optional[Path] = None) -> Dict[str, int]:
@@ -287,10 +351,11 @@ def get_latest_videos(limit: int = 20, db_path: Optional[Path] = None) -> List[D
 
 
 def delete_video(video_id: int, db_path: Optional[Path] = None) -> bool:
-    with get_db_connection(db_path) as conn:
-        cur = conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
-        conn.commit()
-        return cur.rowcount > 0
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            cur = conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
+            conn.commit()
+            return cur.rowcount > 0
 
 
 def get_videos_by_status(status: str, account_name: Optional[str] = None, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
@@ -342,10 +407,11 @@ def get_due_approved_videos(account_name: str, db_path: Optional[Path] = None) -
 
 def reject_all_pending(db_path: Optional[Path] = None) -> int:
     """Marks all NEEDS_REVIEW videos as REJECTED and returns count."""
-    with get_db_connection(db_path) as conn:
-        cur = conn.execute("UPDATE videos SET status = 'REJECTED' WHERE status = 'NEEDS_REVIEW'")
-        conn.commit()
-        return cur.rowcount
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            cur = conn.execute("UPDATE videos SET status = 'REJECTED' WHERE status = 'NEEDS_REVIEW'")
+            conn.commit()
+            return cur.rowcount
 
 
 def init_account(
@@ -354,17 +420,18 @@ def init_account(
     db_path: Optional[Path] = None,
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()
-    with get_db_connection(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO accounts_state (account_name, access_token, token_updated_at, is_paused)
-            VALUES (?, ?, ?, 0)
-            ON CONFLICT(account_name) DO UPDATE SET
-                access_token = COALESCE(excluded.access_token, accounts_state.access_token)
-            """,
-            (account_name, access_token or "", now if access_token else None),
-        )
-        conn.commit()
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO accounts_state (account_name, access_token, token_updated_at, is_paused)
+                VALUES (?, ?, ?, 0)
+                ON CONFLICT(account_name) DO UPDATE SET
+                    access_token = COALESCE(excluded.access_token, accounts_state.access_token)
+                """,
+                (account_name, access_token or "", now if access_token else None),
+            )
+            conn.commit()
 
 
 def get_account_state(account_name: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -407,9 +474,10 @@ def update_account_state(
     params.append(account_name)
     query = f"UPDATE accounts_state SET {', '.join(updates)} WHERE account_name = ?"
 
-    with get_db_connection(db_path) as conn:
-        conn.execute(query, params)
-        conn.commit()
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            conn.execute(query, params)
+            conn.commit()
 
 
 def set_account_paused(account_name: str, is_paused: bool, reason: Optional[str] = None, db_path: Optional[Path] = None) -> None:
@@ -493,26 +561,27 @@ def recover_stuck_videos(db_path: Optional[Path] = None) -> Dict[str, int]:
     failed_proc = 0
     recovered_pub = 0
 
-    with get_db_connection(db_path) as conn:
-        proc_rows = conn.execute("SELECT id, raw_path FROM videos WHERE status = 'PROCESSING'").fetchall()
-        for r in proc_rows:
-            vid_id = r["id"]
-            raw_path = r["raw_path"]
-            if raw_path and Path(raw_path).exists():
-                conn.execute("UPDATE videos SET status = 'NEW', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (vid_id,))
-                recovered_proc += 1
-            else:
-                conn.execute(
-                    "UPDATE videos SET status = 'FAILED', error_msg = 'Raw input file missing after restart', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                    (vid_id,)
-                )
-                failed_proc += 1
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            proc_rows = conn.execute("SELECT id, raw_path FROM videos WHERE status = 'PROCESSING'").fetchall()
+            for r in proc_rows:
+                vid_id = r["id"]
+                raw_path = r["raw_path"]
+                if raw_path and Path(raw_path).exists():
+                    conn.execute("UPDATE videos SET status = 'NEW', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (vid_id,))
+                    recovered_proc += 1
+                else:
+                    conn.execute(
+                        "UPDATE videos SET status = 'FAILED', error_msg = 'Raw input file missing after restart', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (vid_id,)
+                    )
+                    failed_proc += 1
 
-        pub_cur = conn.execute(
-            "UPDATE videos SET status = 'APPROVED', updated_at = CURRENT_TIMESTAMP WHERE status = 'PUBLISHING'"
-        )
-        recovered_pub = pub_cur.rowcount
-        conn.commit()
+            pub_cur = conn.execute(
+                "UPDATE videos SET status = 'APPROVED', updated_at = CURRENT_TIMESTAMP WHERE status = 'PUBLISHING'"
+            )
+            recovered_pub = pub_cur.rowcount
+            conn.commit()
 
     return {
         "recovered_processing": recovered_proc,
@@ -523,10 +592,11 @@ def recover_stuck_videos(db_path: Optional[Path] = None) -> Dict[str, int]:
 
 def delete_account(account_name: str, db_path: Optional[Path] = None) -> bool:
     """Removes an account completely from accounts_state."""
-    with get_db_connection(db_path) as conn:
-        cur = conn.execute("DELETE FROM accounts_state WHERE account_name = ?", (account_name,))
-        conn.commit()
-        return cur.rowcount > 0
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            cur = conn.execute("DELETE FROM accounts_state WHERE account_name = ?", (account_name,))
+            conn.commit()
+            return cur.rowcount > 0
 
 
 def clear_history(
@@ -537,32 +607,37 @@ def clear_history(
     """
     Purges historical test video records with specified statuses from SQLite
     and deletes any lingering media files on disk.
+    Preserves seen_sources so previously processed/rejected source keys are never re-downloaded.
     Returns dictionary with deleted count per status.
     """
     results: Dict[str, int] = {}
     placeholders = ",".join(["?"] * len(statuses))
-    with get_db_connection(db_path) as conn:
-        rows = conn.execute(
-            f"SELECT id, status, raw_path, rendered_path FROM videos WHERE status IN ({placeholders})",
-            statuses,
-        ).fetchall()
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            rows = conn.execute(
+                f"SELECT id, status, raw_path, rendered_path FROM videos WHERE status IN ({placeholders})",
+                statuses,
+            ).fetchall()
 
-        if delete_files:
-            for r in rows:
-                for p_key in ("raw_path", "rendered_path"):
-                    p_val = r[p_key]
-                    if p_val:
-                        try:
-                            f = Path(p_val)
-                            if f.exists():
-                                f.unlink(missing_ok=True)
-                        except Exception:
-                            pass
+            if delete_files:
+                for r in rows:
+                    for p_key in ("raw_path", "rendered_path"):
+                        p_val = r[p_key]
+                        if p_val:
+                            try:
+                                f = Path(p_val)
+                                if f.exists():
+                                    f.unlink(missing_ok=True)
+                                thumb = f.with_suffix(".thumb.jpg")
+                                if thumb.exists():
+                                    thumb.unlink(missing_ok=True)
+                            except Exception:
+                                pass
 
-        for s in statuses:
-            cur = conn.execute("DELETE FROM videos WHERE status = ?", (s,))
-            results[s] = cur.rowcount
-        conn.commit()
+            for s in statuses:
+                cur = conn.execute("DELETE FROM videos WHERE status = ?", (s,))
+                results[s] = cur.rowcount
+            conn.commit()
 
     return results
 

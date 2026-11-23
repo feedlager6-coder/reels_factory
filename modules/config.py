@@ -30,6 +30,37 @@ def cleanup_volume_storage() -> Dict[str, Any]:
     ]
     seen_dirs = set()
 
+    # 0. Emergency check: if free disk space < 40 MB, purge all test reels and all studio_cache before opening DB
+    for base_dir in candidate_dirs:
+        try:
+            if not base_dir.exists():
+                continue
+            t_b, u_b, f_b = shutil.disk_usage(str(base_dir))
+            free_mb = f_b / (1024 * 1024)
+            if free_mb < 40:
+                c_dir = base_dir / "studio_cache"
+                if c_dir.exists():
+                    for cf in c_dir.glob("*"):
+                        try:
+                            if cf.is_file():
+                                sz = cf.stat().st_size
+                                cf.unlink()
+                                freed_bytes += sz
+                        except Exception:
+                            pass
+                r_dir = base_dir / "rendered"
+                if r_dir.exists():
+                    for tr in r_dir.glob("test_reel_*.mp4"):
+                        try:
+                            if tr.is_file():
+                                sz = tr.stat().st_size
+                                tr.unlink()
+                                freed_bytes += sz
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
     for base_dir in candidate_dirs:
         try:
             if not base_dir.exists() or not base_dir.is_dir():
@@ -139,6 +170,20 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                         cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
                     except Exception:
                         pass
+
+                # Clean orphaned .thumb.jpg files (if corresponding .mp4 is missing)
+                for thumb in rendered_dir.glob("*.thumb.jpg"):
+                    try:
+                        base_name = thumb.name[:-10]
+                        cand1 = thumb.parent / (base_name + ".mp4")
+                        cand2 = thumb.with_suffix("")
+                        if not cand1.exists() and not cand2.exists():
+                            sz = thumb.stat().st_size
+                            thumb.unlink()
+                            freed_bytes += sz
+                            cleaned_files.append({"path": str(thumb), "size_mb": round(sz / (1024 * 1024), 2)})
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -177,16 +222,27 @@ def cleanup_volume_storage() -> Dict[str, Any]:
             except Exception:
                 pass
 
-        # 5. Clean logs if farm.log > 3 MB
-        log_file = resolved / "logs" / "farm.log"
-        if log_file.exists():
-            try:
-                if log_file.stat().st_size > 3 * 1024 * 1024:
-                    content = log_file.read_bytes()
-                    log_file.write_bytes(content[-200 * 1024:])
-                    freed_bytes += len(content) - 200 * 1024
-            except Exception:
-                pass
+        # 5. Clean logs: delete rotated farm.log.* and truncate farm.log if > 3 MB
+        logs_dir = resolved / "logs"
+        if logs_dir.exists():
+            for log_rot in logs_dir.glob("farm.log.*"):
+                try:
+                    if log_rot.is_file():
+                        sz = log_rot.stat().st_size
+                        log_rot.unlink()
+                        freed_bytes += sz
+                        cleaned_files.append({"path": str(log_rot), "size_mb": round(sz / (1024 * 1024), 2)})
+                except Exception:
+                    pass
+            log_file = logs_dir / "farm.log"
+            if log_file.exists():
+                try:
+                    if log_file.stat().st_size > 3 * 1024 * 1024:
+                        content = log_file.read_bytes()
+                        log_file.write_bytes(content[-200 * 1024:])
+                        freed_bytes += len(content) - 200 * 1024
+                except Exception:
+                    pass
 
         # 6. Safety catch: remove large temporary files (> 25 MB) on volume
         # NEVER delete active rendered videos, raw queue circles, databases, user assets, or fresh files (< 10 min)!
@@ -256,6 +312,77 @@ def get_volume_stats() -> Dict[str, Any]:
         except Exception:
             pass
     return results
+
+
+def get_volume_breakdown() -> Dict[str, Any]:
+    """
+    Returns accurate disk usage and directory breakdown in MB for data/ volume partition.
+    Accounts for 500 MB Railway volume quota.
+    """
+    data_dir = PROJECT_ROOT / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    def _get_dir_size_mb(path: Path) -> float:
+        if not path.exists():
+            return 0.0
+        total_bytes = 0
+        try:
+            for p in path.rglob("*"):
+                if p.is_file():
+                    total_bytes += p.stat().st_size
+        except Exception:
+            pass
+        return round(total_bytes / (1024 * 1024), 1)
+
+    rendered_mb = _get_dir_size_mb(data_dir / "rendered")
+    raw_mb = _get_dir_size_mb(data_dir / "raw")
+    uploads_mb = _get_dir_size_mb(data_dir / "uploads")
+
+    db_bytes = 0
+    for db_name in ("state.db", "state.db-wal", "state.db-shm"):
+        db_file = data_dir / db_name
+        if db_file.exists():
+            try:
+                db_bytes += db_file.stat().st_size
+            except Exception:
+                pass
+    db_mb = round(db_bytes / (1024 * 1024), 1)
+
+    data_total_mb = _get_dir_size_mb(data_dir)
+    other_mb = max(0.0, round(data_total_mb - (rendered_mb + raw_mb + uploads_mb + db_mb), 1))
+
+    try:
+        total_b, used_b, free_b = shutil.disk_usage(str(data_dir))
+        phys_total_mb = round(total_b / (1024 * 1024), 1)
+        phys_used_mb = round(used_b / (1024 * 1024), 1)
+        phys_free_mb = round(free_b / (1024 * 1024), 1)
+    except Exception:
+        phys_total_mb, phys_used_mb, phys_free_mb = 500.0, data_total_mb, max(0.0, 500.0 - data_total_mb)
+
+    # 500 MB volume semantics:
+    # If host disk is large (e.g. dev desktop / unbounded container), cap total at 500 MB and used at data_total_mb
+    if phys_total_mb > 1000.0:
+        total_mb = 500.0
+        used_mb = data_total_mb
+        free_mb = max(0.0, round(total_mb - used_mb, 1))
+        used_pct = round((used_mb / total_mb) * 100, 1) if total_mb > 0 else 0.0
+    else:
+        total_mb = phys_total_mb
+        used_mb = phys_used_mb
+        free_mb = phys_free_mb
+        used_pct = round((used_mb / total_mb) * 100, 1) if total_mb > 0 else 0.0
+
+    return {
+        "total_mb": total_mb,
+        "used_mb": used_mb,
+        "free_mb": free_mb,
+        "used_pct": used_pct,
+        "rendered_mb": rendered_mb,
+        "raw_mb": raw_mb,
+        "uploads_mb": uploads_mb,
+        "db_mb": db_mb,
+        "other_mb": other_mb,
+    }
 
 
 def ensure_data_dirs():
