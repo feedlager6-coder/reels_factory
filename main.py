@@ -367,6 +367,13 @@ async def collector_worker_loop():
     last_empty_alert_ts = 0.0
     while True:
         try:
+            cfg = load_config()
+            collect_enabled = cfg.get("telegram", {}).get("channel_collection_enabled", True)
+            if not collect_enabled:
+                logger.info("⏸️ [Collector Task] Channel collection is disabled in settings. Skipping.")
+                await asyncio.sleep(15 * 60)
+                continue
+
             logger.info("🔍 [Collector Task] Checking Telegram channels for new round videos...")
             count = await asyncio.to_thread(collect_from_all_channels)
             active_q = count_active_queue()

@@ -47,7 +47,7 @@ from modules.database import (
     set_account_paused,
     update_video,
 )
-from modules.publisher import schedule_video_time
+from modules.publisher import schedule_video_time, format_scheduled_time_human
 
 logger = get_logger("bot_control")
 dp = Dispatcher()
@@ -129,11 +129,11 @@ def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
                 KeyboardButton(text="📋 На проверке"),
             ],
             [
-                KeyboardButton(text="📊 Отчёт дня"),
+                KeyboardButton(text="📋 Очередь"),
                 KeyboardButton(text="⚡ Автопилот"),
             ],
             [
-                KeyboardButton(text="📥 Скачать кружки"),
+                KeyboardButton(text="📊 Отчёт дня"),
                 KeyboardButton(text="📢 Каналы"),
             ],
             [
@@ -192,8 +192,13 @@ def get_channels_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
     if cfg is None:
         cfg = load_config()
     channels = get_telegram_channels(cfg)
+    collect_enabled = cfg.get("telegram", {}).get("channel_collection_enabled", True)
+    mode_text = "✅ Автосбор ВКЛЮЧЁН (раз в 15 мин)" if collect_enabled else "⏸️ Автосбор ОТКЛЮЧЁН (только ручная загрузка)"
 
-    text = f"📢 <b>Каналы для сбора кружков ({len(channels)}):</b>\n\n"
+    text = (
+        f"📢 <b>Каналы для сбора кружков ({len(channels)}):</b>\n"
+        f"Режим: <code>{mode_text}</code>\n\n"
+    )
     if not channels:
         text += "⚠️ <i>Каналы не настроены! Добавьте канал командой <code>/add_channel &lt;имя&gt;</code></i>\n"
     else:
@@ -215,6 +220,10 @@ def get_channels_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
         buttons.append([
             InlineKeyboardButton(text=f"🗑️ Удалить @{ch}", callback_data=f"delch_{ch}"),
         ])
+    toggle_text = "⏸️ Отключить автосбор" if collect_enabled else "▶️ Включить автосбор"
+    buttons.append([
+        InlineKeyboardButton(text=toggle_text, callback_data="toggle_channel_collect"),
+    ])
     buttons.append([
         InlineKeyboardButton(text="📥 Собрать кружки сейчас", callback_data="trigger_collect"),
         InlineKeyboardButton(text="🔄 Обновить", callback_data="menu_channels"),
@@ -230,15 +239,18 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
     autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
     mode_text = "⚡ Автопилот (автопостинг)" if autopilot else "🛡️ Ручная проверка админом"
 
-    today_utc = datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    total_posted_today = get_daily_posted_count(target_date=today_utc)
+    total_posted_today = get_daily_posted_count()
     total_target_today = sum(a["posts_per_day"] for a in accounts)
 
     with get_db_connection() as conn:
         rows = conn.execute("SELECT status, count(*) as cnt FROM videos GROUP BY status").fetchall()
         counts = {r["status"]: r["cnt"] for r in rows}
+        approved_rows = conn.execute(
+            "SELECT id, account_name, scheduled_at, caption, duration FROM videos WHERE status = 'APPROVED' ORDER BY scheduled_at ASC LIMIT 5"
+        ).fetchall()
 
     needs_review_count = counts.get("NEEDS_REVIEW", 0)
+    approved_count = counts.get("APPROVED", 0)
 
     msg = (
         f"📊 <b>Статус Reels Factory</b>\n"
@@ -247,18 +259,29 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         f"<b>Очередь видео:</b>\n"
         f"• Новых (NEW): <code>{counts.get('NEW', 0)}</code>\n"
         f"• На проверке (NEEDS_REVIEW): <b>{needs_review_count}</b>\n"
-        f"• В очереди (APPROVED): <code>{counts.get('APPROVED', 0)}</code>\n"
+        f"• В очереди (APPROVED): <b>{approved_count}</b>\n"
         f"• Опубликовано (POSTED): <code>{counts.get('POSTED', 0)}</code>\n"
         f"• Отклонено: <code>{counts.get('REJECTED', 0)}</code>\n"
         f"• Ошибки: <code>{counts.get('FAILED', 0)}</code>\n\n"
-        f"👥 <b>Подключённые аккаунты ({len(accounts)}):</b>\n"
     )
+
+    if approved_rows:
+        msg += "⏰ <b>Ближайшие публикации в очереди:</b>\n"
+        for ar in approved_rows:
+            ar_id = ar["id"]
+            ar_acc = ar["account_name"] or "acc1"
+            ar_time = format_scheduled_time_human(ar["scheduled_at"])
+            ar_cap = (ar["caption"] or "—")[:30]
+            msg += f"• <b>#{ar_id}</b> [<code>{html.escape(ar_acc)}</code>]: <b>{ar_time}</b>\n  <i>«{html.escape(ar_cap)}...»</i>\n"
+        msg += "\n"
+
+    msg += f"👥 <b>Подключённые аккаунты ({len(accounts)}):</b>\n"
 
     for a in accounts:
         state_icon = "⏸️ Пауза" if a["is_paused"] else "✅ Активен"
         cap_val = a["default_caption"]
         cap_hint = f" | Подпись: «{cap_val[:22]}...»" if cap_val else ""
-        posted_acc = get_daily_posted_count(account_name=a["name"], target_date=today_utc)
+        posted_acc = get_daily_posted_count(account_name=a["name"])
         msg += f"- <code>{html.escape(a['name'])}</code>: {state_icon} (сегодня <b>{posted_acc}/{a['posts_per_day']}</b>){html.escape(cap_hint)}\n"
 
     buttons = []
@@ -266,6 +289,10 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         buttons.append([
             InlineKeyboardButton(text=f"📋 На проверке ({needs_review_count})", callback_data="view_reviews"),
             InlineKeyboardButton(text="🗑️ Отклонить все", callback_data="reject_all_pending"),
+        ])
+    if approved_count > 0:
+        buttons.append([
+            InlineKeyboardButton(text=f"📋 Очередь к выходу ({approved_count})", callback_data="view_approved_queue"),
         ])
     buttons.append([
         InlineKeyboardButton(text="📊 Отчёт дня", callback_data="view_report"),
@@ -341,6 +368,70 @@ async def show_needs_review_list(target: types.Message | types.CallbackQuery):
     except Exception as e:
         logger.error(f"Error in show_needs_review_list: {e}", exc_info=True)
         err_msg = f"⚠️ Ошибка при открытии списка на проверке: {html.escape(str(e))}"
+        if isinstance(target, types.CallbackQuery):
+            await target.message.answer(err_msg, parse_mode="HTML")
+            await target.answer()
+        else:
+            await target.answer(err_msg, parse_mode="HTML")
+
+
+async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
+    """Displays scheduled APPROVED videos waiting for publication with instant publish options."""
+    try:
+        with get_db_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM videos WHERE status = 'APPROVED' ORDER BY scheduled_at ASC LIMIT 15"
+            ).fetchall()
+
+        if not rows:
+            text = (
+                "🎉 <b>Очередь публикаций пуста!</b>\n\n"
+                "Нет роликов, ожидающих выхода. Одобрите ролики из раздела «📋 На проверке» или перешлите кружок в чат."
+            )
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status")]]
+            )
+            if isinstance(target, types.CallbackQuery):
+                await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+                await target.answer()
+            else:
+                await target.answer(text, reply_markup=kb, parse_mode="HTML")
+            return
+
+        text = f"📋 <b>Очередь к публикации в Instagram ({len(rows)} шт.):</b>\n\n"
+        buttons = []
+        for r in rows:
+            v = dict(r)
+            vid_id = v["id"]
+            acc = v.get("account_name", "acc1")
+            sched = v.get("scheduled_at")
+            human_t = format_scheduled_time_human(sched)
+            cap = (v.get("caption") or "—")[:40]
+            dur = f"{v.get('duration', 0):.0f}с" if v.get("duration") else ""
+
+            text += (
+                f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] {dur}\n"
+                f"  ⏰ <b>Выход:</b> <code>{human_t}</code>\n"
+                f"  <i>{html.escape(cap)}</i>\n\n"
+            )
+            buttons.append([
+                InlineKeyboardButton(text=f"#{vid_id} 🚀 Опубликовать сейчас", callback_data=f"pubnow_{vid_id}"),
+                InlineKeyboardButton(text=f"#{vid_id} ❌ Отменить", callback_data=f"reject_{vid_id}"),
+            ])
+
+        buttons.append([
+            InlineKeyboardButton(text="📊 Назад к статусу", callback_data="refresh_status")
+        ])
+        kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+
+        if isinstance(target, types.CallbackQuery):
+            await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+            await target.answer()
+        else:
+            await target.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in show_approved_queue_list: {e}", exc_info=True)
+        err_msg = f"⚠️ Ошибка очереди: {html.escape(str(e))}"
         if isinstance(target, types.CallbackQuery):
             await target.message.answer(err_msg, parse_mode="HTML")
             await target.answer()
@@ -459,6 +550,8 @@ HELP_TEXT = (
     "👋 <b>Reels Factory Control Bot</b>\n\n"
     "<b>Команды управления:</b>\n"
     "📊 <code>/status</code> — статистика очереди и всех аккаунтов\n"
+    "📋 <code>/queue</code> — очередь одобренных роликов с точным временем публикации (МСК)\n"
+    "🚀 <code>/publish_now &lt;ID&gt;</code> — опубликовать ролик немедленно без ожидания расписания\n"
     "📊 <code>/report</code> — подробный ежедневный отчёт по опубликованным роликам\n"
     "📋 <code>/reviews</code> — список роликов на проверке (и быстрая очистка)\n"
     "⚡ <code>/autopilot on</code> или <code>/autopilot off</code> — режим автопостинга\n"
@@ -565,6 +658,69 @@ async def cb_reject_all_pending(callback: types.CallbackQuery):
         await callback.answer(f"Отклонено {cnt} роликов")
     except Exception as e:
         logger.error(f"Error in reject_all_pending: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.message(Command("queue"))
+@dp.message(F.text == "📋 Очередь")
+@dp.callback_query(F.data == "view_approved_queue")
+async def cmd_queue(target: types.Message | types.CallbackQuery):
+    user_id = target.from_user.id if target.from_user else 0
+    if not is_admin(user_id):
+        return
+    await show_approved_queue_list(target)
+
+
+@dp.message(Command("publish_now"))
+async def cmd_publish_now(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("⚠️ Использование: <code>/publish_now &lt;ID видео&gt;</code>\n(например: <code>/publish_now 15</code>)", parse_mode="HTML")
+        return
+    vid_id = int(parts[1])
+    vid = get_video_by_id(vid_id)
+    if not vid:
+        await message.answer(f"❌ Видео #{vid_id} не найдено.")
+        return
+
+    now_past = (datetime.datetime.now(timezone.utc) - datetime.timedelta(seconds=5)).isoformat()
+    update_video(vid_id, status="APPROVED", scheduled_at=now_past)
+    await message.answer(
+        f"🚀 <b>Видео #{vid_id} запущено на немедленную публикацию!</b>\n"
+        f"Идёт обращение к Instagram Graph API. Ожидайте уведомление об успешной публикации.",
+        parse_mode="HTML"
+    )
+    from modules.publisher import publish_due_video
+    cfg = load_config()
+    updated_vid = get_video_by_id(vid_id)
+    if updated_vid:
+        asyncio.create_task(publish_due_video(updated_vid, cfg))
+
+
+@dp.callback_query(F.data == "toggle_channel_collect")
+async def cb_toggle_channel_collect(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        cfg = load_config()
+        tg_cfg = cfg.setdefault("telegram", {})
+        cur = tg_cfg.get("channel_collection_enabled", True)
+        new_val = not cur
+        tg_cfg["channel_collection_enabled"] = new_val
+        save_config(cfg, get_config_path())
+        try:
+            save_config(cfg, PROJECT_ROOT / "config.yaml")
+        except Exception:
+            pass
+
+        state_msg = "включён" if new_val else "приостановлен"
+        await callback.answer(f"Автосбор {state_msg}")
+        msg, kb = get_channels_view(cfg)
+        await callback.message.edit_text(msg, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error in cb_toggle_channel_collect: {e}", exc_info=True)
         await callback.answer(f"Ошибка: {e}")
 
 
@@ -1154,14 +1310,73 @@ async def cb_approve(callback: types.CallbackQuery):
         sched_time = schedule_video_time(acc_name, cfg)
         update_video(vid_id, status="APPROVED", scheduled_at=sched_time)
 
-        old_caption = html.escape(callback.message.caption or "")
-        await callback.message.edit_caption(
-            caption=f"{old_caption}\n\n✅ <b>ОДОБРЕНО</b> (в очереди на {html.escape(str(sched_time))})",
-            parse_mode="HTML",
+        human_time = format_scheduled_time_human(sched_time)
+
+        publish_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🚀 Опубликовать прямо сейчас", callback_data=f"pubnow_{vid_id}"),
+                    InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status"),
+                ]
+            ]
         )
-        await callback.answer("Ролик одобрен и поставлен в очередь.")
+
+        if callback.message and callback.message.caption is not None:
+            old_caption = html.escape(callback.message.caption or "")
+            await callback.message.edit_caption(
+                caption=(
+                    f"{old_caption}\n\n"
+                    f"✅ <b>ОДОБРЕНО И ПОСТАВЛЕНО В ОЧЕРЕДЬ!</b>\n"
+                    f"⏰ <b>Время публикации:</b> <code>{human_time}</code>\n"
+                    f"👤 <b>Профиль:</b> <code>{html.escape(acc_name)}</code>\n"
+                    f"🛡️ <i>По правилам Instagram: интервал между постами в активные часы.</i>"
+                ),
+                reply_markup=publish_kb,
+                parse_mode="HTML",
+            )
+        elif callback.message:
+            await callback.message.answer(
+                f"✅ <b>Ролик #{vid_id} одобрен и поставлен в очередь!</b>\n\n"
+                f"⏰ <b>Время публикации:</b> <code>{human_time}</code>\n"
+                f"👤 <b>Профиль:</b> <code>{html.escape(acc_name)}</code>\n"
+                f"🛡️ <i>По правилам Instagram: интервал между постами в активные часы.</i>",
+                reply_markup=publish_kb,
+                parse_mode="HTML",
+            )
+        await callback.answer(f"Одобрено! Выйдет: {human_time}")
     except Exception as e:
         logger.error(f"Error in cb_approve: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data.startswith("pubnow_"))
+async def cb_publish_now(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        vid_id = int(callback.data.split("_")[1])
+        vid = get_video_by_id(vid_id)
+        if not vid:
+            await callback.answer("Ролик не найден.")
+            return
+
+        now_past = (datetime.datetime.now(timezone.utc) - datetime.timedelta(seconds=5)).isoformat()
+        update_video(vid_id, status="APPROVED", scheduled_at=now_past)
+
+        await callback.answer("🚀 Запуск публикации...")
+        await callback.message.answer(
+            f"🚀 <b>Видео #{vid_id} запущено на публикацию в Instagram!</b>\n"
+            f"Идёт загрузка и создание Reel. Бот пришлёт отчёт сразу после завершения.",
+            parse_mode="HTML"
+        )
+
+        from modules.publisher import publish_due_video
+        cfg = load_config()
+        updated_vid = get_video_by_id(vid_id)
+        if updated_vid:
+            asyncio.create_task(publish_due_video(updated_vid, cfg))
+    except Exception as e:
+        logger.error(f"Error in cb_publish_now: {e}", exc_info=True)
         await callback.answer(f"Ошибка: {e}")
 
 
@@ -1375,6 +1590,7 @@ async def send_video_for_review(bot: Bot, video_record: dict):
     )
 
     from modules.config import get_effective_cover_path
+    cfg = load_config()
     effective_cover = get_effective_cover_path(video_record, acc, cfg)
     cover_line = f"\n🖼️ <b>Обложка:</b> <code>{html.escape(effective_cover.name)}</code>" if (effective_cover and effective_cover.exists()) else ""
 

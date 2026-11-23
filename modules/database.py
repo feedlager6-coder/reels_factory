@@ -1,10 +1,11 @@
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from modules.config import PROJECT_ROOT
 
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "state.db"
+MSK_TZ = timezone(timedelta(hours=3), name="MSK")
 
 
 def get_db_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
@@ -406,9 +407,9 @@ def set_account_paused(account_name: str, is_paused: bool, reason: Optional[str]
 
 
 def get_daily_posted_count(account_name: Optional[str] = None, target_date: Optional[str] = None, db_path: Optional[Path] = None) -> int:
-    """Returns number of videos posted on the given date (default: today UTC YYYY-MM-DD)."""
+    """Returns number of videos posted on the given date (default: today MSK YYYY-MM-DD)."""
     if target_date is None:
-        target_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        target_date = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
     with get_db_connection(db_path) as conn:
         if account_name:
             row = conn.execute(
@@ -424,9 +425,9 @@ def get_daily_posted_count(account_name: Optional[str] = None, target_date: Opti
 
 
 def get_daily_scheduled_count(account_name: Optional[str] = None, target_date: Optional[str] = None, db_path: Optional[Path] = None) -> int:
-    """Returns number of APPROVED videos scheduled for the given date (YYYY-MM-DD)."""
+    """Returns number of APPROVED videos scheduled for the given date (default: today MSK YYYY-MM-DD)."""
     if target_date is None:
-        target_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        target_date = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
     with get_db_connection(db_path) as conn:
         if account_name:
             row = conn.execute(

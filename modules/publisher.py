@@ -164,11 +164,57 @@ def check_and_refresh_token(account_name: str) -> Optional[str]:
     return token
 
 
+MSK_TZ = datetime.timezone(datetime.timedelta(hours=3), name="MSK")
+
+
+def get_now_msk() -> datetime.datetime:
+    """Returns current datetime in Moscow timezone (UTC+3)."""
+    return datetime.datetime.now(MSK_TZ)
+
+
+def format_scheduled_time_human(iso_str: Optional[str]) -> str:
+    """
+    Formats ISO UTC timestamp into clean, friendly Russian representation with MSK time and relative day.
+    Example: 'Сегодня, 23 ноября в 14:30 (МСК)' or 'Завтра, 24 ноября в 10:15 (МСК)'.
+    """
+    if not iso_str:
+        return "Время не определено"
+    try:
+        dt_utc = datetime.datetime.fromisoformat(iso_str)
+        if dt_utc.tzinfo is None:
+            dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+        dt_msk = dt_utc.astimezone(MSK_TZ)
+        now_msk = get_now_msk()
+
+        months = [
+            "", "января", "февраля", "марта", "апреля", "мая", "июня",
+            "июля", "августа", "сентября", "октября", "ноября", "декабря"
+        ]
+        month_name = months[dt_msk.month]
+
+        time_str = dt_msk.strftime("%H:%M")
+        days_diff = (dt_msk.date() - now_msk.date()).days
+
+        if days_diff == 0:
+            day_prefix = "Сегодня"
+        elif days_diff == 1:
+            day_prefix = "Завтра"
+        elif days_diff == 2:
+            day_prefix = "Послезавтра"
+        else:
+            day_prefix = f"{dt_msk.day} {month_name}"
+
+        return f"{day_prefix}, {dt_msk.day} {month_name} в {time_str} (МСК)"
+    except Exception:
+        return str(iso_str)
+
+
 def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None) -> str:
     """
-    Computes scheduled_at ISO UTC time based on active hours, posts_per_day,
+    Computes scheduled_at ISO UTC time based on active hours (in MSK), posts_per_day,
     existing approved schedule for this account, and jitter.
     Guarantees natural, evenly spaced publications across active hours without collisions.
+    Follows Instagram/Meta anti-spam guidelines: no duplicate bursts, reasonable intervals.
     """
     if cfg is None:
         cfg = load_config()
@@ -186,10 +232,10 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
     total_active_minutes = max(60, (end_h - start_h) * 60)
     interval_minutes = max(10, total_active_minutes // posts_per_day)
 
-    now_utc = datetime.datetime.now(timezone.utc)
+    now_msk = get_now_msk()
 
     # 1. Query the latest scheduled video for this account
-    latest_sched_dt = None
+    latest_sched_dt_msk = None
     with get_db_connection() as conn:
         row = conn.execute(
             """
@@ -206,64 +252,67 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
                 dt = datetime.datetime.fromisoformat(row["scheduled_at"])
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
-                latest_sched_dt = dt
+                latest_sched_dt_msk = dt.astimezone(MSK_TZ)
             except Exception:
-                latest_sched_dt = None
+                latest_sched_dt_msk = None
 
-    # 2. Determine target scheduled time
-    if latest_sched_dt and latest_sched_dt > now_utc:
+    # 2. Determine target scheduled time in MSK
+    if latest_sched_dt_msk and latest_sched_dt_msk > now_msk:
         # Schedule after the last scheduled video
         max_j = min(jitter_min, max(3, interval_minutes // 4))
         jitter = random.randint(-max_j, max_j)
-        target_dt = latest_sched_dt + datetime.timedelta(minutes=interval_minutes + jitter)
+        target_dt_msk = latest_sched_dt_msk + datetime.timedelta(minutes=interval_minutes + jitter)
     else:
-        # No upcoming approved videos in queue. Check today's posts count.
-        today_posted = get_daily_posted_count(account_name=account_name)
-        if today_posted >= posts_per_day or now_utc.hour >= end_h:
-            # Daily quota reached or active window ended -> schedule for tomorrow
-            tomorrow = now_utc.date() + datetime.timedelta(days=1)
-            target_dt = datetime.datetime(
+        # No upcoming approved videos in queue. Check today's posts count in MSK.
+        today_msk_str = now_msk.strftime("%Y-%m-%d")
+        today_posted = get_daily_posted_count(account_name=account_name, target_date=today_msk_str)
+        if today_posted >= posts_per_day or now_msk.hour >= end_h:
+            # Daily quota reached or active window ended -> schedule for tomorrow at start_h
+            tomorrow = now_msk.date() + datetime.timedelta(days=1)
+            target_dt_msk = datetime.datetime(
                 year=tomorrow.year,
                 month=tomorrow.month,
                 day=tomorrow.day,
                 hour=start_h,
                 minute=random.randint(5, 25),
-                tzinfo=timezone.utc,
+                tzinfo=MSK_TZ,
             )
-        elif now_utc.hour < start_h:
-            # Before active hours -> start today at start_h
-            target_dt = datetime.datetime(
-                year=now_utc.year,
-                month=now_utc.month,
-                day=now_utc.day,
+        elif now_msk.hour < start_h:
+            # Before active hours -> start today at start_h (e.g. 09:15 MSK)
+            target_dt_msk = datetime.datetime(
+                year=now_msk.year,
+                month=now_msk.month,
+                day=now_msk.day,
                 hour=start_h,
                 minute=random.randint(5, 25),
-                tzinfo=timezone.utc,
+                tzinfo=MSK_TZ,
             )
         else:
             # Active hours right now: schedule for now + interval or quick lead-in (10-25 min)
             lead = max(10, min(interval_minutes, 30))
-            target_dt = now_utc + datetime.timedelta(minutes=lead + random.randint(-3, 8))
+            target_dt_msk = now_msk + datetime.timedelta(minutes=lead + random.randint(-3, 8))
 
-    # 3. Check if target_dt is past end_h of that day
-    if target_dt.hour >= end_h:
-        next_day = target_dt.date() + datetime.timedelta(days=1)
-        target_dt = datetime.datetime(
+    # 3. Check if target_dt_msk is past end_h of that day
+    if target_dt_msk.hour >= end_h:
+        next_day = target_dt_msk.date() + datetime.timedelta(days=1)
+        target_dt_msk = datetime.datetime(
             year=next_day.year,
             month=next_day.month,
             day=next_day.day,
             hour=start_h,
             minute=random.randint(5, 25),
-            tzinfo=timezone.utc,
+            tzinfo=MSK_TZ,
         )
-    elif target_dt.hour < start_h:
-        target_dt = target_dt.replace(hour=start_h, minute=random.randint(5, 25))
+    elif target_dt_msk.hour < start_h:
+        target_dt_msk = target_dt_msk.replace(hour=start_h, minute=random.randint(5, 25))
 
-    # 4. Final safety guard: ensure target_dt is in the future
-    if target_dt <= now_utc:
-        target_dt = now_utc + datetime.timedelta(minutes=5)
+    # 4. Final safety guard: ensure target_dt_msk is at least 3 minutes in the future
+    if target_dt_msk <= now_msk:
+        target_dt_msk = now_msk + datetime.timedelta(minutes=5)
 
-    return target_dt.isoformat()
+    # 5. Convert to UTC ISO format for standard persistence and querying
+    target_dt_utc = target_dt_msk.astimezone(timezone.utc)
+    return target_dt_utc.isoformat()
 
 
 async def send_telegram_alert(message: str, parse_mode: Optional[str] = "HTML", is_alert: bool = False):

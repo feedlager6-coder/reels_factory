@@ -89,29 +89,65 @@ def cleanup_volume_storage() -> Dict[str, Any]:
             except Exception:
                 pass
 
-        # 3. Clean rendered reels: keep only 2 newest files
+        # 3. Clean rendered reels safely:
+        # Never delete rendered files of active videos (APPROVED or NEEDS_REVIEW) waiting in queue!
         rendered_dir = resolved / "rendered"
         if rendered_dir.exists():
             try:
-                rendered_files = sorted(rendered_dir.glob("*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True)
-                for f in rendered_files[2:]:
-                    sz = f.stat().st_size
-                    f.unlink()
-                    freed_bytes += sz
-                    cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+                active_rendered = set()
+                try:
+                    from modules.database import get_db_connection
+                    with get_db_connection() as conn:
+                        rows = conn.execute(
+                            "SELECT rendered_path FROM videos WHERE status IN ('APPROVED', 'NEEDS_REVIEW') AND rendered_path IS NOT NULL"
+                        ).fetchall()
+                        for r in rows:
+                            if r["rendered_path"]:
+                                active_rendered.add(Path(r["rendered_path"]).resolve())
+                except Exception:
+                    pass
+
+                for f in rendered_dir.glob("*.mp4"):
+                    try:
+                        resolved_f = f.resolve()
+                        if resolved_f not in active_rendered:
+                            sz = f.stat().st_size
+                            f.unlink()
+                            freed_bytes += sz
+                            cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
-        # 4. Clean raw queue files older than 5 newest
+        # 4. Clean raw queue files safely:
+        # Protect raw files that belong to unrendered 'NEW' videos
         raw_dir = resolved / "raw"
         if raw_dir.exists():
             try:
-                raw_files = sorted(raw_dir.glob("*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True)
-                for f in raw_files[5:]:
-                    sz = f.stat().st_size
-                    f.unlink()
-                    freed_bytes += sz
-                    cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+                active_raw = set()
+                try:
+                    from modules.database import get_db_connection
+                    with get_db_connection() as conn:
+                        rows = conn.execute(
+                            "SELECT raw_path FROM videos WHERE status = 'NEW' AND raw_path IS NOT NULL"
+                        ).fetchall()
+                        for r in rows:
+                            if r["raw_path"]:
+                                active_raw.add(Path(r["raw_path"]).resolve())
+                except Exception:
+                    pass
+
+                for f in raw_dir.glob("*.mp4"):
+                    try:
+                        resolved_f = f.resolve()
+                        if resolved_f not in active_raw:
+                            sz = f.stat().st_size
+                            f.unlink()
+                            freed_bytes += sz
+                            cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
