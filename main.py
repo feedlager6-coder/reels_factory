@@ -35,7 +35,13 @@ from modules.database import (
     init_db,
     update_video,
 )
-from modules.publisher import check_and_refresh_token, publish_due_video, schedule_video_time
+from modules.publisher import (
+    check_and_refresh_token,
+    publish_due_video,
+    reschedule_overdue_videos,
+    schedule_video_time,
+    send_telegram_alert,
+)
 from modules.renderer import RENDER_LOCK, get_duration, render_reel
 from modules.reviewer import review_video
 from modules.studio_ui import app as studio_app, cleanup_old_test_renders
@@ -302,6 +308,58 @@ async def publisher_worker_loop():
                     check_and_refresh_token(acc)
                 except Exception as e:
                     logger.warning(f"Token refresh check failed for {acc}: {e}")
+
+                acc_state = get_account_state(acc)
+                if acc_state and acc_state.get("is_paused"):
+                    logger.debug(f"Account '{acc}' is paused. Skipping scheduled publishing.")
+                    continue
+
+                # 1. Overdue queue check: if >= 2 videos are overdue (> 20 min), reschedule safely to avoid burst
+                now_utc = datetime.datetime.now(timezone.utc)
+                cutoff_20m = (now_utc - datetime.timedelta(minutes=20)).isoformat()
+                from modules.database import get_db_connection
+                with get_db_connection() as conn:
+                    overdue_rows = conn.execute(
+                        "SELECT id FROM videos WHERE status = 'APPROVED' AND account_name = ? AND scheduled_at < ?",
+                        (acc, cutoff_20m),
+                    ).fetchall()
+
+                if len(overdue_rows) >= 2:
+                    logger.info(f"⏰ Found {len(overdue_rows)} overdue approved videos for '{acc}' (>20m). Rescheduling...")
+                    rescheduled = reschedule_overdue_videos(acc, cfg, min_overdue_minutes=20)
+                    if rescheduled:
+                        await send_telegram_alert(
+                            f"⏰ <b>График публикаций для {acc} автоматически обновлён</b>\n\n"
+                            f"Перенесено просроченных роликов: <b>{len(rescheduled)}</b> шт.\n"
+                            f"Ближайший выйдет: <code>{rescheduled[0]['human_time']}</code>",
+                            is_alert=False,
+                        )
+
+                # 2. Anti-burst protection: check last_post_at from account state
+                acc_cfg = cfg.get("accounts", {}).get(acc, {})
+                hours_str = acc_cfg.get("active_hours", "09:00-23:00")
+                posts_per_day = max(1, int(acc_cfg.get("posts_per_day", 3)))
+                try:
+                    start_h, end_h = [int(x.split(":")[0]) for x in hours_str.split("-")]
+                except Exception:
+                    start_h, end_h = 9, 23
+                total_active_minutes = max(60, (end_h - start_h) * 60)
+                interval_minutes = max(15, total_active_minutes // posts_per_day)
+                min_gap_minutes = max(15, min(30, interval_minutes // 2))
+
+                last_post_at_str = acc_state.get("last_post_at") if acc_state else None
+                if last_post_at_str:
+                    try:
+                        lp_dt = datetime.datetime.fromisoformat(last_post_at_str.replace("Z", "+00:00"))
+                        if lp_dt.tzinfo is None:
+                            lp_dt = lp_dt.replace(tzinfo=timezone.utc)
+                        elapsed_sec = (now_utc - lp_dt).total_seconds()
+                        if elapsed_sec < min_gap_minutes * 60:
+                            logger.info(f"⏳ Anti-burst: last post for '{acc}' was {int(elapsed_sec // 60)}m ago (< {min_gap_minutes}m min gap). Postponing next post.")
+                            reschedule_overdue_videos(acc, cfg, min_overdue_minutes=0)
+                            continue
+                    except Exception as ex:
+                        logger.warning(f"Error checking last_post_at anti-burst for {acc}: {ex}")
 
                 due_videos = get_due_approved_videos(acc)
                 if due_videos:

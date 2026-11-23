@@ -12,6 +12,7 @@ import requests
 
 from modules.config import load_config
 from modules.database import (
+    DB_WRITE_LOCK,
     get_account_state,
     get_daily_posted_count,
     get_daily_scheduled_count,
@@ -212,7 +213,11 @@ def format_scheduled_time_human(iso_str: Optional[str]) -> str:
         return str(iso_str)
 
 
-def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None) -> str:
+def schedule_video_time(
+    account_name: str,
+    cfg: Optional[Dict[str, Any]] = None,
+    db_path: Optional[Path] = None,
+) -> str:
     """
     Computes scheduled_at ISO UTC time based on active hours (in MSK), posts_per_day,
     existing approved schedule for this account, and jitter.
@@ -240,7 +245,7 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
 
     # 1. Query the latest scheduled video for this account
     latest_sched_dt_msk = None
-    with get_db_connection() as conn:
+    with get_db_connection(db_path) as conn:
         row = conn.execute(
             """
             SELECT scheduled_at FROM videos 
@@ -301,8 +306,8 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
 
     while days_checked < max_days_forward:
         cand_date_str = candidate_dt_msk.strftime("%Y-%m-%d")
-        posted_count = get_daily_posted_count(account_name=account_name, target_date=cand_date_str)
-        scheduled_count = get_daily_scheduled_count(account_name=account_name, target_date=cand_date_str)
+        posted_count = get_daily_posted_count(account_name=account_name, target_date=cand_date_str, db_path=db_path)
+        scheduled_count = get_daily_scheduled_count(account_name=account_name, target_date=cand_date_str, db_path=db_path)
         total_on_day = posted_count + scheduled_count
 
         # If day is already full OR candidate time is at or beyond end_h:
@@ -333,6 +338,78 @@ def schedule_video_time(account_name: str, cfg: Optional[Dict[str, Any]] = None)
     # 5. Convert to UTC ISO format for standard persistence and querying
     candidate_dt_utc = candidate_dt_msk.astimezone(timezone.utc)
     return candidate_dt_utc.isoformat()
+
+
+def reschedule_overdue_videos(
+    account_name: str,
+    cfg: Optional[Dict[str, Any]] = None,
+    min_overdue_minutes: int = 10,
+    db_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Finds all APPROVED videos for account_name whose scheduled_at is in the past
+    (earlier than now - min_overdue_minutes), sorted by scheduled_at ASC, id ASC.
+    Reschedules them sequentially to future safe slots using schedule_video_time(account_name, cfg).
+    Guarantees no bursts and preserves natural interval and active hours.
+    Returns list of dicts: [{"id": vid_id, "scheduled_at": new_time, "human_time": format_scheduled_time_human(new_time)}]
+    """
+    if cfg is None:
+        cfg = load_config()
+
+    now_dt = datetime.datetime.now(timezone.utc)
+    cutoff_dt = now_dt - datetime.timedelta(minutes=min_overdue_minutes)
+
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, scheduled_at FROM videos
+                WHERE status = 'APPROVED'
+                  AND account_name = ?
+                ORDER BY scheduled_at ASC, id ASC
+                """,
+                (account_name,),
+            ).fetchall()
+
+            overdue_ids: List[int] = []
+            for r in rows:
+                sched_str = r["scheduled_at"]
+                if not sched_str:
+                    overdue_ids.append(r["id"])
+                    continue
+                try:
+                    dt = datetime.datetime.fromisoformat(sched_str.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt < cutoff_dt:
+                        overdue_ids.append(r["id"])
+                except Exception:
+                    if sched_str < cutoff_dt.isoformat():
+                        overdue_ids.append(r["id"])
+
+            if not overdue_ids:
+                return []
+
+            # Temporarily clear scheduled_at for overdue videos so schedule_video_time computes clean slots
+            placeholders = ",".join(["?"] * len(overdue_ids))
+            conn.execute(
+                f"UPDATE videos SET scheduled_at = NULL WHERE id IN ({placeholders})",
+                overdue_ids,
+            )
+            conn.commit()
+
+        results: List[Dict[str, Any]] = []
+        for vid_id in overdue_ids:
+            new_sched = schedule_video_time(account_name, cfg, db_path=db_path)
+            update_video(vid_id, scheduled_at=new_sched, db_path=db_path)
+            human_time = format_scheduled_time_human(new_sched)
+            results.append({
+                "id": vid_id,
+                "scheduled_at": new_sched,
+                "human_time": human_time,
+            })
+
+    return results
 
 
 async def send_telegram_alert(message: str, parse_mode: Optional[str] = "HTML", is_alert: bool = False):

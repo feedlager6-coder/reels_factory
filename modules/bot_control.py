@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from aiogram import Bot, Dispatcher, F, types
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     BotCommand,
@@ -137,6 +138,7 @@ def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str
             {
                 "name": acc_name,
                 "is_paused": bool(state.get("is_paused", 0)),
+                "pause_reason": str(state.get("pause_reason", "") or ""),
                 "posts_per_day": int(a_cfg.get("posts_per_day", 3)),
                 "default_caption": str(a_cfg.get("default_caption", "")),
             }
@@ -184,7 +186,7 @@ def get_settings_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
             InlineKeyboardButton(text="✏️ Базовая подпись", callback_data="menu_base_caption"),
         ],
         [
-            InlineKeyboardButton(text="⏸️ Пауза аккаунтов", callback_data="menu_pause_resume"),
+            InlineKeyboardButton(text="⏸️ Пауза аккаунтов", callback_data="menu_pause"),
             InlineKeyboardButton(text="⚠️ Ошибки", callback_data="view_failed_errors"),
         ],
         [InlineKeyboardButton(text="💾 Диск и очистка", callback_data="menu_disk")],
@@ -623,7 +625,12 @@ async def show_pause_menu(target: types.Message | types.CallbackQuery):
     for a in accounts:
         acc = a["name"]
         is_paused = a["is_paused"]
-        status = "⏸️ На паузе" if is_paused else "✅ Активен"
+        reason = a.get("pause_reason", "").strip()
+        if is_paused:
+            status = f"⏸️ На паузе (<i>{html.escape(reason)}</i>)" if reason else "⏸️ На паузе"
+        else:
+            status = "✅ Активен"
+
         action_btn = (
             InlineKeyboardButton(text=f"▶️ Возобновить {acc}", callback_data=f"resume_acc_{acc}")
             if is_paused
@@ -632,10 +639,22 @@ async def show_pause_menu(target: types.Message | types.CallbackQuery):
         text += f"• <code>{html.escape(acc)}</code>: {status}\n"
         buttons.append([action_btn])
 
+    buttons.append([InlineKeyboardButton(text="⚙️ Назад в управление", callback_data="open_settings")])
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+
     if isinstance(target, types.CallbackQuery):
-        await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
-        await target.answer()
+        try:
+            await target.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest as e:
+            if "message is not modified" not in str(e).lower():
+                await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        finally:
+            try:
+                await target.answer()
+            except Exception:
+                pass
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -1335,18 +1354,21 @@ async def cmd_autopilot(message: types.Message):
 # --- Handlers: Pause / Resume ---
 
 @dp.message(F.text == "⏸️ Пауза / Пуск")
-async def cmd_pause_menu_btn(message: types.Message):
-    if not is_admin(message.from_user.id):
+@dp.callback_query(F.data.in_({"menu_pause", "menu_pause_resume"}))
+async def cmd_pause_menu_btn(target: types.Message | types.CallbackQuery):
+    user_id = target.from_user.id if target.from_user else 0
+    if not is_admin(user_id):
         return
-    await show_pause_menu(message)
+    await show_pause_menu(target)
 
 
 @dp.callback_query(F.data.startswith("pause_acc_"))
 async def cb_pause_acc(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
-    acc = callback.data.replace("pause_acc_", "")
-    set_account_paused(acc, True, reason="Manual pause from bot")
+    acc = callback.data.removeprefix("pause_acc_")
+    init_account(acc)
+    set_account_paused(acc, True, reason="Ручная пауза из бота")
     await callback.answer(f"{acc} на паузе")
     await show_pause_menu(callback)
 
@@ -1355,8 +1377,20 @@ async def cb_pause_acc(callback: types.CallbackQuery):
 async def cb_resume_acc(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
-    acc = callback.data.replace("resume_acc_", "")
+    acc = callback.data.removeprefix("resume_acc_")
+    init_account(acc)
     set_account_paused(acc, False)
+
+    from modules.publisher import reschedule_overdue_videos
+    cfg = load_config()
+    rescheduled = reschedule_overdue_videos(acc, cfg)
+    if rescheduled:
+        await callback.message.answer(
+            f"▶️ <b>Аккаунт <code>{html.escape(acc)}</code> возобновлён!</b>\n\n"
+            f"⏰ <b>Перенесено просроченных роликов:</b> {len(rescheduled)} шт.\n"
+            f"Ближайший запланирован на: <code>{rescheduled[0]['human_time']}</code>",
+            parse_mode="HTML",
+        )
     await callback.answer(f"{acc} возобновлён")
     await show_pause_menu(callback)
 
@@ -1370,7 +1404,8 @@ async def cmd_pause(message: types.Message):
         await show_pause_menu(message)
         return
     acc = parts[1]
-    set_account_paused(acc, True, reason="Manual pause from bot")
+    init_account(acc)
+    set_account_paused(acc, True, reason="Ручная пауза из бота")
     await message.answer(f"⏸️ Аккаунт <code>{html.escape(acc)}</code> поставлен на паузу.", parse_mode="HTML")
 
 
@@ -1383,8 +1418,21 @@ async def cmd_resume(message: types.Message):
         await show_pause_menu(message)
         return
     acc = parts[1]
+    init_account(acc)
     set_account_paused(acc, False)
-    await message.answer(f"▶️ Аккаунт <code>{html.escape(acc)}</code> возобновлён.", parse_mode="HTML")
+
+    from modules.publisher import reschedule_overdue_videos
+    cfg = load_config()
+    rescheduled = reschedule_overdue_videos(acc, cfg)
+    if rescheduled:
+        await message.answer(
+            f"▶️ <b>Аккаунт <code>{html.escape(acc)}</code> возобновлён!</b>\n\n"
+            f"⏰ <b>Перенесено просроченных роликов:</b> {len(rescheduled)} шт.\n"
+            f"Ближайший запланирован на: <code>{rescheduled[0]['human_time']}</code>",
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer(f"▶️ Аккаунт <code>{html.escape(acc)}</code> возобновлён.", parse_mode="HTML")
 
 
 # --- Handlers: Channels Management ---

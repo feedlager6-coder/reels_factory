@@ -1,0 +1,38 @@
+# ==============================================================================
+# Multi-User Isolated Deployment for Reels Factory on VPS
+# Each user runs in their own isolated container with separate persistent /app/data,
+# independent SQLite database, tokens, logs, and custom configs.
+# ==============================================================================
+
+services:
+  user1_owner:
+    build: .
+    container_name: reels_user1_owner
+    restart: unless-stopped
+    mem_limit: 1500m
+    env_file:
+      - ./instances/user1/.env
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./instances/user1/data:/app/data
+    networks:
+      - reels_net
+
+  user2_friend:
+    build: .
+    container_name: reels_user2_friend
+    restart: unless-stopped
+    mem_limit: 1500m
+    env_file:
+      - ./instances/user2/.env
+    ports:
+      - "8082:8080"
+    volumes:
+      - ./instances/user2/data:/app/data
+    networks:
+      - reels_net
+
+networks:
+  reels_net:
+    driver: bridge

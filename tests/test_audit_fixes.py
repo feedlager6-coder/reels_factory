@@ -289,6 +289,114 @@ class TestAuditFixes(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_reschedule_overdue_videos(self):
+        import gc
+        import tempfile
+        from datetime import datetime, timezone, timedelta
+        from modules.database import init_db, add_video, update_video
+        from modules.publisher import reschedule_overdue_videos, MSK_TZ
+
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+        try:
+            init_db(temp_db)
+            cfg = {
+                "accounts": {
+                    "test_acc": {
+                        "active_hours": "09:00-23:00",
+                        "posts_per_day": 3,
+                        "jitter_minutes": 5,
+                    }
+                }
+            }
+
+            now_utc = datetime.now(timezone.utc)
+            v1 = add_video("src_overdue_1", raw_path="test1.mp4", account_name="test_acc", db_path=temp_db)
+            v2 = add_video("src_overdue_2", raw_path="test2.mp4", account_name="test_acc", db_path=temp_db)
+            v3 = add_video("src_overdue_3", raw_path="test3.mp4", account_name="test_acc", db_path=temp_db)
+
+            update_video(v1, status="APPROVED", scheduled_at=(now_utc - timedelta(hours=2)).isoformat(), db_path=temp_db)
+            update_video(v2, status="APPROVED", scheduled_at=(now_utc - timedelta(hours=1)).isoformat(), db_path=temp_db)
+            update_video(v3, status="APPROVED", scheduled_at=(now_utc - timedelta(minutes=30)).isoformat(), db_path=temp_db)
+
+            rescheduled = reschedule_overdue_videos("test_acc", cfg, min_overdue_minutes=10, db_path=temp_db)
+            self.assertEqual(len(rescheduled), 3)
+
+            for item in rescheduled:
+                sched_dt = datetime.fromisoformat(item["scheduled_at"].replace("Z", "+00:00"))
+                self.assertGreater(sched_dt, now_utc)
+
+                dt_msk = sched_dt.astimezone(MSK_TZ)
+                self.assertGreaterEqual(dt_msk.hour, 9)
+                self.assertLess(dt_msk.hour, 23)
+        finally:
+            gc.collect()
+            temp_db.unlink(missing_ok=True)
+
+    def test_pause_resume_menu_and_db_state(self):
+        import gc
+        import tempfile
+        from modules.database import init_db, init_account, set_account_paused, get_account_state
+
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+        try:
+            init_db(temp_db)
+            init_account("brand_new_acc", db_path=temp_db)
+
+            state = get_account_state("brand_new_acc", db_path=temp_db)
+            self.assertFalse(bool(state.get("is_paused")))
+
+            set_account_paused("brand_new_acc", True, reason="Manual pause", db_path=temp_db)
+            state_paused = get_account_state("brand_new_acc", db_path=temp_db)
+            self.assertTrue(bool(state_paused.get("is_paused")))
+            self.assertEqual(state_paused.get("pause_reason"), "Manual pause")
+
+            set_account_paused("brand_new_acc", False, db_path=temp_db)
+            state_resumed = get_account_state("brand_new_acc", db_path=temp_db)
+            self.assertFalse(bool(state_resumed.get("is_paused")))
+            self.assertEqual(state_resumed.get("pause_reason", ""), "")
+        finally:
+            gc.collect()
+            temp_db.unlink(missing_ok=True)
+
+    def test_studio_get_index_headers_and_inputs(self):
+        import base64
+        valid_auth = base64.b64encode(b"testadmin:secret123").decode("ascii")
+        client = TestClient(app, raise_server_exceptions=False)
+        resp = client.get("/", headers={"Authorization": f"Basic {valid_auth}"})
+        self.assertEqual(resp.status_code, 200)
+
+        # 1. Cache-Control headers
+        self.assertIn("no-store", resp.headers.get("cache-control", "").lower())
+        self.assertIn("no-cache", resp.headers.get("cache-control", "").lower())
+
+        # 2. Contains musicUploadInput, previewCircleInput, bgUploadInput, coverFileInput
+        html_text = resp.text
+        self.assertIn('id="musicUploadInput"', html_text)
+        self.assertIn('id="previewCircleInput"', html_text)
+        self.assertIn('id="bgUploadInput"', html_text)
+        self.assertIn('id="coverFileInput"', html_text)
+        self.assertIn('overflow-y: visible !important;', html_text)
+
+    def test_preview_circle_api(self):
+        import base64
+        import io
+        valid_auth = base64.b64encode(b"testadmin:secret123").decode("ascii")
+        client = TestClient(app, raise_server_exceptions=False)
+        fake_video = io.BytesIO(b"fake video content for test")
+        resp_upload = client.post(
+            "/api/assets/preview-circle/upload",
+            files={"file": ("test.txt", fake_video, "text/plain")},
+            headers={"Authorization": f"Basic {valid_auth}"},
+        )
+        self.assertEqual(resp_upload.status_code, 400)
+
+        resp_del = client.delete("/api/assets/preview-circle", headers={"Authorization": f"Basic {valid_auth}"})
+        self.assertEqual(resp_del.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

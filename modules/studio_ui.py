@@ -83,44 +83,24 @@ def is_valid_video_file(file_path: Path) -> bool:
 def get_test_circle_path() -> Path:
     """
     Returns path to a valid test circle video.
-    Validates files rigorously to prevent using truncated or corrupted files from Volume.
+    Checks data/uploads/preview_circle.mp4 FIRST (if uploaded by user for preview).
+    Falls back to assets/samples/test_circle.mp4 without copying to input_local.
+    Never pollutes data/input_local to avoid unintended publishing.
     """
-    input_local = PROJECT_ROOT / "data" / "input_local"
-    input_local.mkdir(parents=True, exist_ok=True)
+    # 1. Custom preview circle uploaded by user in studio
+    custom_preview = PROJECT_ROOT / "data" / "uploads" / "preview_circle.mp4"
+    if custom_preview.exists() and is_valid_video_file(custom_preview):
+        return custom_preview
+
     sample_file = PROJECT_ROOT / "assets" / "samples" / "test_circle.mp4"
-
-    local_test = input_local / "test_circle.mp4"
-
-    # If local_test exists, verify it is completely valid and not truncated
-    if local_test.exists():
-        if sample_file.exists() and local_test.stat().st_size != sample_file.stat().st_size:
-            # Corrupted / partially written copy from full volume
-            try:
-                local_test.unlink()
-            except Exception:
-                pass
-        elif is_valid_video_file(local_test):
-            return local_test
-        else:
-            try:
-                local_test.unlink()
-            except Exception:
-                pass
-
-    # Check any other user-uploaded videos in input_local
-    local_files = [p for p in (list(input_local.glob("*.mp4")) + list(input_local.glob("*.mov"))) if is_valid_video_file(p)]
-    if local_files:
-        return local_files[0]
-
-    # Re-copy sample_file to input_local if sample is valid
     if sample_file.exists() and is_valid_video_file(sample_file):
-        try:
-            shutil.copy2(sample_file, local_test)
-            if is_valid_video_file(local_test):
-                return local_test
-        except Exception as e:
-            logger.warning(f"Could not copy sample circle to input_local: {e}")
         return sample_file
+
+    input_local = PROJECT_ROOT / "data" / "input_local"
+    if input_local.exists():
+        local_files = [p for p in (list(input_local.glob("*.mp4")) + list(input_local.glob("*.mov"))) if is_valid_video_file(p)]
+        if local_files:
+            return local_files[0]
 
     raw_files = [p for p in (PROJECT_ROOT / "data" / "raw").glob("*.mp4") if is_valid_video_file(p)]
     if raw_files:
@@ -755,6 +735,59 @@ def api_delete_music(filename: str):
             pass
 
     return {"status": "ok"}
+
+
+@app.post("/api/assets/preview-circle/upload")
+async def api_upload_preview_circle(file: UploadFile = File(...)):
+    """Uploads a custom preview circle video for real-time interactive preview in studio."""
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in [".mp4", ".mov"]:
+        raise HTTPException(status_code=400, detail="Формат должен быть MP4 или MOV")
+
+    uploads_dir = PROJECT_ROOT / "data" / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    target_path = uploads_dir / "preview_circle.mp4"
+
+    try:
+        content = await file.read()
+        target_path.write_bytes(content)
+        if not is_valid_video_file(target_path):
+            target_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Загруженный файл не является валидным видео")
+
+        # Invalidate frame cache
+        if CACHE_DIR.exists():
+            for cf in CACHE_DIR.glob("preview_circle*"):
+                try:
+                    cf.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        return {"ok": True, "message": "Тестовый кружок успешно загружен"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error uploading preview circle: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/assets/preview-circle")
+def api_delete_preview_circle():
+    """Resets preview circle back to standard assets/samples/test_circle.mp4."""
+    target_path = PROJECT_ROOT / "data" / "uploads" / "preview_circle.mp4"
+    if target_path.exists():
+        try:
+            target_path.unlink()
+        except Exception as e:
+            logger.warning(f"Error removing preview_circle.mp4: {e}")
+
+    # Invalidate frame cache
+    if CACHE_DIR.exists():
+        for cf in CACHE_DIR.glob("preview_circle*"):
+            try:
+                cf.unlink(missing_ok=True)
+            except Exception:
+                pass
+    return {"ok": True, "message": "Сброшено к стандартному кружку"}
 
 
 class SetDefaultCoverRequest(BaseModel):
@@ -2366,6 +2399,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     /* Tablet & Smartphone Breakpoint (<= 900px) */
     @media (max-width: 900px) {
+      .tab-page {
+        height: auto !important;
+        min-height: calc(100vh - 54px);
+        overflow-y: visible !important;
+        padding-bottom: 96px;
+      }
+
       body {
         padding-bottom: calc(72px + env(safe-area-inset-bottom, 12px));
       }
@@ -2848,10 +2888,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <div class="bg-grid" id="bgGrid"></div>
 
-          <div class="dropzone" onclick="document.getElementById('bgUploadInput').click()">
+          <label for="bgUploadInput" class="dropzone" style="display: block; cursor: pointer;">
             <span>+ Загрузить видео-фон (MP4 / MOV)</span>
-            <input type="file" id="bgUploadInput" style="display: none;" accept="video/mp4,video/quicktime" onchange="uploadBackground(this)">
-          </div>
+            <input type="file" id="bgUploadInput" style="display: none;" accept="video/mp4,video/quicktime,.mp4,.mov" onchange="uploadBackground(this)">
+          </label>
 
           <div style="margin-top: 16px;">
             <div class="form-row">
@@ -2876,6 +2916,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               </div>
             </div>
           </div>
+        </div>
+
+        <!-- Section: Music (prominent card for mobile & desktop) -->
+        <div class="section-card" id="cardMusic">
+          <div class="section-title">
+            <span>🎵 Фоновая музыка (MP3 / WAV)</span>
+            <span class="section-badge">iOS & Web</span>
+          </div>
+          <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Список доступных треков (воспроизведение и удаление):</div>
+          <div id="musicList" style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px;"></div>
+          <label for="musicUploadInput" class="dropzone" style="display: block; cursor: pointer;">
+            <input type="file" id="musicUploadInput" accept="audio/*,.mp3,.m4a,.wav" style="display: none;" onchange="uploadMusic(this)">
+            <span>🎵 Нажмите или перетащите аудиофайл для добавления музыки</span>
+          </label>
         </div>
 
         <!-- Section: Banner -->
@@ -2937,6 +2991,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="section-title">
             <span>Кружок с видео</span>
             <span class="section-badge">Центр</span>
+          </div>
+
+          <div style="margin-bottom: 14px; padding: 10px 12px; background: rgba(255,255,255,0.03); border-radius: 8px; border: 1px solid var(--card-border);">
+            <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Тестовый кружок для интерактивного превью:</div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+              <label for="previewCircleInput" class="btn-secondary" style="font-size: 12px; padding: 6px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;">
+                🎬 Загрузить свой тестовый кружок для превью
+                <input type="file" id="previewCircleInput" accept="video/mp4,video/quicktime,.mp4,.mov" style="display: none;" onchange="uploadPreviewCircle(this)">
+              </label>
+              <button type="button" class="btn-secondary" style="font-size: 12px; padding: 6px 12px;" onclick="resetPreviewCircle()">
+                ↩️ Стандартный
+              </button>
+            </div>
+            <div id="previewCircleStatus" style="font-size: 11px; color: var(--accent); margin-top: 6px; display: none;"></div>
           </div>
 
           <div class="form-row">
@@ -3090,15 +3158,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <input type="checkbox" id="trim_start_silence" onchange="updateParam('trim_start_silence', this.checked);">
               <span class="slider"></span>
             </label>
-          </div>
-
-          <div style="margin-top: 14px; margin-bottom: 8px;">
-            <div class="form-label" style="margin-bottom: 6px;">Фоновые музыкальные треки:</div>
-            <div id="musicList" style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px;"></div>
-            <div class="dropzone" onclick="document.getElementById('musicUploadInput').click()">
-              <input type="file" id="musicUploadInput" accept="audio/*,.mp3,.m4a,.wav" style="display: none;" onchange="uploadMusic(this)">
-              🎵 Нажмите или перетащите MP3-трек для добавления музыки
-            </div>
           </div>
         </div>
 
@@ -3368,10 +3427,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div id="defaultCoverPathText" style="font-size: 12px; color: var(--text-muted); font-family: monospace;"></div>
 
             <div style="display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap;">
-              <input type="file" id="coverFileInput" accept="image/jpeg,image/png,image/webp" style="display: none;" onchange="uploadCoverFile(this)">
-              <button type="button" class="btn-primary" style="padding: 7px 16px; font-size: 13px;" onclick="document.getElementById('coverFileInput').click()">
+              <label for="coverFileInput" class="btn-primary" style="padding: 7px 16px; font-size: 13px; display: inline-flex; align-items: center; cursor: pointer;">
                 📁 Загрузить обложку для всех видео
-              </button>
+                <input type="file" id="coverFileInput" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" style="display: none;" onchange="uploadCoverFile(this)">
+              </label>
               <button type="button" id="btnDeleteCover" class="btn-secondary" style="color: var(--danger); padding: 7px 14px; font-size: 13px; display: none;" onclick="removeDefaultCover()">
                 🗑️ Удалить обложку
               </button>
@@ -4228,6 +4287,60 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    async function uploadPreviewCircle(input) {
+      if (!input.files || input.files.length === 0) return;
+      const file = input.files[0];
+      const formData = new FormData();
+      formData.append("file", file);
+      showToast("Загрузка тестового кружка...");
+      try {
+        const res = await fetch("/api/assets/preview-circle/upload", {
+          method: "POST",
+          body: formData,
+        });
+        if (res.ok) {
+          showToast("Тестовый кружок успешно загружен!");
+          const statusEl = document.getElementById("previewCircleStatus");
+          if (statusEl) {
+            statusEl.innerText = "Используется свой тестовый кружок";
+            statusEl.style.display = "block";
+          }
+          const prevImg = document.getElementById("prevCircleImg");
+          if (prevImg) {
+            prevImg.src = `/api/preview/circle-frame?t=${Date.now()}`;
+          }
+        } else {
+          const err = await res.json();
+          showToast(err.detail || "Ошибка загрузки тестового кружка");
+        }
+      } catch (e) {
+        showToast("Ошибка сети при загрузке");
+      } finally {
+        input.value = "";
+      }
+    }
+
+    async function resetPreviewCircle() {
+      try {
+        const res = await fetch("/api/assets/preview-circle", { method: "DELETE" });
+        if (res.ok) {
+          showToast("Сброшено к стандартному кружку");
+          const statusEl = document.getElementById("previewCircleStatus");
+          if (statusEl) {
+            statusEl.style.display = "none";
+          }
+          const prevImg = document.getElementById("prevCircleImg");
+          if (prevImg) {
+            prevImg.src = `/api/preview/circle-frame?t=${Date.now()}`;
+          }
+        } else {
+          showToast("Ошибка сброса кружка");
+        }
+      } catch (e) {
+        showToast("Ошибка сети");
+      }
+    }
+
     function toggleSafeZone() {
       const sz = document.getElementById("safeZone");
       sz.classList.toggle("active");
@@ -4854,7 +4967,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTMLResponse(HTML_TEMPLATE)
+    return HTMLResponse(
+        HTML_TEMPLATE,
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 def start_server(host: str = "127.0.0.1", port: int = 8080):

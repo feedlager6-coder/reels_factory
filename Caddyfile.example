@@ -1,0 +1,12 @@
+# ==============================================================================
+# Caddy Reverse Proxy with Automatic Let's Encrypt HTTPS
+# Routes subdomains to isolated user containers on VPS
+# ==============================================================================
+
+user1.yourdomain.com {
+    reverse_proxy localhost:8081
+}
+
+user2.yourdomain.com {
+    reverse_proxy localhost:8082
+}
