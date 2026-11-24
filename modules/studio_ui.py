@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from collections import deque
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +21,7 @@ import yaml
 from pydantic import BaseModel
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
@@ -44,6 +46,7 @@ from modules.config import (
     load_config,
     resolve_project_path,
     save_config,
+    unhide_asset,
 )
 from modules.database import (
     DB_WRITE_LOCK,
@@ -134,15 +137,27 @@ def cleanup_old_test_renders(rendered_dir: Path, keep_count: int = 3) -> None:
 
 
 # Token registry for direct media serving (/public_media/{token}.mp4)
+_PUBLIC_MEDIA_LOCK = threading.RLock()
 PUBLIC_MEDIA_TOKENS: Dict[str, Path] = {}
+PUBLIC_MEDIA_HITS: Dict[str, deque] = {}
 
 
 def register_public_media(token: str, path: Path) -> None:
-    PUBLIC_MEDIA_TOKENS[token] = path
+    with _PUBLIC_MEDIA_LOCK:
+        PUBLIC_MEDIA_TOKENS[token] = path
+        PUBLIC_MEDIA_HITS[token] = deque(maxlen=100)
 
 
 def unregister_public_media(token: str) -> None:
-    PUBLIC_MEDIA_TOKENS.pop(token, None)
+    with _PUBLIC_MEDIA_LOCK:
+        PUBLIC_MEDIA_TOKENS.pop(token, None)
+        PUBLIC_MEDIA_HITS.pop(token, None)
+
+
+def get_public_media_hits(token: str) -> List[Dict[str, Any]]:
+    with _PUBLIC_MEDIA_LOCK:
+        hits = PUBLIC_MEDIA_HITS.get(token)
+        return list(hits) if hits else []
 
 
 def _safe_filename(name: str) -> str:
@@ -153,21 +168,112 @@ def _safe_filename(name: str) -> str:
     return clean
 
 
-def _sanitize_media_upload_name(orig_name: Optional[str], fallback_stem: str, allowed_exts: tuple[str, ...]) -> str:
+_MIME_EXT_MAP = {
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/mp4a-latm": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/x-aac": ".aac",
+    "audio/3gpp": ".bin",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/ogg": ".ogg",
+    "application/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/flac": ".flac",
+    "audio/x-flac": ".flac",
+    "audio/x-caf": ".caf",
+    "audio/caf": ".caf",
+    "audio/webm": ".webm",
+    "video/webm": ".webm",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/x-m4v": ".m4v",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+
+
+def _sanitize_media_upload_name(
+    orig_name: Optional[str],
+    fallback_stem: str,
+    allowed_exts: tuple[str, ...],
+    content_type: Optional[str] = None,
+    allow_unknown_ext_fallback: Optional[str] = None,
+) -> str:
     """Produces a clean filesystem- and URL-safe filename preserving ASCII characters and allowed extension."""
     raw = Path(orig_name or fallback_stem)
     ext = raw.suffix.lower()
+    if ext not in allowed_exts and content_type:
+        ct_clean = content_type.split(";", 1)[0].strip().lower()
+        inferred = _MIME_EXT_MAP.get(ct_clean)
+        if inferred and inferred in allowed_exts:
+            ext = inferred
     if ext not in allowed_exts:
-        raise HTTPException(status_code=400, detail=f"Неподдерживаемый формат файла ({ext or 'unknown'}). Разрешены: {', '.join(allowed_exts)}")
+        if not ext and allow_unknown_ext_fallback and allow_unknown_ext_fallback in allowed_exts:
+            ct_clean = (content_type or "").split(";", 1)[0].strip().lower()
+            if (
+                not ct_clean
+                or ct_clean == "application/octet-stream"
+                or ct_clean.startswith("audio/")
+                or ct_clean.startswith("video/")
+            ):
+                ext = allow_unknown_ext_fallback
+        if ext not in allowed_exts:
+            raise HTTPException(status_code=400, detail=f"Неподдерживаемый формат файла ({ext or 'unknown'}). Разрешены: {', '.join(allowed_exts)}")
     ascii_stem = "".join(c if (c.isascii() and (c.isalnum() or c in ("-", "_"))) else "_" for c in raw.stem)
     ascii_stem = re.sub(r"_+", "_", ascii_stem).strip("_")[:36] or fallback_stem
     return f"{ascii_stem}{ext}"
 
 
+def _unique_target_path(upload_dir: Path, filename: str) -> Path:
+    """Returns upload_dir / filename if free, otherwise appends a short collision-free hex suffix."""
+    import uuid
+    candidate = upload_dir / filename
+    if not candidate.exists():
+        return candidate
+    p = Path(filename)
+    return upload_dir / f"{p.stem}_{uuid.uuid4().hex[:6]}{p.suffix}"
+
+
+async def _save_upload_stream(upload_file: UploadFile, dest: Path, max_bytes: int, empty_msg: str = "Загруженный файл пуст (0 байт)") -> int:
+    """Streams an UploadFile in 1 MB chunks to dest while enforcing a strict max size without buffering in RAM."""
+    total = 0
+    chunk_size = 1024 * 1024
+    try:
+        with open(dest, "wb") as out:
+            while True:
+                chunk = await upload_file.read(chunk_size)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Файл слишком большой (максимум {max_bytes // (1024 * 1024)} МБ)",
+                    )
+                out.write(chunk)
+        if total == 0:
+            raise HTTPException(status_code=400, detail=empty_msg)
+        return total
+    except Exception:
+        if dest.exists():
+            try:
+                dest.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
+
+
 class BasicAuthMiddleware(BaseHTTPMiddleware):
     """
     Protects Studio UI and API endpoints with HTTP Basic Auth.
-    Open without password: /health, /ping, and /public_media/* (needed by Meta Reels crawler, including HEAD).
+    Open without password: /health, /ping, /robots.txt, /favicon.ico, and /public_media/* (needed by Meta Reels crawler, including HEAD).
     """
     async def dispatch(self, request: Request, call_next):
         # Allow OPTIONS for CORS preflights
@@ -176,8 +282,8 @@ class BasicAuthMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
 
-        # Allow open access strictly to healthcheck and public media for Meta crawler (GET and HEAD)
-        if path in ("/health", "/ping") or path.startswith("/public_media/"):
+        # Allow open access strictly to healthcheck, crawler robots.txt, and public media for Meta crawler (GET and HEAD)
+        if path in ("/health", "/ping", "/robots.txt", "/favicon.ico") or path.startswith("/public_media/"):
             return await call_next(request)
 
         # Allow generic HEAD requests without auth (used by load balancers)
@@ -246,26 +352,71 @@ def health_check():
     return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
 
 
+@app.api_route("/robots.txt", methods=["GET", "HEAD"])
+def robots_txt():
+    """Explicitly allows Meta/Facebook/Instagram crawlers to fetch /public_media/*."""
+    body = (
+        "User-agent: facebookexternalhit\n"
+        "Allow: /public_media/\n\n"
+        "User-agent: Facebot\n"
+        "Allow: /public_media/\n\n"
+        "User-agent: meta-externalagent\n"
+        "Allow: /public_media/\n\n"
+        "User-agent: meta-externalfetcher\n"
+        "Allow: /public_media/\n\n"
+        "User-agent: *\n"
+        "Allow: /public_media/\n"
+        "Disallow: /api/\n"
+    )
+    return PlainTextResponse(body, headers={"Cache-Control": "public, max-age=3600"})
+
+
 @app.api_route("/public_media/{token_name}", methods=["GET", "HEAD"])
-def serve_public_media(token_name: str):
+def serve_public_media(token_name: str, request: Request = None):
     """
     Publicly serves rendered Reels and covers for Instagram Graph API download
-    with full HTTP Range request support. Does not require authentication.
+    with full HTTP Range request support, crawler telemetry, and proxy-safe headers.
     """
     token = token_name.split(".")[0]
-    if token not in PUBLIC_MEDIA_TOKENS:
-        raise HTTPException(status_code=404, detail="Media token not found or expired")
-    file_path = PUBLIC_MEDIA_TOKENS[token]
-    if not file_path.exists():
-        PUBLIC_MEDIA_TOKENS.pop(token, None)
-        raise HTTPException(status_code=404, detail="Media file missing")
+    method = request.method if request else "GET"
+    ua = request.headers.get("user-agent", "") if request else ""
+    rng = request.headers.get("range", "") if request else ""
 
-    ext = file_path.suffix.lower()
-    media_type = "video/mp4"
-    if ext in (".jpg", ".jpeg"):
-        media_type = "image/jpeg"
-    elif ext == ".png":
-        media_type = "image/png"
+    with _PUBLIC_MEDIA_LOCK:
+        file_path = PUBLIC_MEDIA_TOKENS.get(token)
+        if file_path is None:
+            logger.warning(f"📡 [public_media] 404 {method} /public_media/{token_name} ua={ua!r}")
+            raise HTTPException(status_code=404, detail="Media token not found or expired")
+        if not file_path.exists():
+            PUBLIC_MEDIA_TOKENS.pop(token, None)
+            PUBLIC_MEDIA_HITS.pop(token, None)
+            logger.warning(f"📡 [public_media] 404 missing file {method} /public_media/{token_name} ua={ua!r}")
+            raise HTTPException(status_code=404, detail="Media file missing")
+
+        ext = file_path.suffix.lower()
+        media_type = "video/mp4"
+        if ext in (".jpg", ".jpeg"):
+            media_type = "image/jpeg"
+        elif ext == ".png":
+            media_type = "image/png"
+
+        try:
+            file_size = file_path.stat().st_size
+        except Exception:
+            file_size = 0
+
+        hits_q = PUBLIC_MEDIA_HITS.get(token)
+        if hits_q is None:
+            hits_q = deque(maxlen=100)
+            PUBLIC_MEDIA_HITS[token] = hits_q
+        hits_q.append({
+            "ts": time.time(),
+            "method": method,
+            "ua": ua[:120],
+            "range": rng,
+        })
+
+    logger.info(f"📡 [public_media] serve {method} /public_media/{token_name} type={media_type} bytes={file_size} range={rng!r} ua={ua!r}")
 
     safe_filename = f"{token}{ext}" if ext else f"{token}.bin"
     return FileResponse(
@@ -273,6 +424,8 @@ def serve_public_media(token_name: str):
         media_type=media_type,
         headers={
             "Accept-Ranges": "bytes",
+            "Cache-Control": "public, max-age=3600, no-transform",
+            "Access-Control-Allow-Origin": "*",
             "Content-Disposition": f'inline; filename="{safe_filename}"',
         },
     )
@@ -697,16 +850,34 @@ def api_get_backgrounds(account: str):
 
 @app.post("/api/assets/backgrounds/{account}/upload")
 async def api_upload_background(account: str, file: UploadFile = File(...)):
+    import uuid
     safe_acc = _safe_filename(account)
-    safe_name = _sanitize_media_upload_name(file.filename, f"bg_{int(time.time())}", (".mp4", ".mov"))
+    safe_name = _sanitize_media_upload_name(
+        file.filename,
+        f"bg_{int(time.time())}",
+        (".mp4", ".mov"),
+        content_type=file.content_type,
+    )
     upload_dir = PROJECT_ROOT / "data" / "uploads" / "backgrounds" / safe_acc
     upload_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = upload_dir / f".tmp_bg_{uuid.uuid4().hex[:8]}{Path(safe_name).suffix}"
+    try:
+        await _save_upload_stream(file, tmp_path, max_bytes=120 * 1024 * 1024, empty_msg="Выбранный видео-фон пуст (0 байт)")
 
-    target_path = upload_dir / safe_name
-    with open(target_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+        valid = await asyncio.to_thread(is_valid_video_file, tmp_path)
+        if not valid:
+            raise HTTPException(status_code=400, detail="Загруженный файл не является валидным видео MP4/MOV")
 
-    return {"status": "ok", "filename": safe_name}
+        target_path = _unique_target_path(upload_dir, safe_name)
+        tmp_path.replace(target_path)
+        unhide_asset("backgrounds", target_path.name, account_name=safe_acc)
+        return {"status": "ok", "filename": target_path.name}
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 @app.delete("/api/assets/backgrounds/{account}/{filename}")
@@ -749,17 +920,100 @@ def api_get_music():
     return {"tracks": tracks}
 
 
+def _probe_audio_stream(media_path: Path) -> bool:
+    """Checks via ffprobe whether media_path contains at least one valid audio stream."""
+    try:
+        ffprobe_bin = get_ffprobe_bin()
+        res = subprocess.run(
+            [
+                ffprobe_bin, "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return res.returncode == 0 and "audio" in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def _convert_to_mp3_sync(src_path: Path, dst_mp3: Path) -> bool:
+    """Extracts / transcodes audio track from audio or video file to clean stereo 44.1 kHz MP3."""
+    try:
+        ffmpeg_bin = get_ffmpeg_bin()
+        res = subprocess.run(
+            [
+                ffmpeg_bin, "-y", "-threads", "1",
+                "-i", str(src_path),
+                "-vn", "-ac", "2", "-ar", "44100",
+                "-c:a", "libmp3lame", "-q:a", "2",
+                str(dst_mp3),
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        return res.returncode == 0 and dst_mp3.exists() and dst_mp3.stat().st_size > 100
+    except Exception as e:
+        logger.warning(f"Audio MP3 conversion failed for {src_path.name}: {e}")
+        return False
+
+
 @app.post("/api/assets/music/upload")
 async def api_upload_music(file: UploadFile = File(...)):
-    safe_name = _sanitize_media_upload_name(file.filename, f"track_{int(time.time())}", (".mp3", ".wav", ".m4a", ".aac", ".ogg"))
+    import uuid
+    # .ogg is converted to .mp3 so iOS Safari <audio> preview and FFmpeg both work cleanly
+    direct_audio_exts = (".mp3", ".wav", ".m4a", ".aac")
+    convertible_exts = (".ogg", ".flac", ".opus", ".caf", ".webm", ".mp4", ".mov", ".m4v", ".bin")
+    all_exts = direct_audio_exts + convertible_exts
+
+    safe_name = _sanitize_media_upload_name(
+        file.filename,
+        f"track_{int(time.time())}",
+        all_exts,
+        content_type=file.content_type,
+        allow_unknown_ext_fallback=".bin",
+    )
     upload_dir = PROJECT_ROOT / "data" / "uploads" / "music"
     upload_dir.mkdir(parents=True, exist_ok=True)
+    ext = Path(safe_name).suffix.lower()
+    stem = Path(safe_name).stem
 
-    target_path = upload_dir / safe_name
-    with open(target_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    tmp_src = upload_dir / f".tmp_in_{uuid.uuid4().hex[:8]}{ext}"
+    tmp_out = upload_dir / f".tmp_out_{uuid.uuid4().hex[:8]}.mp3"
+    try:
+        await _save_upload_stream(file, tmp_src, max_bytes=60 * 1024 * 1024, empty_msg="Загруженный аудиофайл пуст (0 байт)")
+        has_audio = await asyncio.to_thread(_probe_audio_stream, tmp_src)
+        if not has_audio:
+            raise HTTPException(
+                status_code=400,
+                detail="В выбранном файле не найдена аудиодорожка или формат повреждён",
+            )
 
-    return {"status": "ok", "filename": safe_name}
+        if ext in convertible_exts:
+            ok = await asyncio.to_thread(_convert_to_mp3_sync, tmp_src, tmp_out)
+            if not ok:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Не удалось извлечь или сконвертировать аудиодорожку в MP3",
+                )
+            final_path = _unique_target_path(upload_dir, f"{stem}.mp3")
+            tmp_out.replace(final_path)
+            unhide_asset("music", final_path.name)
+            return {"status": "ok", "filename": final_path.name, "converted": True}
+
+        final_path = _unique_target_path(upload_dir, safe_name)
+        tmp_src.replace(final_path)
+        unhide_asset("music", final_path.name)
+        return {"status": "ok", "filename": final_path.name, "converted": False}
+    finally:
+        for t in (tmp_src, tmp_out):
+            if t.exists():
+                try:
+                    t.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
 
 @app.delete("/api/assets/music/{filename}")
@@ -790,20 +1044,28 @@ def api_delete_music(filename: str):
 @app.post("/api/assets/preview-circle/upload")
 async def api_upload_preview_circle(file: UploadFile = File(...)):
     """Uploads a custom preview circle video for real-time interactive preview in studio."""
-    ext = Path(file.filename or "").suffix.lower()
-    if ext not in [".mp4", ".mov"]:
+    import uuid
+    safe_name = _sanitize_media_upload_name(
+        file.filename,
+        f"preview_{int(time.time())}",
+        (".mp4", ".mov", ".m4v"),
+        content_type=file.content_type,
+    )
+    if Path(safe_name).suffix.lower() not in (".mp4", ".mov", ".m4v"):
         raise HTTPException(status_code=400, detail="Формат должен быть MP4 или MOV")
 
     uploads_dir = PROJECT_ROOT / "data" / "uploads"
     uploads_dir.mkdir(parents=True, exist_ok=True)
     target_path = uploads_dir / "preview_circle.mp4"
+    tmp_path = uploads_dir / f".tmp_preview_{uuid.uuid4().hex[:8]}{Path(safe_name).suffix.lower()}"
 
     try:
-        content = await file.read()
-        target_path.write_bytes(content)
-        if not is_valid_video_file(target_path):
-            target_path.unlink(missing_ok=True)
+        await _save_upload_stream(file, tmp_path, max_bytes=60 * 1024 * 1024, empty_msg="Загруженный видеофайл пуст (0 байт)")
+        valid = await asyncio.to_thread(is_valid_video_file, tmp_path)
+        if not valid:
             raise HTTPException(status_code=400, detail="Загруженный файл не является валидным видео")
+
+        tmp_path.replace(target_path)
 
         # Invalidate frame cache
         if CACHE_DIR.exists():
@@ -818,6 +1080,12 @@ async def api_upload_preview_circle(file: UploadFile = File(...)):
     except Exception as e:
         logger.error(f"Error uploading preview circle: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 @app.delete("/api/assets/preview-circle")
@@ -868,14 +1136,14 @@ def api_get_covers():
                             "name": p.name,
                             "rel_path": rel_path,
                             "size_kb": round(p.stat().st_size / 1024, 1),
-                            "url": f"/api/preview/cover/{p.name}",
+                            "url": f"/api/preview/cover/{quote(p.name)}",
                         })
     cfg = load_config(CONFIG_PATH)
     default_cover = cfg.get("default_cover") or cfg.get("paths", {}).get("default_cover", "")
     return {
         "covers": covers,
         "default_cover": default_cover,
-        "default_cover_url": f"/api/preview/cover/{Path(default_cover).name}" if default_cover else None,
+        "default_cover_url": f"/api/preview/cover/{quote(Path(default_cover).name)}" if default_cover else None,
     }
 
 
@@ -892,123 +1160,77 @@ def api_preview_cover(filename: str):
     raise HTTPException(status_code=404, detail="Cover file not found")
 
 
+def _ffmpeg_cover_fallback_sync(temp_input: Path, target_path: Path, tmp_recomp: Path) -> bool:
+    """Converts fallback cover image to baseline 1080x1920 YUV420p JPEG without EXIF/ICC."""
+    try:
+        ffmpeg_bin = get_ffmpeg_bin()
+        cmd = [
+            ffmpeg_bin, "-y", "-threads", "1", "-i", str(temp_input),
+            "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
+            "-pix_fmt", "yuvj420p", "-map_metadata", "-1",
+            "-q:v", "2",
+            str(target_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=15)
+        if res.returncode == 0 and target_path.exists() and target_path.stat().st_size > 0:
+            if target_path.stat().st_size > 8 * 1024 * 1024:
+                res2 = subprocess.run([
+                    ffmpeg_bin, "-y", "-threads", "1", "-i", str(target_path),
+                    "-pix_fmt", "yuvj420p", "-map_metadata", "-1",
+                    "-q:v", "5",
+                    str(tmp_recomp),
+                ], capture_output=True, timeout=15)
+                if res2.returncode == 0 and tmp_recomp.exists() and tmp_recomp.stat().st_size > 0:
+                    tmp_recomp.replace(target_path)
+            return True
+    except Exception as fe:
+        logger.warning(f"FFmpeg fallback failed for cover: {fe}")
+    return False
+
+
 @app.post("/api/assets/covers/upload")
 async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = Query(True)):
     """
-    Uploads a cover image, automatically corrects EXIF rotation,
-    crops/resizes to standard 9:16 vertical 1080x1920 JPEG for Meta Reels API,
+    Uploads a cover image (streamed without RAM spikes), automatically corrects EXIF rotation,
+    crops/resizes to standard 9:16 vertical 1080x1920 sRGB 4:2:0 JPEG for Meta Reels API,
     and backs up to assets/covers.
     """
+    import uuid
+    from modules.publisher import prepare_meta_compliant_cover
+
     upload_dir = PROJECT_ROOT / "data" / "uploads" / "covers"
     upload_dir.mkdir(parents=True, exist_ok=True)
     assets_dir = PROJECT_ROOT / "assets" / "covers"
     assets_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-
-    import re, uuid, time, io, subprocess
-    from PIL import Image, ImageOps
     orig_stem = Path(file.filename or "cover").stem
     safe_stem = "".join([c for c in orig_stem if c.isascii() and (c.isalnum() or c in ("-", "_"))])[:24] or f"cover_{int(time.time())}"
     target_filename = f"{safe_stem}_{uuid.uuid4().hex[:8]}.jpg"
     target_path = upload_dir / target_filename
+    temp_input = upload_dir / f".tmp_in_{uuid.uuid4().hex[:8]}"
+    tmp_recomp = upload_dir / f".tmp_recomp_{uuid.uuid4().hex[:8]}.jpg"
 
     processed = False
     try:
-        img = Image.open(io.BytesIO(raw_bytes))
-
-        # 1. Correct EXIF orientation (crucial for smartphone portrait photos)
-        try:
-            img = ImageOps.exif_transpose(img)
-        except Exception:
-            pass
-
-        # 2. Convert to standard RGB (handle alpha, grayscale, palette, CMYK)
-        if img.mode in ("RGBA", "LA", "P"):
-            bg = Image.new("RGB", img.size, (0, 0, 0))
-            if "A" in img.mode:
-                bg.paste(img, mask=img.split()[-1])
-            else:
-                bg.paste(img.convert("RGB"))
-            img = bg
-        elif img.mode != "RGB":
-            img = img.convert("RGB")
-
-        # 3. Fit and center-crop to standard 9:16 vertical ratio (1080x1920)
-        target_w, target_h = 1080, 1920
-        target_ratio = target_w / target_h
-        current_ratio = img.width / img.height
-
-        if abs(current_ratio - target_ratio) > 0.01:
-            if current_ratio > target_ratio:
-                # Image is wider: center-crop sides
-                crop_w = int(img.height * target_ratio)
-                offset = (img.width - crop_w) // 2
-                img = img.crop((offset, 0, offset + crop_w, img.height))
-            else:
-                # Image is taller: center-crop top/bottom
-                crop_h = int(img.width / target_ratio)
-                offset = (img.height - crop_h) // 2
-                img = img.crop((0, offset, img.width, offset + crop_h))
-
-        # 4. Resize to exactly 1080x1920 using high-quality Lanczos interpolation
-        img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
-
-        # 5. Create a clean sRGB image without ICC profile / EXIF tags
-        clean_img = Image.new("RGB", (target_w, target_h))
-        clean_img.paste(img, (0, 0))
-
-        # 6. Save as baseline JPEG without EXIF (quality=88, progressive=False, optimize=True)
-        clean_img.save(target_path, "JPEG", quality=88, progressive=False, optimize=True)
-
-        # 7. Check file size: strictly < 8 MB
-        if target_path.stat().st_size > 8 * 1024 * 1024:
-            clean_img.save(target_path, "JPEG", quality=75, progressive=False, optimize=True)
-
-        processed = True
-    except Exception as e:
-        logger.warning(f"Error processing cover image with PIL: {e}. Trying FFmpeg fallback...")
-
-    # Fallback to FFmpeg if PIL fails
-    if not processed:
-        temp_input = upload_dir / f"tmp_in_{uuid.uuid4().hex[:8]}"
-        tmp_recomp = upload_dir / f"tmp_recomp_{uuid.uuid4().hex[:8]}.jpg"
-        try:
-            temp_input.write_bytes(raw_bytes)
-            ffmpeg_bin = get_ffmpeg_bin()
-            cmd = [
-                ffmpeg_bin, "-y", "-threads", "1", "-i", str(temp_input),
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-                "-q:v", "2",
-                str(target_path)
-            ]
-            res = subprocess.run(cmd, capture_output=True, timeout=15)
-            if res.returncode == 0 and target_path.exists() and target_path.stat().st_size > 0:
-                if target_path.stat().st_size > 8 * 1024 * 1024:
-                    res2 = subprocess.run([
-                        ffmpeg_bin, "-y", "-threads", "1", "-i", str(target_path),
-                        "-q:v", "5",
-                        str(tmp_recomp)
-                    ], capture_output=True, timeout=15)
-                    if res2.returncode == 0 and tmp_recomp.exists() and tmp_recomp.stat().st_size > 0:
-                        tmp_recomp.replace(target_path)
-                processed = True
-        except Exception as fe:
-            logger.warning(f"FFmpeg fallback failed for cover: {fe}")
-        finally:
-            for tmpf in (temp_input, tmp_recomp):
-                if tmpf.exists():
-                    try:
-                        tmpf.unlink()
-                    except Exception:
-                        pass
+        await _save_upload_stream(file, temp_input, max_bytes=25 * 1024 * 1024, empty_msg="Uploaded file is empty")
+        norm = await asyncio.to_thread(prepare_meta_compliant_cover, temp_input, (1080, 1920), target_path)
+        if norm and norm.exists() and norm.stat().st_size > 0:
+            processed = True
+        else:
+            logger.warning("PIL cover processing failed or unreadable. Trying FFmpeg fallback...")
+            processed = await asyncio.to_thread(_ffmpeg_cover_fallback_sync, temp_input, target_path, tmp_recomp)
+    finally:
+        for tmpf in (temp_input, tmp_recomp):
+            if tmpf.exists():
+                try:
+                    tmpf.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     if not processed or not target_path.exists() or target_path.stat().st_size == 0:
         if target_path.exists():
             try:
-                target_path.unlink()
+                target_path.unlink(missing_ok=True)
             except Exception:
                 pass
         raise HTTPException(status_code=400, detail="Неподдерживаемый формат изображения. Загрузите JPG или PNG.")
@@ -1074,6 +1296,97 @@ def api_set_default_cover(payload: SetDefaultCoverRequest):
             pass
 
     return {"status": "ok", "default_cover": cover_path}
+
+
+@app.post("/api/debug/test-cover-reachability")
+async def api_test_cover_reachability():
+    """Diagnoses cover image Meta compliance and external reachability with Meta crawler User-Agent."""
+    from modules.config import get_effective_cover_path
+    from modules.publisher import async_temp_public_cover_url, prepare_meta_compliant_cover
+    from modules.storage_r2 import is_r2_configured
+    from PIL import Image, JpegImagePlugin
+
+    cfg = load_config(CONFIG_PATH)
+    eff = get_effective_cover_path(None, None, cfg)
+    if not eff or not eff.exists():
+        return {
+            "ok": False,
+            "message": "Активная обложка не найдена. Загрузите изображение в настройках.",
+        }
+
+    meta_cov = await asyncio.to_thread(prepare_meta_compliant_cover, eff, (1080, 1920))
+    if not meta_cov or not meta_cov.exists():
+        return {
+            "ok": False,
+            "message": f"Файл обложки '{eff.name}' повреждён или не декодируется как изображение.",
+        }
+
+    try:
+        with Image.open(meta_cov) as im:
+            info_spec = f"{im.format} {im.mode} {im.size[0]}x{im.size[1]} subsampling={JpegImagePlugin.get_sampling(im)}"
+        size_kb = round(meta_cov.stat().st_size / 1024, 1)
+
+        r2_mode = is_r2_configured()
+        try:
+            async with async_temp_public_cover_url(meta_cov) as test_url:
+                headers = {"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"}
+                is_presigned_get = ("X-Amz-Signature=" in test_url)
+                if is_presigned_get:
+                    r_head = None
+                    r_get = await asyncio.to_thread(
+                        requests.get,
+                        test_url,
+                        headers={**headers, "Range": "bytes=0-1023"},
+                        timeout=10,
+                        allow_redirects=True,
+                    )
+                    head_status = None
+                    get_ok = r_get.status_code in (200, 206)
+                else:
+                    r_head = await asyncio.to_thread(requests.head, test_url, headers=headers, timeout=10, allow_redirects=True)
+                    r_get = await asyncio.to_thread(requests.get, test_url, headers=headers, timeout=10, allow_redirects=True)
+                    head_status = r_head.status_code
+                    get_ok = (r_head.status_code == 200 and r_get.status_code == 200)
+
+                hits = 0
+                if "/public_media/" in test_url:
+                    tok = test_url.rsplit("/public_media/", 1)[-1].split(".")[0]
+                    hits = len(get_public_media_hits(tok))
+
+                ct = r_get.headers.get("content-type", "")
+                ok = get_ok and ct.startswith("image/")
+                mode_label = "Cloudflare R2 (Presigned)" if is_presigned_get else ("Cloudflare R2" if r2_mode else "Direct /public_media/")
+                if is_presigned_get and ok:
+                    msg = (
+                        f"⚠️ {mode_label}: {info_spec} ({size_kb} KB), GET={r_get.status_code}, Content-Type={ct}. "
+                        "Внимание: R2_PUBLIC_BASE_URL не задан — presigned S3 URL отклоняет HEAD-запросы (403); задайте R2_PUBLIC_BASE_URL (https://pub-xxx.r2.dev) для 100% совместимости с Meta."
+                    )
+                elif ok:
+                    msg = f"✅ {mode_label}: {info_spec} ({size_kb} KB), HEAD={head_status}, GET={r_get.status_code}, Content-Type={ct}"
+                else:
+                    msg = f"❌ {mode_label} вернул HEAD={head_status} / GET={r_get.status_code}. "
+                    if (head_status == 403 or r_get.status_code == 403) and not r2_mode:
+                        msg += "Если используете Railway (.up.railway.app), его Fastly Edge часто блокирует facebookexternalhit с 403 — включите Cloudflare R2."
+
+                return {
+                    "ok": ok,
+                    "mode": mode_label,
+                    "spec": f"{info_spec}, {size_kb} KB",
+                    "url": test_url,
+                    "head_status": head_status,
+                    "get_status": r_get.status_code,
+                    "content_type": ct,
+                    "hits_recorded": hits,
+                    "message": msg,
+                }
+        except Exception as e:
+            return {"ok": False, "spec": f"{info_spec}, {size_kb} KB", "message": f"❌ Ошибка проверки URL: {e}"}
+    finally:
+        if meta_cov != eff and meta_cov.exists():
+            try:
+                meta_cov.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 @app.delete("/api/assets/covers/{filename}")
@@ -2279,6 +2592,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .bg-thumb:hover .bg-thumb-del {
       opacity: 1;
     }
+    @media (hover: none), (pointer: coarse) {
+      .bg-thumb .bg-thumb-del {
+        opacity: 0.9;
+      }
+    }
     .bg-thumb-del:hover {
       transform: scale(1.15);
       background: #ff453a;
@@ -2298,6 +2616,46 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       border-color: var(--accent);
       color: var(--accent);
       background: rgba(10, 132, 255, 0.05);
+    }
+    .file-picker-zone {
+      position: relative;
+      overflow: hidden;
+      cursor: pointer;
+    }
+    .file-picker-zone > :not(input[type="file"]) {
+      pointer-events: none;
+    }
+    .file-picker-zone input[type="file"] {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      opacity: 0;
+      cursor: pointer;
+      z-index: 2;
+      font-size: 16px;
+    }
+    .music-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      background: rgba(255,255,255,0.05);
+      padding: 8px 12px;
+      border-radius: 10px;
+      gap: 10px;
+    }
+    .music-item-meta {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      flex: 1 1 140px;
+      min-width: 120px;
+    }
+    .music-item-audio {
+      height: 32px;
+      max-width: 220px;
+      flex: 1 1 160px;
     }
 
     /* --- TAB 2: ACCOUNTS & API CONFIG --- */
@@ -2814,6 +3172,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         font-size: 13px;
         min-height: 54px;
       }
+      .file-picker-zone {
+        min-height: 44px;
+      }
+      .music-item-audio {
+        height: auto;
+        min-height: 40px;
+        max-width: 100%;
+        flex: 1 1 100%;
+      }
 
       /* --- TAB 2: CONFIG LAYOUT ON MOBILE --- */
       .config-layout {
@@ -3056,10 +3423,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <div class="bg-grid" id="bgGrid"></div>
 
-          <label for="bgUploadInput" class="dropzone" style="display: block; cursor: pointer;">
+          <div class="dropzone file-picker-zone" style="display: block;">
             <span>+ Загрузить видео-фон (MP4 / MOV)</span>
-            <input type="file" id="bgUploadInput" style="display: none;" accept="video/mp4,video/quicktime,.mp4,.mov" onchange="uploadBackground(this)">
-          </label>
+            <input type="file" id="bgUploadInput" aria-label="Загрузить видео-фон" accept="video/mp4,video/quicktime,.mp4,.mov" onchange="uploadBackground(this)">
+          </div>
 
           <div style="margin-top: 16px;">
             <div class="form-row">
@@ -3089,15 +3456,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <!-- Section: Music (prominent card for mobile & desktop) -->
         <div class="section-card" id="cardMusic">
           <div class="section-title">
-            <span>🎵 Фоновая музыка (MP3 / WAV)</span>
+            <span>🎵 Фоновая музыка (MP3 / M4A / WAV)</span>
             <span class="section-badge">iOS & Web</span>
           </div>
           <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Список доступных треков (воспроизведение и удаление):</div>
           <div id="musicList" style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px;"></div>
-          <label for="musicUploadInput" class="dropzone" style="display: block; cursor: pointer;">
-            <input type="file" id="musicUploadInput" accept="audio/*,.mp3,.m4a,.wav" style="display: none;" onchange="uploadMusic(this)">
-            <span>🎵 Нажмите или перетащите аудиофайл для добавления музыки</span>
-          </label>
+          <div class="dropzone file-picker-zone" style="display: block; margin-bottom: 8px;">
+            <span>🎵 Выбрать аудио (MP3, M4A, WAV, AAC, OGG)</span>
+            <input type="file" id="musicUploadInput" aria-label="Выбрать аудио трек" accept=".mp3,.m4a,.wav,.aac,.ogg,.flac,audio/mpeg,audio/mp3,audio/mp4,audio/mp4a-latm,audio/x-m4a,audio/m4a,audio/wav,audio/x-wav,audio/aac,audio/ogg,audio/flac" onchange="uploadMusic(this)">
+          </div>
+          <div class="btn-secondary file-picker-zone" style="display: flex; justify-content: center; align-items: center; width: 100%; min-height: 44px; font-size: 12px;">
+            <span>📂 Выбрать любой файл (Диктофон / MP4 / MOV — извлечёт звук)</span>
+            <input type="file" id="musicAnyFileInput" aria-label="Выбрать любой файл для музыки" onchange="uploadMusic(this)">
+          </div>
+          <div id="musicUploadStatus" style="font-size: 12px; margin-top: 8px; display: none;"></div>
         </div>
 
         <!-- Section: Banner -->
@@ -3164,10 +3536,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div style="margin-bottom: 14px; padding: 10px 12px; background: rgba(255,255,255,0.03); border-radius: 8px; border: 1px solid var(--card-border);">
             <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Тестовый кружок для интерактивного превью:</div>
             <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-              <label for="previewCircleInput" class="btn-secondary" style="font-size: 12px; padding: 6px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;">
-                🎬 Загрузить свой тестовый кружок для превью
-                <input type="file" id="previewCircleInput" accept="video/mp4,video/quicktime,.mp4,.mov" style="display: none;" onchange="uploadPreviewCircle(this)">
-              </label>
+              <div class="btn-secondary file-picker-zone" style="font-size: 12px; padding: 10px 14px; min-height: 44px; display: inline-flex; align-items: center; gap: 4px;">
+                <span>🎬 Загрузить свой тестовый кружок для превью</span>
+                <input type="file" id="previewCircleInput" aria-label="Загрузить тестовый кружок" accept="video/mp4,video/quicktime,.mp4,.mov,.m4v" onchange="uploadPreviewCircle(this)">
+              </div>
               <button type="button" class="btn-secondary" style="font-size: 12px; padding: 6px 12px;" onclick="resetPreviewCircle()">
                 ↩️ Стандартный
               </button>
@@ -3595,14 +3967,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div id="defaultCoverPathText" style="font-size: 12px; color: var(--text-muted); font-family: monospace;"></div>
 
             <div style="display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap;">
-              <label for="coverFileInput" class="btn-primary" style="padding: 7px 16px; font-size: 13px; display: inline-flex; align-items: center; cursor: pointer;">
-                📁 Загрузить обложку для всех видео
-                <input type="file" id="coverFileInput" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" style="display: none;" onchange="uploadCoverFile(this)">
-              </label>
+              <div class="btn-primary file-picker-zone" style="padding: 10px 16px; min-height: 44px; font-size: 13px; display: inline-flex; align-items: center;">
+                <span>📁 Загрузить обложку для всех видео</span>
+                <input type="file" id="coverFileInput" aria-label="Загрузить обложку Reels" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" onchange="uploadCoverFile(this)">
+              </div>
+              <button type="button" class="btn-secondary" style="padding: 7px 14px; font-size: 13px;" onclick="testCoverMetaReachability()">
+                🔍 Проверить доступность для Meta
+              </button>
               <button type="button" id="btnDeleteCover" class="btn-secondary" style="color: var(--danger); padding: 7px 14px; font-size: 13px; display: none;" onclick="removeDefaultCover()">
                 🗑️ Удалить обложку
               </button>
             </div>
+            <div id="coverDiagMsg" style="font-size: 12px; margin-top: 6px; display: none; line-height: 1.4;"></div>
             <div style="font-size: 11px; color: var(--text-muted); margin-top: 6px; line-height: 1.5;">
               💡 <b>Рекомендация:</b> Загружайте вертикальное изображение с соотношением сторон <b>9:16 (1080x1920)</b>. Поддерживаются JPG, PNG, WEBP — система автоматически конвертирует и оптимизирует изображение в чистый JPEG для Meta Reels API.
             </div>
@@ -3849,11 +4225,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       loadCoversUI();
     }
 
+    async function readJsonSafe(res) {
+      try {
+        return await res.json();
+      } catch (_) {
+        return {};
+      }
+    }
+
     // --- Video Cover Management ---
     async function loadCoversUI() {
       try {
-        const res = await fetch("/api/assets/covers");
-        const data = await res.json();
+        const res = await fetch("/api/assets/covers", { credentials: "same-origin" });
+        const data = await readJsonSafe(res);
         const defCover = data.default_cover || "";
         const imgEl = document.getElementById("defaultCoverImg");
         const emptyEl = document.getElementById("defaultCoverEmptyText");
@@ -3905,28 +4289,54 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (galleryWrap && galleryList) {
           if (covers.length > 0) {
             galleryWrap.style.display = "block";
-            galleryList.innerHTML = covers.map(c => {
-              const isActive = (defCover === c.rel_path || defCover.endsWith(c.name));
-              return `
-                <div style="width: 100px; flex-shrink: 0; background: rgba(0,0,0,0.3); border-radius: 8px; border: 1px solid ${isActive ? 'var(--accent)' : 'var(--border)'}; padding: 6px; display: flex; flex-direction: column; align-items: center; gap: 4px; position: relative;">
-                  <img src="${c.url}?t=${Date.now()}" style="width: 100%; height: 130px; object-fit: cover; border-radius: 4px;">
-                  <div style="font-size: 10px; color: var(--text-muted); text-overflow: ellipsis; overflow: hidden; white-space: nowrap; width: 100%; text-align: center;" title="${c.name}">
-                    ${c.name}
-                  </div>
-                  <div style="font-size: 9px; color: var(--text-muted);">${c.size_kb} KB</div>
-                  ${isActive ? `
-                    <span style="font-size: 10px; color: var(--success); font-weight: 600; margin-top: 2px;">✅ Активна</span>
-                  ` : `
-                    <button type="button" class="btn-secondary" style="font-size: 10px; padding: 3px 8px; width: 100%; margin-top: 2px;" onclick="setDefaultCoverPath('${c.rel_path}')">
-                      Выбрать
-                    </button>
-                  `}
-                  <button type="button" class="btn-secondary" style="position: absolute; top: 4px; right: 4px; padding: 2px 4px; font-size: 9px; color: var(--danger); background: rgba(0,0,0,0.6);" title="Удалить файл" onclick="deleteCoverFile('${c.name}')">
-                    ✕
-                  </button>
-                </div>
-              `;
-            }).join("");
+            galleryList.innerHTML = "";
+            covers.forEach(c => {
+              const isActive = (defCover === c.rel_path || defCover.endsWith("/" + c.name) || defCover === c.name);
+              const card = document.createElement("div");
+              card.style.cssText = `width: 100px; flex-shrink: 0; background: rgba(0,0,0,0.3); border-radius: 8px; border: 1px solid ${isActive ? 'var(--accent)' : 'var(--border)'}; padding: 6px; display: flex; flex-direction: column; align-items: center; gap: 4px; position: relative;`;
+
+              const img = document.createElement("img");
+              img.src = `${c.url}?t=${Date.now()}`;
+              img.style.cssText = "width: 100%; height: 130px; object-fit: cover; border-radius: 4px;";
+              card.appendChild(img);
+
+              const nameEl = document.createElement("div");
+              nameEl.style.cssText = "font-size: 10px; color: var(--text-muted); text-overflow: ellipsis; overflow: hidden; white-space: nowrap; width: 100%; text-align: center;";
+              nameEl.title = c.name;
+              nameEl.textContent = c.name;
+              card.appendChild(nameEl);
+
+              const sizeEl = document.createElement("div");
+              sizeEl.style.cssText = "font-size: 9px; color: var(--text-muted);";
+              sizeEl.textContent = `${c.size_kb} KB`;
+              card.appendChild(sizeEl);
+
+              if (isActive) {
+                const badge = document.createElement("span");
+                badge.style.cssText = "font-size: 10px; color: var(--success); font-weight: 600; margin-top: 2px;";
+                badge.textContent = "✅ Активна";
+                card.appendChild(badge);
+              } else {
+                const pickBtn = document.createElement("button");
+                pickBtn.type = "button";
+                pickBtn.className = "btn-secondary";
+                pickBtn.style.cssText = "font-size: 10px; padding: 3px 8px; width: 100%; margin-top: 2px;";
+                pickBtn.textContent = "Выбрать";
+                pickBtn.onclick = () => setDefaultCoverPath(c.rel_path);
+                card.appendChild(pickBtn);
+              }
+
+              const delBtn = document.createElement("button");
+              delBtn.type = "button";
+              delBtn.className = "btn-secondary";
+              delBtn.style.cssText = "position: absolute; top: 4px; right: 4px; padding: 2px 4px; font-size: 9px; color: var(--danger); background: rgba(0,0,0,0.6);";
+              delBtn.title = "Удалить файл";
+              delBtn.textContent = "✕";
+              delBtn.onclick = () => deleteCoverFile(c.name);
+              card.appendChild(delBtn);
+
+              galleryList.appendChild(card);
+            });
           } else {
             galleryWrap.style.display = "none";
             galleryList.innerHTML = "";
@@ -3937,15 +4347,43 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    async function testCoverMetaReachability() {
+      const box = document.getElementById("coverDiagMsg");
+      if (box) {
+        box.style.display = "block";
+        box.style.color = "var(--text-muted)";
+        box.textContent = "⏳ Проверка обложки и доступности URL для краулера Meta (facebookexternalhit)...";
+      }
+      try {
+        const res = await fetch("/api/debug/test-cover-reachability", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+        const data = await readJsonSafe(res);
+        if (box) {
+          box.style.display = "block";
+          box.style.color = data.ok ? "var(--success)" : "var(--danger)";
+          box.textContent = data.message || (data.ok ? "✅ Доступно для Meta" : `❌ Ошибка проверки (HTTP ${res.status})`);
+        }
+      } catch (e) {
+        if (box) {
+          box.style.display = "block";
+          box.style.color = "var(--danger)";
+          box.textContent = `❌ Ошибка запроса диагностики: ${e}`;
+        }
+      }
+    }
+
     async function setDefaultCoverPath(coverPath) {
       try {
         const res = await fetch("/api/settings/default-cover", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ cover_path: coverPath }),
+          credentials: "same-origin",
         });
-        const data = await res.json();
-        if (data.status === "ok") {
+        const data = await readJsonSafe(res);
+        if (res.ok && data.status === "ok") {
           showToast("✅ Обложка активирована для всех видео!");
           if (typeof config !== "undefined" && config) {
             config.default_cover = coverPath;
@@ -3953,6 +4391,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             config.paths.default_cover = coverPath;
           }
           await loadCoversUI();
+        } else {
+          showToast("❌ " + (data.detail || `Ошибка (HTTP ${res.status})`));
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
@@ -3964,11 +4404,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       try {
         const res = await fetch(`/api/assets/covers/${encodeURIComponent(filename)}`, {
           method: "DELETE",
+          credentials: "same-origin",
         });
-        const data = await res.json();
-        if (data.status === "ok") {
+        const data = await readJsonSafe(res);
+        if (res.ok && data.status === "ok") {
           showToast("Файл обложки удалён");
           await loadCoversUI();
+        } else {
+          showToast("❌ " + (data.detail || `Ошибка удаления (HTTP ${res.status})`));
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
@@ -3978,6 +4421,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function uploadCoverFile(input) {
       if (!input.files || input.files.length === 0) return;
       const file = input.files[0];
+      if (!file.size) {
+        showToast("❌ Выбран пустой файл (0 байт)");
+        input.value = "";
+        return;
+      }
+      if (file.size > 25 * 1024 * 1024) {
+        showToast("❌ Обложка слишком большая (макс. 25 МБ)");
+        input.value = "";
+        return;
+      }
       const formData = new FormData();
       formData.append("file", file);
 
@@ -3986,8 +4439,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const res = await fetch("/api/assets/covers/upload?set_as_default=true", {
           method: "POST",
           body: formData,
+          credentials: "same-origin",
         });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (res.ok && data.status === "ok") {
           showToast(`✅ Обложка установлена для всех видео!`);
           if (typeof config !== "undefined" && config) {
@@ -3997,7 +4451,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
           await loadCoversUI();
         } else {
-          showToast("❌ " + (data.detail || data.message || "Ошибка загрузки обложки"));
+          showToast("❌ " + (data.detail || data.message || `Ошибка загрузки обложки (HTTP ${res.status})`));
         }
       } catch (e) {
         showToast(`❌ Ошибка сети: ${e}`);
@@ -4013,8 +4467,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ cover_path: "" }),
+          credentials: "same-origin",
         });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (data.status === "ok") {
           showToast("Обложка по умолчанию отключена");
           if (typeof config !== "undefined" && config) {
@@ -4429,8 +4884,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     // --- Backgrounds Management ---
     async function loadBackgrounds() {
       try {
-        const res = await fetch(`/api/assets/backgrounds/${currentAccount}`);
-        const data = await res.json();
+        const res = await fetch(`/api/assets/backgrounds/${encodeURIComponent(currentAccount)}`, { credentials: "same-origin" });
+        const data = await readJsonSafe(res);
         const grid = document.getElementById("bgGrid");
         grid.innerHTML = "";
 
@@ -4474,7 +4929,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function deleteBackground(filename) {
       if (!confirm(`Удалить фон "${filename}"?`)) return;
       try {
-        const res = await fetch(`/api/assets/backgrounds/${encodeURIComponent(currentAccount)}/${encodeURIComponent(filename)}`, { method: "DELETE" });
+        const res = await fetch(`/api/assets/backgrounds/${encodeURIComponent(currentAccount)}/${encodeURIComponent(filename)}`, {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
         if (res.ok) {
           showToast(`Фон ${filename} удалён`);
           loadBackgrounds();
@@ -4489,20 +4947,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function uploadBackground(input) {
       if (!input.files || input.files.length === 0) return;
       const file = input.files[0];
+      if (!file.size) {
+        showToast("❌ Выбран пустой файл (0 байт). Скачайте файл из iCloud на устройство.");
+        input.value = "";
+        return;
+      }
+      if (file.size > 120 * 1024 * 1024) {
+        showToast("❌ Видео-фон слишком большой (максимум 120 МБ)");
+        input.value = "";
+        return;
+      }
       const formData = new FormData();
       formData.append("file", file);
 
-      showToast(`Загрузка ${file.name}...`);
+      showToast(`⏳ Загрузка фона ${file.name}...`);
       try {
-        const res = await fetch(`/api/assets/backgrounds/${currentAccount}/upload`, {
+        const res = await fetch(`/api/assets/backgrounds/${encodeURIComponent(currentAccount)}/upload`, {
           method: "POST",
           body: formData,
+          credentials: "same-origin",
         });
         if (res.ok) {
-          showToast("Фон успешно загружен!");
+          showToast("✅ Фон успешно загружен!");
           loadBackgrounds();
         } else {
-          showToast("Ошибка загрузки фона");
+          const err = await readJsonSafe(res);
+          showToast("❌ " + (err.detail || `Ошибка загрузки фона (HTTP ${res.status})`));
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
@@ -4514,8 +4984,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     // --- Music Management ---
     async function loadMusic() {
       try {
-        const res = await fetch("/api/assets/music");
-        const data = await res.json();
+        const res = await fetch("/api/assets/music", { credentials: "same-origin" });
+        const data = await readJsonSafe(res);
         const list = document.getElementById("musicList");
         if (!list) return;
         list.innerHTML = "";
@@ -4523,15 +4993,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (data.tracks && data.tracks.length > 0) {
           data.tracks.forEach((t) => {
             const item = document.createElement("div");
-            item.style.cssText = "display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.05); padding: 8px 12px; border-radius: 10px; gap: 10px;";
-            item.innerHTML = `
-              <div style="display: flex; flex-direction: column; overflow: hidden; flex: 1;">
-                <span style="font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(t.name)}</span>
-                <span style="font-size: 11px; color: var(--text-muted);">${t.size_mb} MB</span>
-              </div>
-              <audio controls src="${escapeHtml(t.url)}" preload="none" style="height: 32px; max-width: 180px;"></audio>
-            `;
+            item.className = "music-item";
+
+            const meta = document.createElement("div");
+            meta.className = "music-item-meta";
+            const nameSpan = document.createElement("span");
+            nameSpan.style.cssText = "font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;";
+            nameSpan.textContent = t.name;
+            const sizeSpan = document.createElement("span");
+            sizeSpan.style.cssText = "font-size: 11px; color: var(--text-muted);";
+            sizeSpan.textContent = `${t.size_mb} MB`;
+            meta.appendChild(nameSpan);
+            meta.appendChild(sizeSpan);
+            item.appendChild(meta);
+
+            const audio = document.createElement("audio");
+            audio.controls = true;
+            audio.src = t.url;
+            audio.preload = "none";
+            audio.className = "music-item-audio";
+            item.appendChild(audio);
+
             const delBtn = document.createElement("button");
+            delBtn.type = "button";
             delBtn.className = "btn btn-secondary";
             delBtn.style.cssText = "color: var(--danger); padding: 4px 8px; font-size: 11px;";
             delBtn.title = "Удалить трек";
@@ -4551,25 +5035,52 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function uploadMusic(input) {
       if (!input.files || input.files.length === 0) return;
       const file = input.files[0];
+      const statusEl = document.getElementById("musicUploadStatus");
+      if (!file.size) {
+        const msg = "❌ Выбран пустой файл (0 байт). Если файл в iCloud, сначала скачайте его на устройство.";
+        if (statusEl) { statusEl.style.display = "block"; statusEl.style.color = "var(--danger)"; statusEl.textContent = msg; }
+        showToast(msg);
+        input.value = "";
+        return;
+      }
+      if (file.size > 60 * 1024 * 1024) {
+        const msg = "❌ Файл слишком большой (максимум 60 МБ).";
+        if (statusEl) { statusEl.style.display = "block"; statusEl.style.color = "var(--danger)"; statusEl.textContent = msg; }
+        showToast(msg);
+        input.value = "";
+        return;
+      }
+
       const formData = new FormData();
       formData.append("file", file);
 
-      showToast(`Загрузка музыки ${file.name}...`);
+      const loadMsg = `⏳ Загрузка трека ${file.name || "аудио"}...`;
+      if (statusEl) { statusEl.style.display = "block"; statusEl.style.color = "var(--text-muted)"; statusEl.textContent = loadMsg; }
+      showToast(loadMsg);
       try {
         const res = await fetch("/api/assets/music/upload", {
           method: "POST",
           body: formData,
+          credentials: "same-origin",
         });
         if (res.ok) {
-          showToast("Музыка успешно загружена!");
-          loadMusic();
+          const okData = await readJsonSafe(res);
+          const okMsg = okData.converted
+            ? `✅ Звук извлечён и добавлен как ${okData.filename}!`
+            : `✅ Трек ${okData.filename || file.name} успешно добавлен!`;
+          if (statusEl) { statusEl.style.display = "block"; statusEl.style.color = "var(--success)"; statusEl.textContent = okMsg; }
+          showToast(okMsg);
+          await loadMusic();
         } else {
-          let errText = "Ошибка загрузки музыки";
-          try { const d = await res.json(); if (d.detail) errText = d.detail; } catch(_) {}
-          showToast(errText);
+          const d = await readJsonSafe(res);
+          const errText = d.detail || `Ошибка загрузки (HTTP ${res.status})`;
+          if (statusEl) { statusEl.style.display = "block"; statusEl.style.color = "var(--danger)"; statusEl.textContent = "❌ " + errText; }
+          showToast("❌ " + errText);
         }
       } catch (e) {
-        showToast("Ошибка соединения");
+        const errNet = `❌ Ошибка сети при загрузке: ${e}`;
+        if (statusEl) { statusEl.style.display = "block"; statusEl.style.color = "var(--danger)"; statusEl.textContent = errNet; }
+        showToast(errNet);
       } finally {
         input.value = "";
       }
@@ -4578,7 +5089,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function deleteMusic(filename) {
       if (!confirm(`Удалить аудио-трек "${filename}"?`)) return;
       try {
-        const res = await fetch(`/api/assets/music/${encodeURIComponent(filename)}`, { method: "DELETE" });
+        const res = await fetch(`/api/assets/music/${encodeURIComponent(filename)}`, {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
         if (res.ok) {
           showToast(`Трек ${filename} удалён`);
           loadMusic();
@@ -4593,16 +5107,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function uploadPreviewCircle(input) {
       if (!input.files || input.files.length === 0) return;
       const file = input.files[0];
+      if (!file.size) {
+        showToast("❌ Выбран пустой файл (0 байт)");
+        input.value = "";
+        return;
+      }
+      if (file.size > 60 * 1024 * 1024) {
+        showToast("❌ Файл слишком большой (макс. 60 МБ)");
+        input.value = "";
+        return;
+      }
       const formData = new FormData();
       formData.append("file", file);
-      showToast("Загрузка тестового кружка...");
+      showToast("⏳ Загрузка тестового кружка...");
       try {
         const res = await fetch("/api/assets/preview-circle/upload", {
           method: "POST",
           body: formData,
+          credentials: "same-origin",
         });
         if (res.ok) {
-          showToast("Тестовый кружок успешно загружен!");
+          showToast("✅ Тестовый кружок успешно загружен!");
           const statusEl = document.getElementById("previewCircleStatus");
           if (statusEl) {
             statusEl.innerText = "Используется свой тестовый кружок";
@@ -4613,8 +5138,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             prevImg.src = `/api/preview/circle-frame?t=${Date.now()}`;
           }
         } else {
-          const err = await res.json();
-          showToast(err.detail || "Ошибка загрузки тестового кружка");
+          const err = await readJsonSafe(res);
+          showToast("❌ " + (err.detail || `Ошибка загрузки тестового кружка (HTTP ${res.status})`));
         }
       } catch (e) {
         showToast("Ошибка сети при загрузке");
@@ -4625,7 +5150,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function resetPreviewCircle() {
       try {
-        const res = await fetch("/api/assets/preview-circle", { method: "DELETE" });
+        const res = await fetch("/api/assets/preview-circle", {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
         if (res.ok) {
           showToast("Сброшено к стандартному кружку");
           const statusEl = document.getElementById("previewCircleStatus");

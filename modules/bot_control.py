@@ -1675,6 +1675,101 @@ async def handle_forwarded_video(message: types.Message):
     )
 
 
+_TG_AUDIO_DIRECT_EXTS = (".mp3", ".wav", ".m4a", ".aac")
+_TG_AUDIO_CONVERTIBLE_EXTS = (".ogg", ".flac", ".opus", ".caf", ".webm", ".bin")
+_TG_AUDIO_FILTER_EXTS = _TG_AUDIO_DIRECT_EXTS + (".ogg", ".flac", ".opus", ".caf", ".webm")
+
+
+def _is_music_message(message: types.Message) -> bool:
+    """Filter so non-audio documents (videos, PDFs, etc.) are not consumed by handle_uploaded_music."""
+    if message.audio is not None:
+        return True
+    if message.document is not None:
+        mime = (getattr(message.document, "mime_type", None) or "").lower()
+        name = (getattr(message.document, "file_name", None) or "").lower()
+        ext = Path(name).suffix.lower() if name else ""
+        return mime.startswith("audio/") or ext in _TG_AUDIO_FILTER_EXTS
+    return False
+
+
+@dp.message(_is_music_message)
+async def handle_uploaded_music(message: types.Message):
+    """Allows admin on mobile to upload or forward audio tracks directly into background music library."""
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+
+    media_obj = message.audio or message.document
+    if not media_obj:
+        return
+
+    orig_name = getattr(media_obj, "file_name", None) or f"tg_track_{int(datetime.datetime.now().timestamp())}"
+    mime = (getattr(media_obj, "mime_type", None) or "").lower()
+
+    try:
+        from modules.config import unhide_asset
+        from modules.studio_ui import (
+            _convert_to_mp3_sync,
+            _probe_audio_stream,
+            _sanitize_media_upload_name,
+            _unique_target_path,
+        )
+        safe_name = _sanitize_media_upload_name(
+            orig_name,
+            f"tg_track_{int(datetime.datetime.now().timestamp())}",
+            _TG_AUDIO_DIRECT_EXTS + _TG_AUDIO_CONVERTIBLE_EXTS,
+            content_type=mime or None,
+            allow_unknown_ext_fallback=".bin",
+        )
+    except Exception:
+        await message.reply("⚠️ Неподдерживаемый формат аудио. Используйте MP3, M4A, WAV, AAC или OGG.")
+        return
+
+    music_dir = PROJECT_ROOT / "data" / "uploads" / "music"
+    music_dir.mkdir(parents=True, exist_ok=True)
+    src_ext = Path(safe_name).suffix.lower()
+    tmp_path = music_dir / f".tmp_tg_{media_obj.file_unique_id}{src_ext}"
+    tmp_out_path = music_dir / f".tmp_tg_out_{media_obj.file_unique_id}.mp3"
+    try:
+        await message.bot.download(media_obj, destination=tmp_path)
+        if not tmp_path.exists() or tmp_path.stat().st_size == 0:
+            await message.reply("❌ Не удалось скачать аудиофайл из Telegram.")
+            return
+
+        has_audio = await asyncio.to_thread(_probe_audio_stream, tmp_path)
+        if not has_audio:
+            await message.reply("⚠️ Файл не содержит корректной аудиодорожки или повреждён.")
+            return
+
+        if src_ext in _TG_AUDIO_CONVERTIBLE_EXTS:
+            final_path = _unique_target_path(music_dir, f"{Path(safe_name).stem}.mp3")
+            final_name = final_path.name
+            ok = await asyncio.to_thread(_convert_to_mp3_sync, tmp_path, tmp_out_path)
+            if not ok or not tmp_out_path.exists() or tmp_out_path.stat().st_size == 0:
+                await message.reply("❌ Не удалось сконвертировать аудиофайл в MP3.")
+                return
+            tmp_out_path.replace(final_path)
+        else:
+            final_path = _unique_target_path(music_dir, safe_name)
+            final_name = final_path.name
+            tmp_path.replace(final_path)
+
+        unhide_asset("music", final_name)
+        await message.reply(
+            f"🎵 Трек <code>{html.escape(final_name)}</code> добавлен в фоновую музыку!",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.warning(f"Failed saving uploaded music from Telegram: {e}")
+        await message.reply(f"❌ Ошибка сохранения музыки: {html.escape(str(e)[:200])}", parse_mode="HTML")
+    finally:
+        for p in (tmp_path, tmp_out_path):
+            if p.exists():
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+
 # --- Handlers: Review Callbacks (Approve, Reject, Rerender, Edit Caption) ---
 
 @dp.callback_query(F.data.startswith("approve_"))

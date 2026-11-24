@@ -1,13 +1,14 @@
 import asyncio
 import datetime
+import html
 import os
 import random
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import timezone
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional, Tuple
 import requests
 
 from modules.config import PROJECT_ROOT, get_logger, load_config, resolve_project_path
@@ -24,7 +25,7 @@ from modules.database import (
     update_account_state,
     update_video,
 )
-from modules.storage_r2 import is_r2_configured, temp_r2_upload
+from modules.storage_r2 import delete_from_r2, is_r2_configured, temp_r2_upload, upload_to_r2
 
 logger = get_logger("publisher")
 
@@ -79,26 +80,52 @@ def _parse_active_hours(hours_str: str) -> tuple[int, int]:
         return 9, 23
 
 
-def prepare_meta_compliant_cover(cover_path: Path) -> Optional[Path]:
+def _get_public_base_url() -> str:
+    """Resolves clean HTTPS base URL from PUBLIC_BASE_URL or RAILWAY_PUBLIC_DOMAIN."""
+    raw = os.getenv("PUBLIC_BASE_URL", "").strip().strip('"').strip("'").rstrip("/")
+    if not raw:
+        railway_domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip().strip('"').strip("/").rstrip("/")
+        if railway_domain:
+            raw = railway_domain if railway_domain.startswith("http") else f"https://{railway_domain}"
+    if raw and not raw.startswith("http"):
+        raw = f"https://{raw}"
+    if raw.startswith("http://") and "localhost" not in raw and "127.0.0.1" not in raw:
+        logger.warning(f"⚠️ PUBLIC_BASE_URL='{raw}' uses HTTP instead of HTTPS — Meta API may reject non-HTTPS URLs!")
+    return raw
+
+
+def prepare_meta_compliant_cover(
+    cover_path: Path,
+    target_size: Tuple[int, int] = (1080, 1920),
+    output_path: Optional[Path] = None,
+) -> Optional[Path]:
     """
     Ensures cover image matches strict Meta Reels Cover specs before public URL generation:
-    baseline sRGB JPEG, no EXIF/ICC profile, 1080x1920, < 8 MB.
-    If cover_path is already compliant, returns cover_path unchanged.
-    If cover_path is PNG/WEBP/progressive JPEG/wrong size, converts to a clean cache JPEG.
+    baseline sRGB JPEG, YUV 4:2:0 subsampling, no EXIF/ICC profile, target_size, < 8 MB.
+    If cover_path is already strictly compliant (and output_path is None), returns cover_path unchanged.
+    Otherwise converts/center-crops cleanly to output_path (or a cache JPEG in data/studio_cache/).
     Returns None if the file cannot be decoded as an image at all.
     """
     if not cover_path or not cover_path.exists():
         return None
     try:
-        from PIL import Image, ImageOps
+        from PIL import Image, ImageOps, JpegImagePlugin
         with Image.open(cover_path) as img:
+            try:
+                sampling = JpegImagePlugin.get_sampling(img) if img.format == "JPEG" else -1
+            except Exception:
+                sampling = -1
+
             is_compliant_jpg = (
-                img.format == "JPEG"
+                output_path is None
+                and img.format == "JPEG"
                 and img.mode == "RGB"
-                and img.size == (1080, 1920)
+                and img.size == target_size
+                and sampling == 2
                 and not img.info.get("progressive")
                 and not img.info.get("icc_profile")
                 and not img.info.get("exif")
+                and not img.info.get("adobe")
                 and cover_path.stat().st_size < 8 * 1024 * 1024
             )
             if is_compliant_jpg:
@@ -109,17 +136,17 @@ def prepare_meta_compliant_cover(cover_path: Path) -> Optional[Path]:
             except Exception:
                 pass
 
-            if img.mode in ("RGBA", "LA", "P"):
-                bg = Image.new("RGB", img.size, (0, 0, 0))
-                if "A" in img.mode:
-                    bg.paste(img, mask=img.split()[-1])
-                else:
-                    bg.paste(img.convert("RGB"))
+            if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (0, 0, 0))
+                bg.paste(rgba, mask=rgba.split()[3])
                 img = bg
+            elif img.mode == "I;16" or img.mode == "I":
+                img = img.point(lambda p: p * (1.0 / 256.0)).convert("RGB")
             elif img.mode != "RGB":
                 img = img.convert("RGB")
 
-            target_w, target_h = 1080, 1920
+            target_w, target_h = target_size
             target_ratio = target_w / target_h
             current_ratio = img.width / img.height
             if abs(current_ratio - target_ratio) > 0.01:
@@ -136,16 +163,53 @@ def prepare_meta_compliant_cover(cover_path: Path) -> Optional[Path]:
             clean_img = Image.new("RGB", (target_w, target_h))
             clean_img.paste(img, (0, 0))
 
-            cache_dir = PROJECT_ROOT / "data" / "studio_cache"
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            norm_path = cache_dir / f"meta_cover_{uuid.uuid4().hex[:8]}.jpg"
-            clean_img.save(norm_path, "JPEG", quality=88, progressive=False, optimize=True)
-            if norm_path.stat().st_size > 8 * 1024 * 1024:
-                clean_img.save(norm_path, "JPEG", quality=75, progressive=False, optimize=True)
+            if output_path is not None:
+                norm_path = output_path
+                norm_path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                cache_dir = PROJECT_ROOT / "data" / "studio_cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                norm_path = cache_dir / f"meta_cover_{target_w}x{target_h}_{uuid.uuid4().hex[:8]}.jpg"
+
+            for q in (88, 75, 60):
+                clean_img.save(norm_path, "JPEG", quality=q, subsampling=2, progressive=False, optimize=True)
+                if norm_path.stat().st_size < 8 * 1024 * 1024:
+                    break
             return norm_path
     except Exception as e:
         logger.warning(f"⚠️ [Publisher] Cover '{cover_path.name}' is corrupt/unreadable for Meta API: {e}")
         return None
+
+
+def _format_meta_error(prefix: str, payload: Any, http_status: Optional[int] = None) -> str:
+    """Extracts complete Meta Graph API error diagnostics (code, error_subcode, user_msg, fbtrace_id)."""
+    p_dict = payload if isinstance(payload, dict) else {}
+    raw_err = p_dict.get("error")
+    err = raw_err if isinstance(raw_err, dict) else {}
+    raw_msg = err.get("message") or p_dict.get("status") or payload
+    err_msg = str(raw_msg) if raw_msg is not None else "Unknown error"
+    err_code = err.get("code")
+    err_subcode = err.get("error_subcode")
+    user_title = err.get("error_user_title")
+    user_msg = err.get("error_user_msg")
+    fbtrace_id = err.get("fbtrace_id")
+
+    parts = []
+    if isinstance(http_status, int) and not isinstance(http_status, bool):
+        parts.append(f"HTTP {http_status}")
+    if err_code:
+        parts.append(f"Code: {err_code}")
+    if err_subcode:
+        parts.append(f"Subcode: {err_subcode}")
+    tag = f" [{', '.join(parts)}]" if parts else ""
+    details = err_msg
+    if user_title or user_msg:
+        extra = " — ".join([str(x) for x in (user_title, user_msg) if x])
+        if extra and extra not in details:
+            details = f"{details} ({extra})"
+    if fbtrace_id:
+        details = f"{details} [trace:{fbtrace_id}]"
+    return f"{prefix}{tag}: {details}"
 
 
 def get_graph_base_url(access_token: str) -> str:
@@ -205,11 +269,9 @@ def publish_reel(
         raise InstagramPublishError(f"Invalid response from Meta API creating container: {e}")
 
     if not r1.ok or "id" not in d1:
-        err = d1.get("error", {})
-        err_msg = err.get("message") or str(d1)
-        err_code = err.get("code")
-        code_str = f" [Code: {err_code}]" if err_code else ""
-        raise InstagramPublishError(f"Create container failed{code_str}: {err_msg}")
+        raise InstagramPublishError(
+            _format_meta_error("Create container failed", d1, http_status=getattr(r1, "status_code", None))
+        )
     container_id = d1["id"]
 
     # Step 2: Poll container status
@@ -229,9 +291,9 @@ def publish_reel(
         if code == "FINISHED":
             break
         if code in ("ERROR", "EXPIRED"):
-            err = d2.get("error", {})
-            err_msg = err.get("message") or d2.get("status") or str(d2)
-            raise InstagramPublishError(f"Container failed ({code}): {err_msg}")
+            raise InstagramPublishError(
+                _format_meta_error(f"Container failed ({code})", d2, http_status=None)
+            )
     else:
         raise InstagramPublishError("Container polling timeout (5 min)")
 
@@ -253,11 +315,9 @@ def publish_reel(
         raise InstagramPublishError(f"Invalid response from Meta API publishing container: {e}")
 
     if not r3.ok or "id" not in d3:
-        err = d3.get("error", {})
-        err_msg = err.get("message") or str(d3)
-        err_code = err.get("code")
-        code_str = f" [Code: {err_code}]" if err_code else ""
-        raise InstagramPublishError(f"Publish failed{code_str}: {err_msg}")
+        raise InstagramPublishError(
+            _format_meta_error("Publish failed", d3, http_status=getattr(r3, "status_code", None))
+        )
     return d3["id"]
 
 
@@ -580,7 +640,7 @@ def temp_public_video_url(local_path: Path) -> Generator[str, None, None]:
         with temp_r2_upload(local_path) as (public_url, obj_key):
             yield public_url
     else:
-        public_base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        public_base = _get_public_base_url()
         if not public_base:
             raise ValueError(
                 "Neither Cloudflare R2 (R2_BUCKET_NAME) nor PUBLIC_BASE_URL is configured in .env. "
@@ -609,7 +669,7 @@ def temp_public_cover_url(local_path: Path) -> Generator[str, None, None]:
         with temp_r2_upload(local_path, content_type="image/jpeg") as (public_url, obj_key):
             yield public_url
     else:
-        public_base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        public_base = _get_public_base_url()
         if not public_base:
             raise ValueError(
                 "Neither Cloudflare R2 nor PUBLIC_BASE_URL is configured in .env for direct media serving."
@@ -624,6 +684,34 @@ def temp_public_cover_url(local_path: Path) -> Generator[str, None, None]:
             yield public_url
         finally:
             unregister_public_media(token)
+
+
+@asynccontextmanager
+async def async_temp_public_video_url(local_path: Path):
+    """Non-blocking async wrapper for temp_public_video_url (runs R2 I/O in worker thread)."""
+    if is_r2_configured():
+        public_url, obj_key = await asyncio.to_thread(upload_to_r2, local_path)
+        try:
+            yield public_url
+        finally:
+            await asyncio.to_thread(delete_from_r2, obj_key)
+    else:
+        with temp_public_video_url(local_path) as public_url:
+            yield public_url
+
+
+@asynccontextmanager
+async def async_temp_public_cover_url(local_path: Path):
+    """Non-blocking async wrapper for temp_public_cover_url (runs R2 I/O in worker thread)."""
+    if is_r2_configured():
+        public_url, obj_key = await asyncio.to_thread(upload_to_r2, local_path, None, "image/jpeg")
+        try:
+            yield public_url
+        finally:
+            await asyncio.to_thread(delete_from_r2, obj_key)
+    else:
+        with temp_public_cover_url(local_path) as public_url:
+            yield public_url
 
 
 async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], db_path: Optional[Path] = None) -> bool:
@@ -693,7 +781,7 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
         update_video(vid_id, status="APPROVED", error_msg=f"Instagram credentials missing for {account_name}", db_path=db_path)
         return False
 
-    if not is_r2_configured() and not os.getenv("PUBLIC_BASE_URL", "").strip():
+    if not is_r2_configured() and not _get_public_base_url():
         logger.warning(f"⚠️ Neither Cloudflare R2 nor PUBLIC_BASE_URL configured, cannot publish video ID {vid_id}")
         update_video(vid_id, status="APPROVED", error_msg="Public media serving not configured", db_path=db_path)
         return False
@@ -702,23 +790,55 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
     from modules.config import get_effective_cover_path
     effective_cover = get_effective_cover_path(video_record, account_name, cfg)
     meta_cover_path: Optional[Path] = None
-    temp_cover_created = False
+    temp_cover_files: List[Path] = []
     if effective_cover and effective_cover.exists():
-        norm_cover = await asyncio.to_thread(prepare_meta_compliant_cover, effective_cover)
+        norm_cover = await asyncio.to_thread(prepare_meta_compliant_cover, effective_cover, (1080, 1920))
         if norm_cover and norm_cover.exists():
             meta_cover_path = norm_cover
-            temp_cover_created = (norm_cover != effective_cover)
+            if norm_cover != effective_cover:
+                temp_cover_files.append(norm_cover)
 
     logger.info(f"📤 [Publisher] Starting publish flow for video ID {vid_id} -> {account_name}...")
     cover_rejected_fallback = False
+    cover_aspect_used = "9:16"
+    last_cover_err = ""
+    cover_hits_total = 0
+
+    def _is_cover_rejection(err_str: str) -> bool:
+        err_lower = err_str.lower()
+        return any(
+            marker in err_lower
+            for marker in (
+                "2207052",
+                "2207050",
+                "2207009",
+                "36003",
+                "36001",
+                "media upload has failed",
+                "aspect ratio",
+                "cover_url",
+            )
+        )
+
+    def _count_hits_for_url(url: str) -> int:
+        if "/public_media/" not in url:
+            return 0
+        try:
+            from modules.studio_ui import get_public_media_hits
+            tok = url.rsplit("/public_media/", 1)[-1].split(".")[0]
+            return len(get_public_media_hits(tok))
+        except Exception:
+            return 0
 
     try:
-        # Context manager guarantees cleanup in finally block
-        with temp_public_video_url(rendered_path) as public_url:
+        # Context manager guarantees cleanup in finally block without blocking event loop on R2 transfers
+        async with async_temp_public_video_url(rendered_path) as public_url:
             logger.info(f"   Public Video URL: {public_url}")
+            media_id: Optional[str] = None
             if meta_cover_path and meta_cover_path.exists():
                 logger.info(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name} ({meta_cover_path})")
-                with temp_public_cover_url(meta_cover_path) as public_cover_url:
+                should_try_4_5 = False
+                async with async_temp_public_cover_url(meta_cover_path) as public_cover_url:
                     logger.info(f"   Public Cover URL: {public_cover_url}")
                     try:
                         media_id = await asyncio.to_thread(
@@ -731,28 +851,61 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
                         )
                     except InstagramPublishError as cov_err:
                         err_str = str(cov_err)
-                        err_lower = err_str.lower()
-                        if (
-                            "2207052" in err_str
-                            or "2207050" in err_str
-                            or "media upload has failed" in err_lower
-                            or "cover_url" in err_lower
-                        ):
-                            logger.warning(
-                                f"⚠️ [Publisher] Cover upload rejected by Meta ({err_str}). "
-                                f"Retrying publication WITHOUT cover thumbnail..."
-                            )
-                            cover_rejected_fallback = True
-                            media_id = await asyncio.to_thread(
-                                publish_reel,
-                                ig_user_id=ig_user_id,
-                                access_token=access_token,
-                                video_public_url=public_url,
-                                caption=caption,
-                                cover_public_url=None,
-                            )
-                        else:
+                        if not _is_cover_rejection(err_str):
                             raise
+                        last_cover_err = err_str
+                        hits_1 = _count_hits_for_url(public_cover_url)
+                        cover_hits_total += hits_1
+                        logger.warning(
+                            f"⚠️ [Publisher] Meta rejected 9:16 cover (public_media hits={hits_1}): {err_str}"
+                        )
+                        should_try_4_5 = (
+                            is_r2_configured()
+                            or hits_1 > 0
+                            or ("2207009" in err_str)
+                            or ("36003" in err_str)
+                            or ("aspect ratio" in err_str.lower())
+                        )
+
+                if media_id is None and should_try_4_5 and effective_cover and effective_cover.exists():
+                    cover_4_5 = await asyncio.to_thread(prepare_meta_compliant_cover, effective_cover, (1080, 1350))
+                    if cover_4_5 and cover_4_5.exists():
+                        if cover_4_5 != effective_cover:
+                            temp_cover_files.append(cover_4_5)
+                        logger.info(f"   🔄 [Publisher] Retrying cover with 4:5 (1080x1350) crop for Meta validator: {cover_4_5}")
+                        async with async_temp_public_cover_url(cover_4_5) as public_cover_45_url:
+                            try:
+                                media_id = await asyncio.to_thread(
+                                    publish_reel,
+                                    ig_user_id=ig_user_id,
+                                    access_token=access_token,
+                                    video_public_url=public_url,
+                                    caption=caption,
+                                    cover_public_url=public_cover_45_url,
+                                )
+                                cover_aspect_used = "4:5"
+                            except InstagramPublishError as cov_err_45:
+                                err_str_45 = str(cov_err_45)
+                                if not _is_cover_rejection(err_str_45):
+                                    raise
+                                last_cover_err = err_str_45
+                                cover_hits_total += _count_hits_for_url(public_cover_45_url)
+                                logger.warning(f"⚠️ [Publisher] Meta rejected 4:5 cover too: {err_str_45}")
+
+                if media_id is None:
+                    logger.warning(
+                        f"⚠️ [Publisher] Cover upload rejected by Meta ({last_cover_err}). "
+                        f"Retrying publication WITHOUT cover thumbnail..."
+                    )
+                    cover_rejected_fallback = True
+                    media_id = await asyncio.to_thread(
+                        publish_reel,
+                        ig_user_id=ig_user_id,
+                        access_token=access_token,
+                        video_public_url=public_url,
+                        caption=caption,
+                        cover_public_url=None,
+                    )
             else:
                 logger.info(f"   ℹ️ [Publisher] No custom cover image found for Reel #{vid_id} (account: {account_name}). Publishing with first video frame.")
                 media_id = await asyncio.to_thread(
@@ -778,20 +931,31 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
             posted_today = get_daily_posted_count(account_name=account_name, db_path=db_path)
             target_ppd = max(1, int(cfg.get("accounts", {}).get(account_name, {}).get("posts_per_day", 3)))
             if cover_rejected_fallback:
-                cover_info = "\n⚠️ <i>Обложка отклонена Meta (2207052), ролик выложен со стандартным кадром.</i>"
+                escaped_err = html.escape(last_cover_err[:180]) if last_cover_err else "2207052"
+                if not is_r2_configured() and cover_hits_total == 0:
+                    diag_hint = (
+                        " (Meta crawler не дошёл до /public_media/ — 0 запросов; "
+                        "вероятна блокировка Edge Railway для facebookexternalhit, рекомендуется Cloudflare R2)"
+                    )
+                else:
+                    diag_hint = f" (запросов к /public_media/: {cover_hits_total})" if not is_r2_configured() else ""
+                cover_info = (
+                    f"\n⚠️ <i>Обложка отклонена Meta, ролик выложен со стандартным кадром.</i>\n"
+                    f"<i>Причина: <code>{escaped_err}</code>{html.escape(diag_hint)}</i>"
+                )
             elif meta_cover_path and effective_cover:
-                cover_info = f"\n🖼️ Обложка: <code>{effective_cover.name}</code>"
+                cover_info = f"\n🖼️ Обложка: <code>{html.escape(effective_cover.name)}</code> ({cover_aspect_used})"
             else:
                 cover_info = ""
 
             alert_text = (
                 f"🎬 <b>Новый Reel #{vid_id} опубликован!</b>\n"
-                f"Профиль: <code>{account_name}</code>\n"
-                f"IG Media ID: <code>{media_id}</code>{cover_info}\n\n"
+                f"Профиль: <code>{html.escape(account_name)}</code>\n"
+                f"IG Media ID: <code>{html.escape(str(media_id))}</code>{cover_info}\n\n"
                 f"📊 <b>Выложено сегодня:</b> {posted_today} из {target_ppd} роликов."
             )
             if posted_today >= target_ppd:
-                alert_text += f"\n🏆 <i>Дневная норма для {account_name} выполнена на 100%!</i>"
+                alert_text += f"\n🏆 <i>Дневная норма для {html.escape(account_name)} выполнена на 100%!</i>"
             await send_telegram_alert(alert_text)
         except Exception as e:
             logger.warning(f"Failed to send publish notification: {e}")
@@ -812,7 +976,10 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
         # Keep video APPROVED so it can be retried once resumed
         update_video(vid_id, status="APPROVED", error_msg=err_msg, db_path=db_path)
         # Alert admin in Telegram
-        await send_telegram_alert(f"Аккаунт {account_name} поставлен на паузу из-за ошибки публикации:\n{err_msg}")
+        await send_telegram_alert(
+            f"Аккаунт <code>{html.escape(account_name)}</code> поставлен на паузу из-за ошибки публикации:\n"
+            f"<code>{html.escape(err_msg[:500])}</code>"
+        )
         return False
 
     except Exception as e:
@@ -821,13 +988,17 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
         update_video(vid_id, status="FAILED", error_msg=err_msg, db_path=db_path)
         rendered_path.unlink(missing_ok=True)
         rendered_path.with_suffix(".thumb.jpg").unlink(missing_ok=True)
-        await send_telegram_alert(f"❌ <b>Неожиданная ошибка публикации Reel #{vid_id}</b> ({account_name}):\n<code>{err_msg[:300]}</code>")
+        await send_telegram_alert(
+            f"❌ <b>Неожиданная ошибка публикации Reel #{vid_id}</b> (<code>{html.escape(account_name)}</code>):\n"
+            f"<code>{html.escape(err_msg[:300])}</code>"
+        )
         return False
 
     finally:
-        if temp_cover_created and meta_cover_path and meta_cover_path.exists():
+        for tmp_cov in temp_cover_files:
             try:
-                meta_cover_path.unlink(missing_ok=True)
+                if tmp_cov and tmp_cov.exists():
+                    tmp_cov.unlink(missing_ok=True)
             except Exception:
                 pass
 

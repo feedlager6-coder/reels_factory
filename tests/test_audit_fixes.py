@@ -1,4 +1,5 @@
 import datetime
+import io
 import os
 import time
 import unittest
@@ -412,6 +413,7 @@ class TestAuditFixes(unittest.TestCase):
         mock_now_msk = datetime.now(timezone(timedelta(hours=3))).replace(hour=14, minute=0, second=0, microsecond=0)
         mock_msk.return_value = mock_now_msk
         mock_now_utc = mock_now_msk.astimezone(timezone.utc)
+        base_past_utc = min(datetime.now(timezone.utc), mock_now_utc)
 
         tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         tf.close()
@@ -433,9 +435,9 @@ class TestAuditFixes(unittest.TestCase):
                 }
             }
 
-            t1 = (mock_now_utc - timedelta(hours=3)).isoformat()
-            t2 = (mock_now_utc - timedelta(hours=2)).isoformat()
-            t3 = (mock_now_utc - timedelta(hours=1)).isoformat()
+            t1 = (base_past_utc - timedelta(hours=3)).isoformat()
+            t2 = (base_past_utc - timedelta(hours=2)).isoformat()
+            t3 = (base_past_utc - timedelta(hours=1)).isoformat()
 
             v1 = add_video(source_key="due_test_1", raw_path="test1.mp4", account_name="acc1", db_path=temp_db)
             v2 = add_video(source_key="due_test_2", raw_path="test2.mp4", account_name="acc1", db_path=temp_db)
@@ -699,6 +701,274 @@ class TestAuditFixes(unittest.TestCase):
         client = TestClient(app, raise_server_exceptions=False)
         r = client.get("/api/preview/music/..%2F..%2Fconfig.yaml", headers={"Authorization": f"Basic {valid_auth}"})
         self.assertIn(r.status_code, (400, 404))
+
+    def test_mobile_file_inputs_avoid_ios_bugs(self):
+        from modules.studio_ui import HTML_TEMPLATE
+        import re
+
+        # Ensure none of the file inputs use style="display: none" or accept="audio/*"
+        music_input_match = re.search(r'<input[^>]*id="musicUploadInput"[^>]*>', HTML_TEMPLATE)
+        self.assertIsNotNone(music_input_match)
+        music_tag = music_input_match.group(0)
+        self.assertNotIn("audio/*", music_tag)
+        self.assertNotIn("display: none", music_tag)
+        self.assertIn(".m4a", music_tag)
+        self.assertIn("audio/x-m4a", music_tag)
+
+        # Fallback unrestricted picker exists for Voice Memos / MP4 / MOV audio extraction
+        any_music_match = re.search(r'<input[^>]*id="musicAnyFileInput"[^>]*>', HTML_TEMPLATE)
+        self.assertIsNotNone(any_music_match)
+        self.assertNotIn("accept=", any_music_match.group(0))
+
+        for input_id in ("bgUploadInput", "previewCircleInput", "coverFileInput"):
+            m = re.search(rf'<input[^>]*id="{input_id}"[^>]*>', HTML_TEMPLATE)
+            self.assertIsNotNone(m, f"Missing {input_id}")
+            self.assertNotIn("display: none", m.group(0))
+
+    def test_music_upload_handles_extensionless_m4a_and_video_audio_extraction(self):
+        import asyncio
+        import subprocess
+        from fastapi import HTTPException, UploadFile
+        from starlette.datastructures import Headers
+        from modules.studio_ui import api_upload_music
+        from modules.config import PROJECT_ROOT, get_ffmpeg_bin
+
+        ffmpeg_bin = get_ffmpeg_bin()
+        music_dir = PROJECT_ROOT / "data" / "uploads" / "music"
+        music_dir.mkdir(parents=True, exist_ok=True)
+        sample_mp4 = PROJECT_ROOT / "data" / "studio_cache" / "test_extract_audio_src.mp4"
+        sample_mp4.parent.mkdir(parents=True, exist_ok=True)
+        created_tracks = []
+        try:
+            # Generate 1s silent MP4 with AAC audio stream
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "1",
+                    "-c:v", "libx264", "-c:a", "aac", str(sample_mp4),
+                ],
+                capture_output=True,
+                check=True,
+                timeout=20,
+            )
+
+            # 1. Empty upload must return HTTP 400 cleanly
+            empty_upload = UploadFile(filename="empty.mp3", file=io.BytesIO(b""))
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(api_upload_music(empty_upload))
+            self.assertEqual(cm.exception.status_code, 400)
+
+            # 2. Video MP4 upload should auto-extract clean .mp3 audio track
+            mp4_bytes = sample_mp4.read_bytes()
+            vid_upload = UploadFile(
+                filename="iPhone_Clip_2026",
+                file=io.BytesIO(mp4_bytes),
+                headers=Headers({"content-type": "video/mp4"}),
+            )
+            res_mp4 = asyncio.run(api_upload_music(vid_upload))
+            self.assertEqual(res_mp4["status"], "ok")
+            self.assertTrue(res_mp4["converted"])
+            self.assertTrue(res_mp4["filename"].endswith(".mp3"))
+            created_tracks.append(music_dir / res_mp4["filename"])
+            self.assertTrue(created_tracks[-1].exists())
+
+            # 3. Native .mp3 extensionless upload using content-type audio/mpeg
+            mp3_bytes = created_tracks[-1].read_bytes()
+            extless_audio = UploadFile(
+                filename="VoiceMemoNoExt",
+                file=io.BytesIO(mp3_bytes),
+                headers=Headers({"content-type": "audio/mpeg"}),
+            )
+            res_mp3 = asyncio.run(api_upload_music(extless_audio))
+            self.assertEqual(res_mp3["status"], "ok")
+            self.assertFalse(res_mp3["converted"])
+            self.assertTrue(res_mp3["filename"].endswith(".mp3"))
+            created_tracks.append(music_dir / res_mp3["filename"])
+            self.assertTrue(created_tracks[-1].exists())
+        finally:
+            sample_mp4.unlink(missing_ok=True)
+            for p in created_tracks:
+                p.unlink(missing_ok=True)
+
+
+    def test_api_upload_music_collision_unhide_and_ogg_conversion(self):
+        cfg_file = PROJECT_ROOT / "data" / "config.yaml"
+        cfg_backup = cfg_file.read_bytes() if cfg_file.exists() else None
+        music_dir = PROJECT_ROOT / "data" / "uploads" / "music"
+        music_dir.mkdir(parents=True, exist_ok=True)
+        created_files = []
+
+        def fake_convert(src_path, dst_mp3):
+            Path(dst_mp3).write_bytes(b"CONVERTED_MP3")
+            return True
+
+        client = TestClient(app, raise_server_exceptions=False)
+        try:
+            with patch.dict(os.environ, {"STUDIO_USER": "", "STUDIO_PASSWORD": ""}), patch(
+                "modules.studio_ui._probe_audio_stream", return_value=True
+            ), patch("modules.studio_ui._convert_to_mp3_sync", side_effect=fake_convert):
+                # 1. First upload
+                r1 = client.post(
+                    "/api/assets/music/upload",
+                    files={"file": ("unit_track.mp3", b"ID3dummy1", "audio/mpeg")},
+                )
+                self.assertEqual(r1.status_code, 200)
+                d1 = r1.json()
+                self.assertEqual(d1["filename"], "unit_track.mp3")
+                self.assertFalse(d1["converted"])
+                created_files.append(music_dir / d1["filename"])
+
+                # 2. Duplicate name upload must NOT overwrite original
+                r2 = client.post(
+                    "/api/assets/music/upload",
+                    files={"file": ("unit_track.mp3", b"ID3dummy2", "audio/mpeg")},
+                )
+                self.assertEqual(r2.status_code, 200)
+                d2 = r2.json()
+                self.assertNotEqual(d2["filename"], "unit_track.mp3")
+                self.assertTrue(d2["filename"].startswith("unit_track_"))
+                self.assertTrue(d2["filename"].endswith(".mp3"))
+                created_files.append(music_dir / d2["filename"])
+                self.assertEqual((music_dir / "unit_track.mp3").read_bytes(), b"ID3dummy1")
+                self.assertEqual((music_dir / d2["filename"]).read_bytes(), b"ID3dummy2")
+
+                # 3. Delete then re-upload same filename must unhide it in /api/assets/music
+                r_del = client.delete("/api/assets/music/unit_track.mp3")
+                self.assertEqual(r_del.status_code, 200)
+                tracks_after_del = [t["name"] for t in client.get("/api/assets/music").json()["tracks"]]
+                self.assertNotIn("unit_track.mp3", tracks_after_del)
+
+                r3 = client.post(
+                    "/api/assets/music/upload",
+                    files={"file": ("unit_track.mp3", b"ID3dummy3", "audio/mpeg")},
+                )
+                self.assertEqual(r3.status_code, 200)
+                self.assertEqual(r3.json()["filename"], "unit_track.mp3")
+                tracks_after_reupload = [t["name"] for t in client.get("/api/assets/music").json()["tracks"]]
+                self.assertIn("unit_track.mp3", tracks_after_reupload)
+
+                # 4. .ogg upload converts to .mp3 for iOS Safari <audio> compatibility
+                r_ogg = client.post(
+                    "/api/assets/music/upload",
+                    files={"file": ("voice_note.ogg", b"OggSdummy", "audio/ogg")},
+                )
+                self.assertEqual(r_ogg.status_code, 200)
+                d_ogg = r_ogg.json()
+                self.assertTrue(d_ogg["converted"])
+                self.assertTrue(d_ogg["filename"].endswith(".mp3"))
+                ogg_out = music_dir / d_ogg["filename"]
+                created_files.append(ogg_out)
+                self.assertEqual(ogg_out.read_bytes(), b"CONVERTED_MP3")
+
+                # 5. Extensionless empty MIME and Android audio/3gpp both fall back to .bin -> .mp3
+                r_noext = client.post(
+                    "/api/assets/music/upload",
+                    files={"file": ("VoiceRecord", b"RAW_AUDIO", "")},
+                )
+                self.assertEqual(r_noext.status_code, 200)
+                d_noext = r_noext.json()
+                self.assertTrue(d_noext["converted"])
+                self.assertTrue(d_noext["filename"].endswith(".mp3"))
+                created_files.append(music_dir / d_noext["filename"])
+
+                r_3gpp = client.post(
+                    "/api/assets/music/upload",
+                    files={"file": ("android_memo", b"3GP_AUDIO", "audio/3gpp")},
+                )
+                self.assertEqual(r_3gpp.status_code, 200)
+                d_3gpp = r_3gpp.json()
+                self.assertTrue(d_3gpp["converted"])
+                self.assertTrue(d_3gpp["filename"].endswith(".mp3"))
+                created_files.append(music_dir / d_3gpp["filename"])
+        finally:
+            for p in created_files:
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            if cfg_backup is not None:
+                cfg_file.write_bytes(cfg_backup)
+            elif cfg_file.exists():
+                cfg_file.unlink(missing_ok=True)
+
+    def test_api_upload_preview_circle_corrupt_preserves_existing_file(self):
+        uploads_dir = PROJECT_ROOT / "data" / "uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        target = uploads_dir / "preview_circle.mp4"
+        orig_backup = target.read_bytes() if target.exists() else None
+        target.write_bytes(b"ORIGINAL_VALID_CIRCLE_BYTES")
+
+        client = TestClient(app, raise_server_exceptions=False)
+        try:
+            with patch.dict(os.environ, {"STUDIO_USER": "", "STUDIO_PASSWORD": ""}):
+                resp = client.post(
+                    "/api/assets/preview-circle/upload",
+                    files={"file": ("bad.mp4", b"corrupt video bytes" * 1000, "video/mp4")},
+                )
+            self.assertEqual(resp.status_code, 400)
+            self.assertEqual(target.read_bytes(), b"ORIGINAL_VALID_CIRCLE_BYTES")
+        finally:
+            if orig_backup is not None:
+                target.write_bytes(orig_backup)
+            else:
+                target.unlink(missing_ok=True)
+
+    def test_bot_handle_uploaded_music_rejects_corrupt_and_ignores_non_audio_document(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from modules.bot_control import _is_music_message, handle_uploaded_music
+
+        non_audio_msg = SimpleNamespace(
+            audio=None,
+            document=SimpleNamespace(mime_type="video/mp4", file_name="clip.mp4"),
+        )
+        self.assertFalse(_is_music_message(non_audio_msg))
+
+        pdf_msg = SimpleNamespace(
+            audio=None,
+            document=SimpleNamespace(mime_type="application/pdf", file_name="manual.pdf"),
+        )
+        self.assertFalse(_is_music_message(pdf_msg))
+
+        audio_doc_msg = SimpleNamespace(
+            audio=None,
+            document=SimpleNamespace(mime_type="audio/mpeg", file_name="track.mp3"),
+        )
+        self.assertTrue(_is_music_message(audio_doc_msg))
+
+        music_dir = PROJECT_ROOT / "data" / "uploads" / "music"
+        music_dir.mkdir(parents=True, exist_ok=True)
+        unique_id = "unit_corrupt_tg_991"
+
+        async def fake_download(_media_obj, destination):
+            Path(destination).write_bytes(b"CORRUPT_NOT_AN_AUDIO_FILE")
+
+        corrupt_msg = SimpleNamespace(
+            from_user=SimpleNamespace(id=12345),
+            audio=SimpleNamespace(
+                file_name="unit_corrupt_991.mp3",
+                mime_type="audio/mpeg",
+                file_unique_id=unique_id,
+            ),
+            document=None,
+            bot=SimpleNamespace(download=AsyncMock(side_effect=fake_download)),
+            reply=AsyncMock(),
+        )
+
+        try:
+            with patch("modules.bot_control.is_admin", return_value=True):
+                asyncio.run(handle_uploaded_music(corrupt_msg))
+
+            corrupt_msg.reply.assert_awaited_once()
+            reply_text = corrupt_msg.reply.call_args[0][0]
+            self.assertIn("не содержит корректной аудиодорожки", reply_text)
+            self.assertFalse((music_dir / "unit_corrupt_991.mp3").exists())
+            self.assertFalse(list(music_dir.glob(f"*{unique_id}*")))
+        finally:
+            (music_dir / "unit_corrupt_991.mp3").unlink(missing_ok=True)
+            for p in music_dir.glob(f"*{unique_id}*"):
+                p.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

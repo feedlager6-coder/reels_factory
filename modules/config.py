@@ -735,6 +735,26 @@ def add_hidden_asset(asset_type: str, asset_identifier: str) -> None:
         save_config(cfg)
 
 
+def unhide_asset(asset_type: str, asset_identifier: str, account_name: Optional[str] = None):
+    """Removes previously hidden asset identifiers when a file with that name is re-uploaded."""
+    cfg = load_config()
+    ha = cfg.get("hidden_assets")
+    if not isinstance(ha, dict) or asset_type not in ha or not isinstance(ha[asset_type], list):
+        return
+    norm_name = Path(asset_identifier.replace("\\", "/").strip()).name
+    candidates = {
+        asset_identifier.replace("\\", "/").strip(),
+        norm_name,
+        f"assets/{asset_type}/{norm_name}",
+    }
+    if account_name and asset_type == "backgrounds":
+        candidates.add(f"assets/backgrounds/{account_name}/{norm_name}")
+    new_list = [x for x in ha[asset_type] if str(x).replace("\\", "/").strip() not in candidates]
+    if len(new_list) != len(ha[asset_type]):
+        cfg["hidden_assets"][asset_type] = new_list
+        save_config(cfg)
+
+
 def is_asset_hidden(asset_type: str, path: Path, cfg: Optional[Dict[str, Any]] = None) -> bool:
     """Checks if an asset file is marked as hidden in config."""
     ha = get_hidden_assets(cfg)

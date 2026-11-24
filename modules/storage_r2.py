@@ -8,6 +8,10 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from modules.config import get_logger
+
+logger = get_logger("storage_r2")
+
 
 def get_r2_client():
     """Builds a boto3 S3 client for Cloudflare R2."""
@@ -30,11 +34,15 @@ def get_r2_client():
     )
 
 
+def _clean_env_val(name: str) -> str:
+    return os.getenv(name, "").strip().strip('"').strip("'")
+
+
 def is_r2_configured() -> bool:
-    account_id = os.getenv("R2_ACCOUNT_ID", "").strip()
-    access_key = os.getenv("R2_ACCESS_KEY_ID", "").strip()
-    secret_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
-    bucket_name = os.getenv("R2_BUCKET_NAME", "").strip()
+    account_id = _clean_env_val("R2_ACCOUNT_ID")
+    access_key = _clean_env_val("R2_ACCESS_KEY_ID")
+    secret_key = _clean_env_val("R2_SECRET_ACCESS_KEY")
+    bucket_name = _clean_env_val("R2_BUCKET_NAME")
     return bool(account_id and access_key and secret_key and bucket_name)
 
 
@@ -44,7 +52,7 @@ def test_r2_connection() -> Tuple[bool, str]:
         if not is_r2_configured():
             return False, "Не все параметры R2 настроены в .env (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME)"
         client = get_r2_client()
-        bucket_name = os.getenv("R2_BUCKET_NAME", "").strip()
+        bucket_name = _clean_env_val("R2_BUCKET_NAME")
         test_key = f"test_connection_{uuid.uuid4().hex[:8]}.txt"
         client.put_object(Bucket=bucket_name, Key=test_key, Body=b"1")
         client.head_object(Bucket=bucket_name, Key=test_key)
@@ -63,8 +71,10 @@ def upload_to_r2(local_path: Path, key: Optional[str] = None, content_type: Opti
         raise FileNotFoundError(f"Local file does not exist: {local_path}")
 
     client = get_r2_client()
-    bucket_name = os.getenv("R2_BUCKET_NAME", "").strip()
-    public_base = os.getenv("R2_PUBLIC_BASE_URL", "").rstrip("/")
+    bucket_name = os.getenv("R2_BUCKET_NAME", "").strip().strip('"').strip("'")
+    public_base = os.getenv("R2_PUBLIC_BASE_URL", "").strip().strip('"').strip("'").rstrip("/")
+    if public_base and not public_base.startswith(("http://", "https://")):
+        public_base = f"https://{public_base}"
 
     if not key:
         import re
@@ -88,9 +98,21 @@ def upload_to_r2(local_path: Path, key: Optional[str] = None, content_type: Opti
             Key=key,
             Body=f,
             ContentType=content_type,
+            CacheControl="public, max-age=3600",
         )
 
-    public_url = f"{public_base}/{key}" if public_base else f"https://{bucket_name}.r2.cloudflarestorage.com/{key}"
+    if public_base:
+        public_url = f"{public_base}/{key}"
+    else:
+        logger.warning(
+            "⚠️ R2_PUBLIC_BASE_URL is not configured — falling back to S3 presigned GET URL "
+            "(note: HEAD requests fail 403 on presigned get_object URLs; configure R2_PUBLIC_BASE_URL like https://pub-xxx.r2.dev)."
+        )
+        public_url = client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket_name, "Key": key},
+            ExpiresIn=3600,
+        )
     return public_url, key
 
 
@@ -98,11 +120,11 @@ def delete_from_r2(key: str) -> bool:
     """Deletes an object from Cloudflare R2."""
     try:
         client = get_r2_client()
-        bucket_name = os.getenv("R2_BUCKET_NAME", "").strip()
+        bucket_name = os.getenv("R2_BUCKET_NAME", "").strip().strip('"').strip("'")
         client.delete_object(Bucket=bucket_name, Key=key)
         return True
     except Exception as e:
-        print(f"⚠️ Error deleting {key} from R2: {e}")
+        logger.warning(f"⚠️ Error deleting {key} from R2: {e}")
         return False
 
 
