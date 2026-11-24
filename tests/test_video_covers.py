@@ -239,6 +239,115 @@ class TestVideoCovers(unittest.TestCase):
             # Also clean backup in assets/covers
             (PROJECT_ROOT / "assets" / "covers" / res["filename"]).unlink(missing_ok=True)
 
+    def test_upload_cover_russian_filename_and_safe_ascii(self):
+        import asyncio
+        from fastapi import UploadFile
+        from modules.studio_ui import api_upload_cover, serve_public_media
+
+        test_img = Image.new("RGB", (400, 400), color=(0, 255, 0))
+        buf = io.BytesIO()
+        test_img.save(buf, format="PNG")
+        buf.seek(0)
+
+        upload_file = UploadFile(filename="Обложка_тест.png", file=buf)
+        res = asyncio.run(api_upload_cover(upload_file, set_as_default=False))
+
+        self.assertEqual(res["status"], "ok")
+        saved_path = PROJECT_ROOT / res["rel_path"]
+        self.assertTrue(saved_path.exists())
+        self.assertTrue(saved_path.name.isascii())
+
+        # Test serve_public_media: register token and call serve_public_media
+        token = "test_cover_ascii_token_123"
+        PUBLIC_MEDIA_TOKENS[token] = saved_path
+        try:
+            response = serve_public_media(f"{token}.jpg")
+            cd_header = response.headers.get("Content-Disposition")
+            self.assertIn(token, cd_header)
+            # Ensure latin-1 encoding does not fail
+            cd_header.encode("latin-1")
+        finally:
+            PUBLIC_MEDIA_TOKENS.pop(token, None)
+            saved_path.unlink(missing_ok=True)
+            (PROJECT_ROOT / "assets" / "covers" / res["filename"]).unlink(missing_ok=True)
+
+    def test_upload_cover_corrupt_file_raises_400(self):
+        import asyncio
+        from fastapi import HTTPException, UploadFile
+        from modules.studio_ui import api_upload_cover
+
+        corrupt_buf = io.BytesIO(b"totally corrupt non image bytes")
+        upload_file = UploadFile(filename="corrupt.jpg", file=corrupt_buf)
+        with self.assertRaises(HTTPException) as cm:
+            asyncio.run(api_upload_cover(upload_file, set_as_default=False))
+        self.assertEqual(cm.exception.status_code, 400)
+
+    @patch("modules.publisher.send_telegram_alert", return_value=None)
+    @patch("modules.publisher.publish_reel")
+    def test_publish_due_video_cover_fallback_on_2207052(self, mock_publish_reel, mock_alert):
+        import asyncio
+        from modules.database import get_account_state, init_account, update_account_state
+        from modules.publisher import InstagramPublishError, publish_due_video
+
+        rendered_file = PROJECT_ROOT / "data" / "rendered" / "test_fallback_reel.mp4"
+        rendered_file.parent.mkdir(parents=True, exist_ok=True)
+        rendered_file.write_bytes(b"dummy mp4 data")
+
+        cover_file = PROJECT_ROOT / "data" / "uploads" / "covers" / "test_fallback_cover.jpg"
+        cover_file.parent.mkdir(parents=True, exist_ok=True)
+        cover_file.write_bytes(b"dummy jpg data")
+
+        init_account("acc1")
+        update_account_state("acc1", is_paused=0, pause_reason=None)
+
+        import uuid
+        key = f"test_fallback_vid_key_{uuid.uuid4().hex[:8]}"
+        vid_id = add_video(
+            source_key=key,
+            raw_path="data/raw/raw_test.mp4",
+            cover_path=str(cover_file.relative_to(PROJECT_ROOT)),
+            account_name="acc1",
+        )
+        update_video(vid_id, status="APPROVED", rendered_path=str(rendered_file.relative_to(PROJECT_ROOT)))
+
+        # Mock publish_reel: First call (with cover) raises 2207052. Second call (fallback without cover) succeeds.
+        def publish_side_effect(**kwargs):
+            if kwargs.get("cover_public_url"):
+                raise InstagramPublishError("Media upload has failed (#2207052)")
+            return "media_id_fallback_success_789"
+
+        mock_publish_reel.side_effect = publish_side_effect
+
+        cfg = {
+            "accounts": {
+                "acc1": {
+                    "ig_user_id": "17841474328679033",
+                    "access_token": "EAA_TEST",
+                    "posts_per_day": 3,
+                }
+            }
+        }
+
+        try:
+            with patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://test.up.railway.app", "R2_BUCKET_NAME": ""}):
+                vid_record = get_video_by_id(vid_id)
+                success = asyncio.run(publish_due_video(vid_record, cfg))
+
+            self.assertTrue(success)
+            self.assertEqual(mock_publish_reel.call_count, 2)
+
+            # Video must be POSTED
+            updated_vid = get_video_by_id(vid_id)
+            self.assertEqual(updated_vid["status"], "POSTED")
+            self.assertEqual(updated_vid["ig_media_id"], "media_id_fallback_success_789")
+
+            # Account MUST NOT be paused!
+            acc_state = get_account_state("acc1")
+            self.assertEqual(acc_state["is_paused"], 0)
+        finally:
+            rendered_file.unlink(missing_ok=True)
+            cover_file.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

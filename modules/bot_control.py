@@ -352,6 +352,18 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         posted_acc = get_daily_posted_count(account_name=a["name"])
         msg += f"- <code>{html.escape(a['name'])}</code>: {state_icon} (сегодня <b>{posted_acc}/{a['posts_per_day']}</b>){html.escape(cap_hint)}\n"
 
+    try:
+        from modules.publisher import PUBLISHER_HEALTH, parse_iso_utc
+        last_err = PUBLISHER_HEALTH.get("last_error")
+        last_err_at = PUBLISHER_HEALTH.get("last_error_at")
+        if last_err and last_err_at:
+            err_dt = parse_iso_utc(last_err_at)
+            now_dt = datetime.datetime.now(timezone.utc)
+            if err_dt and (now_dt - err_dt).total_seconds() < 7200:
+                msg += f"\n⚠️ <b>Последний сбой публикатора:</b> <code>{html.escape(str(last_err)[:120])}</code>\n"
+    except Exception:
+        pass
+
     buttons = []
     if needs_review_count > 0:
         buttons.append([

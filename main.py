@@ -4,7 +4,7 @@ import os
 import random
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import uvicorn
@@ -39,6 +39,7 @@ from modules.publisher import (
     check_and_refresh_token,
     publish_due_video,
     reschedule_overdue_videos,
+    run_publisher_cycle,
     schedule_video_time,
     send_telegram_alert,
 )
@@ -295,105 +296,15 @@ async def render_worker_loop():
 async def publisher_worker_loop():
     """
     Checks the database every 60 seconds for APPROVED videos whose scheduled_at <= now.
-    Uploads them to Cloudflare R2, publishes via Instagram Graph API, and deletes R2 files.
+    Delegates publication cycle and overdue rescheduling to run_publisher_cycle().
     """
     logger.info("📤 [Publisher Worker] Started. Monitoring APPROVED videos for publication...")
     while True:
         try:
-            cfg = load_config()
-            accounts = list(cfg.get("accounts", {}).keys())
-
-            for acc in accounts:
-                try:
-                    check_and_refresh_token(acc)
-                except Exception as e:
-                    logger.warning(f"Token refresh check failed for {acc}: {e}")
-
-                acc_state = get_account_state(acc)
-                if acc_state and acc_state.get("is_paused"):
-                    logger.debug(f"Account '{acc}' is paused. Skipping scheduled publishing.")
-                    continue
-
-                # 1. Overdue queue check: if >= 2 videos are overdue (> 20 min), reschedule safely to avoid burst
-                now_utc = datetime.datetime.now(timezone.utc)
-                cutoff_20m = (now_utc - datetime.timedelta(minutes=20)).isoformat()
-                from modules.database import get_db_connection
-                with get_db_connection() as conn:
-                    overdue_rows = conn.execute(
-                        "SELECT id FROM videos WHERE status = 'APPROVED' AND account_name = ? AND scheduled_at < ?",
-                        (acc, cutoff_20m),
-                    ).fetchall()
-
-                if len(overdue_rows) >= 2:
-                    logger.info(f"⏰ Found {len(overdue_rows)} overdue approved videos for '{acc}' (>20m). Rescheduling...")
-                    rescheduled = reschedule_overdue_videos(acc, cfg, min_overdue_minutes=20)
-                    if rescheduled:
-                        await send_telegram_alert(
-                            f"⏰ <b>График публикаций для {acc} автоматически обновлён</b>\n\n"
-                            f"Перенесено просроченных роликов: <b>{len(rescheduled)}</b> шт.\n"
-                            f"Ближайший выйдет: <code>{rescheduled[0]['human_time']}</code>",
-                            is_alert=False,
-                        )
-
-                # 2. Anti-burst protection: check last_post_at from account state
-                acc_cfg = cfg.get("accounts", {}).get(acc, {})
-                hours_str = acc_cfg.get("active_hours", "09:00-23:00")
-                posts_per_day = max(1, int(acc_cfg.get("posts_per_day", 3)))
-                try:
-                    start_h, end_h = [int(x.split(":")[0]) for x in hours_str.split("-")]
-                except Exception:
-                    start_h, end_h = 9, 23
-                total_active_minutes = max(60, (end_h - start_h) * 60)
-                interval_minutes = max(15, total_active_minutes // posts_per_day)
-                min_gap_minutes = max(15, min(30, interval_minutes // 2))
-
-                last_post_at_str = acc_state.get("last_post_at") if acc_state else None
-                if last_post_at_str:
-                    try:
-                        lp_dt = datetime.datetime.fromisoformat(last_post_at_str.replace("Z", "+00:00"))
-                        if lp_dt.tzinfo is None:
-                            lp_dt = lp_dt.replace(tzinfo=timezone.utc)
-                        elapsed_sec = (now_utc - lp_dt).total_seconds()
-                        if elapsed_sec < min_gap_minutes * 60:
-                            logger.info(f"⏳ Anti-burst: last post for '{acc}' was {int(elapsed_sec // 60)}m ago (< {min_gap_minutes}m min gap). Postponing next post.")
-                            reschedule_overdue_videos(acc, cfg, min_overdue_minutes=0)
-                            continue
-                    except Exception as ex:
-                        logger.warning(f"Error checking last_post_at anti-burst for {acc}: {ex}")
-
-                due_videos = get_due_approved_videos(acc)
-                if due_videos:
-                    for vid in due_videos:
-                        logger.info(f"🚀 Publishing due video #{vid['id']} for account '{acc}'...")
-                        published = await publish_due_video(vid, cfg)
-                        if published:
-                            logger.info(f"✅ Video #{vid['id']} successfully published to Instagram!")
-                            try:
-                                from modules.publisher import get_now_msk, send_telegram_alert
-                                from modules.database import get_daily_posted_count
-                                from modules.bot_control import sync_and_get_accounts
-                                accounts_list = sync_and_get_accounts(cfg)
-                                total_target = sum(a.get("posts_per_day", 3) for a in accounts_list)
-                                total_posted = get_daily_posted_count()
-                                today_date_str = get_now_msk().strftime("%Y-%m-%d")
-                                if total_posted >= total_target and total_target > 0:
-                                    if getattr(publisher_worker_loop, "_last_completed_day", None) != today_date_str:
-                                        publisher_worker_loop._last_completed_day = today_date_str
-                                        await send_telegram_alert(
-                                            f"🏆 <b>Все ролики на сегодня успешно опубликованы!</b>\n\n"
-                                            f"📊 Выложено за сегодня: <b>{total_posted} из {total_target}</b> роликов.\n"
-                                            f"Все подключённые аккаунты выполнили суточную норму! 🎉\n\n"
-                                            f"Следующие публикации запланированы на завтра в активные часы (09:00 - 23:00 МСК)."
-                                        )
-                            except Exception as e:
-                                logger.warning(f"Error checking daily completion alert: {e}")
-                        # Process 1 video per loop tick to maintain low memory & network impact
-                        break
-
-            await asyncio.sleep(60)
+            await run_publisher_cycle()
         except Exception as e:
-            logger.error(f"Error in publisher worker: {e}", exc_info=True)
-            await asyncio.sleep(60)
+            logger.error(f"Unexpected error in publisher worker loop: {e}", exc_info=True)
+        await asyncio.sleep(60)
 
 
 # --- Background Worker 3: Local Input Folder Scanner ---

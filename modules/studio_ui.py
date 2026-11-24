@@ -245,12 +245,13 @@ def serve_public_media(token_name: str):
     elif ext == ".png":
         media_type = "image/png"
 
+    safe_filename = f"{token}{ext}" if ext else f"{token}.bin"
     return FileResponse(
         file_path,
         media_type=media_type,
         headers={
             "Accept-Ranges": "bytes",
-            "Content-Disposition": f'inline; filename="{file_path.name}"',
+            "Content-Disposition": f'inline; filename="{safe_filename}"',
         },
     )
 
@@ -867,17 +868,15 @@ async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = 
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-    import re, uuid
+    import re, uuid, time, io, subprocess
+    from PIL import Image, ImageOps
     orig_stem = Path(file.filename or "cover").stem
-    safe_stem = re.sub(r'[^a-zA-Z0-9_\-]', '', orig_stem)[:20]
-    if not safe_stem:
-        safe_stem = "cover"
+    safe_stem = "".join([c for c in orig_stem if c.isascii() and (c.isalnum() or c in ("-", "_"))])[:24] or f"cover_{int(time.time())}"
     target_filename = f"{safe_stem}_{uuid.uuid4().hex[:8]}.jpg"
     target_path = upload_dir / target_filename
 
+    processed = False
     try:
-        import io
-        from PIL import Image, ImageOps
         img = Image.open(io.BytesIO(raw_bytes))
 
         # 1. Correct EXIF orientation (crucial for smartphone portrait photos)
@@ -917,12 +916,57 @@ async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = 
         # 4. Resize to exactly 1080x1920 using high-quality Lanczos interpolation
         img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
-        # 5. Save as optimized baseline JPEG
-        img.save(target_path, "JPEG", quality=92, optimize=True)
+        # 5. Create a clean sRGB image without ICC profile / EXIF tags
+        clean_img = Image.new("RGB", (target_w, target_h))
+        clean_img.paste(img, (0, 0))
+
+        # 6. Save as baseline JPEG without EXIF (quality=88, progressive=False, optimize=True)
+        clean_img.save(target_path, "JPEG", quality=88, progressive=False, optimize=True)
+
+        # 7. Check file size: strictly < 8 MB
+        if target_path.stat().st_size > 8 * 1024 * 1024:
+            clean_img.save(target_path, "JPEG", quality=75, progressive=False, optimize=True)
+
+        processed = True
     except Exception as e:
-        logger.warning(f"Error processing cover image with PIL: {e}. Writing raw bytes.")
-        with open(target_path, "wb") as f:
-            f.write(raw_bytes)
+        logger.warning(f"Error processing cover image with PIL: {e}. Trying FFmpeg fallback...")
+
+    # Fallback to FFmpeg if PIL fails
+    if not processed:
+        temp_input = upload_dir / f"tmp_in_{uuid.uuid4().hex[:8]}"
+        try:
+            temp_input.write_bytes(raw_bytes)
+            cmd = [
+                "ffmpeg", "-y", "-i", str(temp_input),
+                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
+                "-q:v", "2",
+                str(target_path)
+            ]
+            res = subprocess.run(cmd, capture_output=True, timeout=15)
+            if res.returncode == 0 and target_path.exists() and target_path.stat().st_size > 0:
+                if target_path.stat().st_size > 8 * 1024 * 1024:
+                    subprocess.run([
+                        "ffmpeg", "-y", "-i", str(target_path),
+                        "-q:v", "5",
+                        str(target_path)
+                    ], capture_output=True, timeout=15)
+                processed = True
+        except Exception as fe:
+            logger.warning(f"FFmpeg fallback failed for cover: {fe}")
+        finally:
+            if temp_input.exists():
+                try:
+                    temp_input.unlink()
+                except Exception:
+                    pass
+
+    if not processed or not target_path.exists() or target_path.stat().st_size == 0:
+        if target_path.exists():
+            try:
+                target_path.unlink()
+            except Exception:
+                pass
+        raise HTTPException(status_code=400, detail="Неподдерживаемый формат изображения. Загрузите JPG или PNG.")
 
     # 6. Also backup copy to assets/covers so the cover survives container redeployments
     try:

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 import requests
 
-from modules.config import load_config
+from modules.config import get_logger, load_config
 from modules.database import (
     DB_WRITE_LOCK,
     get_account_state,
@@ -26,7 +26,35 @@ from modules.database import (
 )
 from modules.storage_r2 import is_r2_configured, temp_r2_upload
 
+logger = get_logger("publisher")
+
 GRAPH_BASE = "https://graph.instagram.com/v24.0"
+
+
+def parse_iso_utc(s: Optional[str]) -> Optional[datetime.datetime]:
+    """
+    Parses ISO 8601 string into a timezone-aware UTC datetime.
+    Handles 'Z', timezone offsets, and naive datetimes safely.
+    Returns None if s is empty, None, or invalid.
+    """
+    if not s:
+        return None
+    try:
+        clean = s.strip().replace("Z", "+00:00")
+        dt = datetime.datetime.fromisoformat(clean)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+PUBLISHER_HEALTH: Dict[str, Any] = {
+    "last_tick_at": None,
+    "last_error": None,
+    "last_error_at": None,
+}
+_LAST_ALERT_TIME: float = 0.0
 
 
 class InstagramPublishError(Exception):
@@ -69,9 +97,9 @@ def publish_reel(
     }
     if cover_public_url:
         payload["cover_url"] = cover_public_url
-        print(f"   📦 [publish_reel] Creating Reel container with cover_url: {cover_public_url}")
+        logger.info(f"   📦 [publish_reel] Creating Reel container with cover_url: {cover_public_url}")
     else:
-        print(f"   📦 [publish_reel] Creating Reel container without custom cover")
+        logger.info(f"   📦 [publish_reel] Creating Reel container without custom cover")
 
     r1 = requests.post(
         f"{base_url}/{ig_user_id}/media",
@@ -125,7 +153,7 @@ def publish_reel(
 def refresh_long_lived_token(access_token: str) -> dict:
     """Refreshes Instagram long-lived user token. Permanent EAA tokens are skipped."""
     if access_token and access_token.strip().startswith("EAA"):
-        print("ℹ️ [publisher]: Токен EAA... бессрочный (System User / Unified Login), обновление пропущено.")
+        logger.info("ℹ️ [publisher]: Токен EAA... бессрочный (System User / Unified Login), обновление пропущено.")
         return {"access_token": access_token}
 
     r = requests.get(
@@ -147,26 +175,27 @@ def check_and_refresh_token(account_name: str) -> Optional[str]:
 
     token = state["access_token"]
     if token and token.strip().startswith("EAA"):
-        print(f"ℹ️ [publisher]: Токен для {account_name} бессрочный (System User / Unified Login), обновление пропущено.")
+        logger.info(f"ℹ️ [publisher]: Токен для {account_name} бессрочный (System User / Unified Login), обновление пропущено.")
         return token
 
     updated_str = state.get("token_updated_at")
 
     if updated_str:
         try:
-            updated_dt = datetime.datetime.fromisoformat(updated_str)
-            now = datetime.datetime.now(timezone.utc)
-            days_old = (now - updated_dt).total_seconds() / 86400
-            if days_old >= 45:
-                print(f"🔄 Token for {account_name} is {days_old:.1f} days old. Refreshing...")
-                res = refresh_long_lived_token(token)
-                new_token = res["access_token"]
-                now_str = now.isoformat()
-                update_account_state(account_name, access_token=new_token, token_updated_at=now_str)
-                print(f"✅ Token for {account_name} refreshed successfully.")
-                return new_token
+            updated_dt = parse_iso_utc(updated_str)
+            if updated_dt:
+                now = datetime.datetime.now(timezone.utc)
+                days_old = (now - updated_dt).total_seconds() / 86400
+                if days_old >= 45:
+                    logger.info(f"🔄 Token for {account_name} is {days_old:.1f} days old. Refreshing...")
+                    res = refresh_long_lived_token(token)
+                    new_token = res["access_token"]
+                    now_str = now.isoformat()
+                    update_account_state(account_name, access_token=new_token, token_updated_at=now_str)
+                    logger.info(f"✅ Token for {account_name} refreshed successfully.")
+                    return new_token
         except Exception as e:
-            print(f"⚠️ Failed checking token age for {account_name}: {e}")
+            logger.warning(f"⚠️ Failed checking token age for {account_name}: {e}")
 
     return token
 
@@ -187,9 +216,9 @@ def format_scheduled_time_human(iso_str: Optional[str]) -> str:
     if not iso_str:
         return "Время не определено"
     try:
-        dt_utc = datetime.datetime.fromisoformat(iso_str)
-        if dt_utc.tzinfo is None:
-            dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+        dt_utc = parse_iso_utc(iso_str)
+        if not dt_utc:
+            return str(iso_str)
         dt_msk = dt_utc.astimezone(MSK_TZ)
         now_msk = get_now_msk()
 
@@ -261,10 +290,9 @@ def schedule_video_time(
         ).fetchone()
         if row and row["scheduled_at"]:
             try:
-                dt = datetime.datetime.fromisoformat(row["scheduled_at"].replace("Z", "+00:00"))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                latest_sched_dt_msk = dt.astimezone(MSK_TZ)
+                dt = parse_iso_utc(row["scheduled_at"])
+                if dt:
+                    latest_sched_dt_msk = dt.astimezone(MSK_TZ)
             except Exception:
                 latest_sched_dt_msk = None
 
@@ -348,6 +376,7 @@ def reschedule_overdue_videos(
     cfg: Optional[Dict[str, Any]] = None,
     min_overdue_minutes: int = 10,
     db_path: Optional[Path] = None,
+    exclude_ids: Optional[List[int]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Finds all APPROVED videos for account_name whose scheduled_at is in the past
@@ -361,6 +390,7 @@ def reschedule_overdue_videos(
 
     now_dt = datetime.datetime.now(timezone.utc)
     cutoff_dt = now_dt - datetime.timedelta(minutes=min_overdue_minutes)
+    excluded = set(exclude_ids or [])
 
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
@@ -376,19 +406,15 @@ def reschedule_overdue_videos(
 
             overdue_ids: List[int] = []
             for r in rows:
+                if r["id"] in excluded:
+                    continue
                 sched_str = r["scheduled_at"]
                 if not sched_str:
                     overdue_ids.append(r["id"])
                     continue
-                try:
-                    dt = datetime.datetime.fromisoformat(sched_str.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    if dt < cutoff_dt:
-                        overdue_ids.append(r["id"])
-                except Exception:
-                    if sched_str < cutoff_dt.isoformat():
-                        overdue_ids.append(r["id"])
+                dt = parse_iso_utc(sched_str)
+                if dt is None or dt < cutoff_dt:
+                    overdue_ids.append(r["id"])
 
             if not overdue_ids:
                 return []
@@ -431,7 +457,7 @@ async def send_telegram_alert(message: str, parse_mode: Optional[str] = "HTML", 
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
         await asyncio.to_thread(requests.post, url, json=payload, timeout=10)
     except Exception as e:
-        print(f"Failed sending alert: {e}")
+        logger.warning(f"Failed sending alert: {e}")
 
 
 @contextmanager
@@ -497,6 +523,7 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
     Publishes a single due video:
     Uploads to R2 / Direct server -> Instagram API -> Deletes temporary media.
     Guarantees atomic duplicate protection and non-blocking background thread execution.
+    If Meta rejects cover thumbnail (code 2207052), automatically retries without cover.
     """
     vid_id = video_record["id"]
     account_name = video_record.get("account_name", "acc1")
@@ -506,7 +533,7 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
     # Atomic protection against double publication / race conditions
     cur_rec = get_video_by_id(vid_id)
     if not cur_rec or cur_rec.get("status") in ("PUBLISHING", "POSTED"):
-        print(f"⚠️ Video #{vid_id} is already in state '{cur_rec.get('status') if cur_rec else 'None'}'. Skipping.")
+        logger.info(f"⚠️ Video #{vid_id} is already in state '{cur_rec.get('status') if cur_rec else 'None'}'. Skipping.")
         return False
 
     # Immediately lock video in PUBLISHING state
@@ -521,7 +548,7 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
     # Check account state
     acc_state = get_account_state(account_name)
     if acc_state and acc_state.get("is_paused"):
-        print(f"⏸️ Account {account_name} is paused. Skipping video ID {vid_id}")
+        logger.info(f"⏸️ Account {account_name} is paused. Skipping video ID {vid_id}")
         # Return to APPROVED so it can be published after unpausing
         update_video(vid_id, status="APPROVED")
         return False
@@ -539,12 +566,12 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
     access_token = check_and_refresh_token(account_name) or _get_acc_env("ACCESS_TOKEN") or str(acc_dict.get("access_token", "")).strip()
 
     if not (ig_user_id and access_token):
-        print(f"⚠️ Instagram credentials for {account_name} not configured in .env (IG_{account_name.upper()}_USER_ID/ACCESS_TOKEN)")
+        logger.warning(f"⚠️ Instagram credentials for {account_name} not configured in .env (IG_{account_name.upper()}_USER_ID/ACCESS_TOKEN)")
         update_video(vid_id, status="APPROVED", error_msg=f"Instagram credentials missing for {account_name}")
         return False
 
     if not is_r2_configured() and not os.getenv("PUBLIC_BASE_URL", "").strip():
-        print(f"⚠️ Neither Cloudflare R2 nor PUBLIC_BASE_URL configured, cannot publish video ID {vid_id}")
+        logger.warning(f"⚠️ Neither Cloudflare R2 nor PUBLIC_BASE_URL configured, cannot publish video ID {vid_id}")
         update_video(vid_id, status="APPROVED", error_msg="Public media serving not configured")
         return False
 
@@ -552,26 +579,46 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
     from modules.config import get_effective_cover_path
     effective_cover = get_effective_cover_path(video_record, account_name, cfg)
 
-    print(f"📤 [Publisher] Starting publish flow for video ID {vid_id} -> {account_name}...")
+    logger.info(f"📤 [Publisher] Starting publish flow for video ID {vid_id} -> {account_name}...")
+    cover_rejected_fallback = False
 
     try:
         # Context manager guarantees cleanup in finally block
         with temp_public_video_url(rendered_path) as public_url:
-            print(f"   Public Video URL: {public_url}")
+            logger.info(f"   Public Video URL: {public_url}")
             if effective_cover and effective_cover.exists():
-                print(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name} ({effective_cover})")
+                logger.info(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name} ({effective_cover})")
                 with temp_public_cover_url(effective_cover) as public_cover_url:
-                    print(f"   Public Cover URL: {public_cover_url}")
-                    media_id = await asyncio.to_thread(
-                        publish_reel,
-                        ig_user_id=ig_user_id,
-                        access_token=access_token,
-                        video_public_url=public_url,
-                        caption=caption,
-                        cover_public_url=public_cover_url,
-                    )
+                    logger.info(f"   Public Cover URL: {public_cover_url}")
+                    try:
+                        media_id = await asyncio.to_thread(
+                            publish_reel,
+                            ig_user_id=ig_user_id,
+                            access_token=access_token,
+                            video_public_url=public_url,
+                            caption=caption,
+                            cover_public_url=public_cover_url,
+                        )
+                    except InstagramPublishError as cov_err:
+                        err_str = str(cov_err)
+                        if "2207052" in err_str or "Media upload has failed" in err_str:
+                            logger.warning(
+                                f"⚠️ [Publisher] Cover upload rejected by Meta (2207052 / Media upload has failed). "
+                                f"Retrying publication WITHOUT cover thumbnail..."
+                            )
+                            cover_rejected_fallback = True
+                            media_id = await asyncio.to_thread(
+                                publish_reel,
+                                ig_user_id=ig_user_id,
+                                access_token=access_token,
+                                video_public_url=public_url,
+                                caption=caption,
+                                cover_public_url=None,
+                            )
+                        else:
+                            raise
             else:
-                print(f"   ℹ️ [Publisher] No custom cover image found for Reel #{vid_id} (account: {account_name}). Publishing with first video frame.")
+                logger.info(f"   ℹ️ [Publisher] No custom cover image found for Reel #{vid_id} (account: {account_name}). Publishing with first video frame.")
                 media_id = await asyncio.to_thread(
                     publish_reel,
                     ig_user_id=ig_user_id,
@@ -584,7 +631,7 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
         now_str = datetime.datetime.now(timezone.utc).isoformat()
         update_video(vid_id, status="POSTED", ig_media_id=media_id)
         update_account_state(account_name, last_post_at=now_str)
-        print(f"🎉 Successfully published Reel! IG Media ID: {media_id}")
+        logger.info(f"🎉 Successfully published Reel! IG Media ID: {media_id}")
 
         # Immediately delete rendered_path and thumbnail to save 500 MB Volume space
         rendered_path.unlink(missing_ok=True)
@@ -595,7 +642,13 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
             from modules.database import get_daily_posted_count
             posted_today = get_daily_posted_count(account_name=account_name)
             target_ppd = int(cfg.get("accounts", {}).get(account_name, {}).get("posts_per_day", 3))
-            cover_info = f"\n🖼️ Обложка: <code>{effective_cover.name}</code>" if (effective_cover and effective_cover.exists()) else ""
+            if cover_rejected_fallback:
+                cover_info = "\n⚠️ <i>Обложка отклонена Meta (2207052), ролик выложен со стандартным кадром.</i>"
+            elif effective_cover and effective_cover.exists():
+                cover_info = f"\n🖼️ Обложка: <code>{effective_cover.name}</code>"
+            else:
+                cover_info = ""
+
             alert_text = (
                 f"🎬 <b>Новый Reel #{vid_id} опубликован!</b>\n"
                 f"Профиль: <code>{account_name}</code>\n"
@@ -606,13 +659,13 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
                 alert_text += f"\n🏆 <i>Дневная норма для {account_name} выполнена на 100%!</i>"
             await send_telegram_alert(alert_text)
         except Exception as e:
-            print(f"Failed to send publish notification: {e}")
+            logger.warning(f"Failed to send publish notification: {e}")
 
         return True
 
     except InstagramPublishError as e:
         err_msg = str(e)
-        print(f"❌ [Publisher] InstagramPublishError: {err_msg}")
+        logger.error(f"❌ [Publisher] InstagramPublishError: {err_msg}")
         # Pause ONLY this account
         set_account_paused(account_name, True, reason=err_msg)
         # Keep video APPROVED so it can be retried once resumed
@@ -623,28 +676,186 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
 
     except Exception as e:
         err_msg = str(e)
-        print(f"❌ [Publisher] Unexpected error: {err_msg}")
+        logger.error(f"❌ [Publisher] Unexpected error: {err_msg}", exc_info=True)
         update_video(vid_id, status="FAILED", error_msg=err_msg)
         rendered_path.unlink(missing_ok=True)
         rendered_path.with_suffix(".thumb.jpg").unlink(missing_ok=True)
         return False
 
 
-async def run_publisher_tick():
-    """Checks all accounts and publishes due approved videos."""
-    cfg = load_config()
-    accounts = list(cfg.get("accounts", {}).keys())
+async def run_publisher_cycle(db_path: Optional[Path] = None, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """
+    Executes a single pass of the publisher worker across all accounts:
+    - Verifies account state (skips paused accounts)
+    - Checks active hours in MSK (skips if outside active window)
+    - Checks daily limit (posts_per_day); if reached, reschedules overdue videos to tomorrow
+    - Fetches due approved videos:
+        * Publishes the earliest overdue video (first_vid = due_videos[0])
+        * If len(due_videos) > 1, reschedules the remaining overdue videos into the future
+    - Anti-burst protection: respects min_gap_minutes from last_post_at
+    - Updates PUBLISHER_HEALTH and logs all decisions clearly.
+    """
+    global _LAST_ALERT_TIME
+    now_utc = datetime.datetime.now(timezone.utc)
+    PUBLISHER_HEALTH["last_tick_at"] = now_utc.isoformat()
 
-    for acc in accounts:
-        # Initialize account in DB if not exists
-        token_env = (
-            os.getenv(f"IG_{acc.upper()}_ACCESS_TOKEN", "")
-            or os.getenv(f"IG_{acc.upper().replace('.', '_').replace('-', '_')}_ACCESS_TOKEN", "")
-        )
-        init_account(acc, access_token=token_env)
+    published_list: List[Dict[str, Any]] = []
+    rescheduled_list: List[Dict[str, Any]] = []
+    skipped_list: List[Dict[str, Any]] = []
 
-        due_videos = get_due_approved_videos(acc)
-        for vid in due_videos:
-            await publish_due_video(vid, cfg)
-            # 1 video per loop tick to keep system load minimal
-            break
+    try:
+        if cfg is None:
+            cfg = load_config()
+        accounts = list(cfg.get("accounts", {}).keys())
+
+        for acc in accounts:
+            # 1. Token refresh check
+            try:
+                check_and_refresh_token(acc)
+            except Exception as e:
+                logger.warning(f"Token refresh check failed for '{acc}': {e}")
+
+            # 2. Check paused state
+            acc_state = get_account_state(acc, db_path=db_path)
+            if acc_state and acc_state.get("is_paused"):
+                logger.debug(f"Account '{acc}' is paused. Skipping scheduled publishing.")
+                skipped_list.append({"account": acc, "reason": "paused"})
+                continue
+
+            # 3. Check active hours (MSK)
+            acc_cfg = cfg.get("accounts", {}).get(acc, {})
+            hours_str = acc_cfg.get("active_hours", "09:00-23:00")
+            posts_per_day = max(1, int(acc_cfg.get("posts_per_day", 3)))
+            try:
+                start_h, end_h = [int(x.split(":")[0]) for x in hours_str.split("-")]
+            except Exception:
+                start_h, end_h = 9, 23
+
+            now_msk = get_now_msk()
+            if now_msk.hour < start_h or now_msk.hour >= end_h:
+                logger.info(
+                    f"🌙 Outside active hours for '{acc}' ({hours_str}, current MSK: {now_msk.strftime('%H:%M')}). Skipping."
+                )
+                skipped_list.append({"account": acc, "reason": "outside_active_hours", "hours": hours_str})
+                continue
+
+            # 4. Check daily posted limit
+            today_date_str = now_msk.strftime("%Y-%m-%d")
+            posted_today = get_daily_posted_count(account_name=acc, target_date=today_date_str, db_path=db_path)
+            if posted_today >= posts_per_day:
+                logger.info(f"🏆 Daily limit reached for '{acc}' ({posted_today}/{posts_per_day} posts).")
+                resched_overdue = reschedule_overdue_videos(acc, cfg, min_overdue_minutes=0, db_path=db_path)
+                if resched_overdue:
+                    rescheduled_list.extend(resched_overdue)
+                    logger.info(f"⏰ Rescheduled {len(resched_overdue)} overdue videos for '{acc}' to future.")
+                skipped_list.append({"account": acc, "reason": "daily_limit_reached", "posted": posted_today, "target": posts_per_day})
+                continue
+
+            # 5. Fetch due approved videos
+            due_videos = get_due_approved_videos(acc, db_path=db_path)
+            if not due_videos:
+                skipped_list.append({"account": acc, "reason": "no_due_videos"})
+                continue
+
+            # 6. Anti-burst protection: check last_post_at
+            total_active_minutes = max(60, (end_h - start_h) * 60)
+            interval_minutes = max(15, total_active_minutes // posts_per_day)
+            min_gap_minutes = max(15, min(30, interval_minutes // 2))
+
+            last_post_at_str = acc_state.get("last_post_at") if acc_state else None
+            if last_post_at_str:
+                lp_dt = parse_iso_utc(last_post_at_str)
+                if lp_dt:
+                    elapsed_sec = (now_utc - lp_dt).total_seconds()
+                    if elapsed_sec < min_gap_minutes * 60:
+                        wait_min = int(min_gap_minutes - (elapsed_sec / 60)) + 1
+                        logger.info(
+                            f"⏳ Anti-burst: last post for '{acc}' was {int(elapsed_sec // 60)}m ago "
+                            f"(< {min_gap_minutes}m min gap). Waiting ~{wait_min}m. Skipping tick."
+                        )
+                        skipped_list.append({"account": acc, "reason": "anti_burst", "wait_min": wait_min})
+                        continue
+
+            # 7. PROPER OVERDUE PUBLISHING (CRITICAL):
+            # Take the earliest video and publish it immediately
+            first_vid = due_videos[0]
+            logger.info(f"🚀 Publishing due video #{first_vid['id']} for account '{acc}'...")
+            published = await publish_due_video(first_vid, cfg)
+
+            if published:
+                published_list.append({"account": acc, "video_id": first_vid["id"]})
+                logger.info(f"✅ Video #{first_vid['id']} successfully published to Instagram!")
+
+                # Reschedule remaining overdue videos into future slots with safe intervals
+                if len(due_videos) > 1:
+                    logger.info(f"⏰ Rescheduling {len(due_videos) - 1} remaining overdue videos for '{acc}'...")
+                    rescheduled = reschedule_overdue_videos(acc, cfg, min_overdue_minutes=0, db_path=db_path, exclude_ids=[first_vid["id"]])
+                    if rescheduled:
+                        rescheduled_list.extend(rescheduled)
+                        await send_telegram_alert(
+                            f"⏰ <b>График публикаций для {acc} автоматически обновлён</b>\n\n"
+                            f"Перенесено просроченных роликов: <b>{len(rescheduled)}</b> шт.\n"
+                            f"Ближайший выйдет: <code>{rescheduled[0]['human_time']}</code>",
+                            is_alert=False,
+                        )
+
+                # Check daily completion across all accounts
+                try:
+                    from modules.bot_control import sync_and_get_accounts
+                    accounts_list = sync_and_get_accounts(cfg)
+                    total_target = sum(a.get("posts_per_day", 3) for a in accounts_list)
+                    total_posted = get_daily_posted_count(db_path=db_path)
+                    if total_posted >= total_target and total_target > 0:
+                        if getattr(run_publisher_cycle, "_last_completed_day", None) != today_date_str:
+                            run_publisher_cycle._last_completed_day = today_date_str
+                            await send_telegram_alert(
+                                f"🏆 <b>Все ролики на сегодня успешно опубликованы!</b>\n\n"
+                                f"📊 Выложено за сегодня: <b>{total_posted} из {total_target}</b> роликов.\n"
+                                f"Все подключённые аккаунты выполнили суточную норму! 🎉\n\n"
+                                f"Следующие публикации запланированы на завтра в активные часы (09:00 - 23:00 МСК)."
+                            )
+                except Exception as e:
+                    logger.warning(f"Error checking daily completion alert: {e}")
+
+            # Strictly at most 1 publication per account per cycle
+            continue
+
+        PUBLISHER_HEALTH["last_error"] = None
+        return {
+            "status": "ok",
+            "published": published_list,
+            "rescheduled": rescheduled_list,
+            "skipped": skipped_list,
+            "error": None,
+        }
+
+    except Exception as e:
+        err_msg = str(e)
+        PUBLISHER_HEALTH["last_error"] = err_msg
+        PUBLISHER_HEALTH["last_error_at"] = datetime.datetime.now(timezone.utc).isoformat()
+        logger.error(f"💥 Error in publisher cycle: {e}", exc_info=True)
+
+        now_ts = time.time()
+        if (now_ts - _LAST_ALERT_TIME) > 1800:
+            _LAST_ALERT_TIME = now_ts
+            try:
+                import html
+                await send_telegram_alert(
+                    f"⚠️ <b>Сбой фонового публикатора:</b>\n<code>{html.escape(err_msg)}</code>",
+                    is_alert=True,
+                )
+            except Exception:
+                pass
+
+        return {
+            "status": "error",
+            "published": published_list,
+            "rescheduled": rescheduled_list,
+            "skipped": skipped_list,
+            "error": err_msg,
+        }
+
+
+async def run_publisher_tick(db_path: Optional[Path] = None, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Backwards-compatible alias for run_publisher_cycle."""
+    return await run_publisher_cycle(db_path=db_path, cfg=cfg)

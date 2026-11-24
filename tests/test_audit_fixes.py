@@ -397,6 +397,195 @@ class TestAuditFixes(unittest.TestCase):
         resp_del = client.delete("/api/assets/preview-circle", headers={"Authorization": f"Basic {valid_auth}"})
         self.assertEqual(resp_del.status_code, 200)
 
+    @patch("modules.publisher.send_telegram_alert", return_value=None)
+    @patch("modules.publisher.publish_due_video")
+    @patch("modules.publisher.get_now_msk")
+    def test_run_publisher_cycle_overdue_and_reschedule(self, mock_msk, mock_publish, mock_alert):
+        import asyncio
+        import gc
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from modules.database import add_video, get_video_by_id, init_account, init_db, update_account_state, update_video
+        from modules.publisher import run_publisher_cycle
+
+        # Set simulated time inside active hours (14:00 MSK)
+        mock_now_msk = datetime.now(timezone(timedelta(hours=3))).replace(hour=14, minute=0, second=0, microsecond=0)
+        mock_msk.return_value = mock_now_msk
+        mock_now_utc = mock_now_msk.astimezone(timezone.utc)
+
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+
+        try:
+            init_db(temp_db)
+            init_account("acc1", db_path=temp_db)
+            update_account_state("acc1", is_paused=0, last_post_at=None, db_path=temp_db)
+
+            cfg = {
+                "accounts": {
+                    "acc1": {
+                        "posts_per_day": 3,
+                        "active_hours": "09:00-23:00",
+                        "ig_user_id": "123",
+                        "access_token": "token",
+                    }
+                }
+            }
+
+            t1 = (mock_now_utc - timedelta(hours=3)).isoformat()
+            t2 = (mock_now_utc - timedelta(hours=2)).isoformat()
+            t3 = (mock_now_utc - timedelta(hours=1)).isoformat()
+
+            v1 = add_video(source_key="due_test_1", raw_path="test1.mp4", account_name="acc1", db_path=temp_db)
+            v2 = add_video(source_key="due_test_2", raw_path="test2.mp4", account_name="acc1", db_path=temp_db)
+            v3 = add_video(source_key="due_test_3", raw_path="test3.mp4", account_name="acc1", db_path=temp_db)
+
+            update_video(v1, status="APPROVED", scheduled_at=t1, db_path=temp_db)
+            update_video(v2, status="APPROVED", scheduled_at=t2, db_path=temp_db)
+            update_video(v3, status="APPROVED", scheduled_at=t3, db_path=temp_db)
+
+            async def fake_publish(vid, c):
+                update_video(vid["id"], status="POSTED", db_path=temp_db)
+                return True
+
+            mock_publish.side_effect = fake_publish
+
+            # Run publisher cycle
+            res = asyncio.run(run_publisher_cycle(db_path=temp_db, cfg=cfg))
+
+            self.assertEqual(res["status"], "ok")
+            # Earliest video (v1) was published
+            self.assertEqual(len(res["published"]), 1)
+            self.assertEqual(res["published"][0]["video_id"], v1)
+            self.assertEqual(get_video_by_id(v1, db_path=temp_db)["status"], "POSTED")
+
+            # Remaining 2 videos (v2, v3) were rescheduled into the future relative to simulated time
+            self.assertEqual(len(res["rescheduled"]), 2)
+            v2_after = get_video_by_id(v2, db_path=temp_db)
+            v3_after = get_video_by_id(v3, db_path=temp_db)
+            self.assertEqual(v2_after["status"], "APPROVED")
+            self.assertEqual(v3_after["status"], "APPROVED")
+            self.assertGreater(datetime.fromisoformat(v2_after["scheduled_at"]), mock_now_utc)
+            self.assertGreater(datetime.fromisoformat(v3_after["scheduled_at"]), mock_now_utc)
+        finally:
+            gc.collect()
+            try:
+                temp_db.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    @patch("modules.publisher.send_telegram_alert", return_value=None)
+    @patch("modules.publisher.publish_due_video")
+    @patch("modules.publisher.get_now_msk")
+    def test_run_publisher_cycle_anti_burst(self, mock_msk, mock_publish, mock_alert):
+        import asyncio
+        import gc
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from modules.database import add_video, get_video_by_id, init_account, init_db, update_account_state, update_video
+        from modules.publisher import run_publisher_cycle
+
+        mock_msk.return_value = datetime(2026, 11, 24, 14, 0, 0, tzinfo=timezone(timedelta(hours=3)))
+
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+
+        try:
+            init_db(temp_db)
+            init_account("acc1", db_path=temp_db)
+            now_utc = datetime.now(timezone.utc)
+            recent_post = (now_utc - timedelta(minutes=5)).isoformat()
+            update_account_state("acc1", is_paused=0, last_post_at=recent_post, db_path=temp_db)
+
+            cfg = {
+                "accounts": {
+                    "acc1": {
+                        "posts_per_day": 3,
+                        "active_hours": "09:00-23:00",
+                        "ig_user_id": "123",
+                        "access_token": "token",
+                    }
+                }
+            }
+
+            v1 = add_video(source_key="burst_test_1", raw_path="test1.mp4", account_name="acc1", db_path=temp_db)
+            t_due = (now_utc - timedelta(minutes=30)).isoformat()
+            update_video(v1, status="APPROVED", scheduled_at=t_due, db_path=temp_db)
+
+            res = asyncio.run(run_publisher_cycle(db_path=temp_db, cfg=cfg))
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(len(res["published"]), 0)
+            self.assertTrue(any(s.get("reason") == "anti_burst" for s in res["skipped"]))
+            mock_publish.assert_not_called()
+
+            v1_after = get_video_by_id(v1, db_path=temp_db)
+            self.assertEqual(v1_after["status"], "APPROVED")
+            self.assertEqual(v1_after["scheduled_at"], t_due)
+        finally:
+            gc.collect()
+            try:
+                temp_db.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    @patch("modules.publisher.send_telegram_alert", return_value=None)
+    @patch("modules.publisher.publish_due_video")
+    @patch("modules.publisher.get_now_msk")
+    def test_run_publisher_cycle_paused_account(self, mock_msk, mock_publish, mock_alert):
+        import asyncio
+        import gc
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from modules.database import add_video, get_video_by_id, init_account, init_db, update_account_state, update_video
+        from modules.publisher import run_publisher_cycle
+
+        mock_msk.return_value = datetime(2026, 11, 24, 14, 0, 0, tzinfo=timezone(timedelta(hours=3)))
+
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+
+        try:
+            init_db(temp_db)
+            init_account("acc1", db_path=temp_db)
+            update_account_state("acc1", is_paused=1, pause_reason="Manual test pause", db_path=temp_db)
+
+            cfg = {
+                "accounts": {
+                    "acc1": {
+                        "posts_per_day": 3,
+                        "active_hours": "09:00-23:00",
+                        "ig_user_id": "123",
+                        "access_token": "token",
+                    }
+                }
+            }
+
+            now_utc = datetime.now(timezone.utc)
+            v1 = add_video(source_key="paused_test_1", raw_path="test1.mp4", account_name="acc1", db_path=temp_db)
+            t_due = (now_utc - timedelta(minutes=30)).isoformat()
+            update_video(v1, status="APPROVED", scheduled_at=t_due, db_path=temp_db)
+
+            res = asyncio.run(run_publisher_cycle(db_path=temp_db, cfg=cfg))
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(len(res["published"]), 0)
+            self.assertTrue(any(s.get("reason") == "paused" for s in res["skipped"]))
+            mock_publish.assert_not_called()
+
+            v1_after = get_video_by_id(v1, db_path=temp_db)
+            self.assertEqual(v1_after["status"], "APPROVED")
+            self.assertEqual(v1_after["scheduled_at"], t_due)
+        finally:
+            gc.collect()
+            try:
+                temp_db.unlink(missing_ok=True)
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()
