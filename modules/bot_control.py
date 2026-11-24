@@ -27,9 +27,11 @@ from modules.config import (
     get_ffmpeg_bin,
     get_logger,
     get_telegram_channels,
+    get_volume_breakdown,
     get_volume_stats,
     load_config,
     remove_telegram_channel,
+    resolve_project_path,
     save_config,
 )
 from modules.database import (
@@ -103,7 +105,7 @@ async def close_bot():
         _bot_instance = None
 
 
-def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
     """
     Synchronizes accounts between config.yaml and SQLite accounts_state.
     Any account added or deleted in Studio UI automatically synchronizes immediately.
@@ -111,25 +113,26 @@ def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str
     if cfg is None:
         cfg = load_config()
     cfg_accs = cfg.get("accounts", {})
-    init_db()
-    with get_db_connection() as conn:
-        for acc_name in cfg_accs.keys():
-            conn.execute(
-                "INSERT OR IGNORE INTO accounts_state (account_name, is_paused) VALUES (?, 0)",
-                (acc_name,),
-            )
-        # Purge accounts from SQLite that were deleted from config
-        if cfg_accs:
-            placeholders = ",".join(["?"] * len(cfg_accs))
-            conn.execute(
-                f"DELETE FROM accounts_state WHERE account_name NOT IN ({placeholders})",
-                list(cfg_accs.keys()),
-            )
-        else:
-            conn.execute("DELETE FROM accounts_state")
-        conn.commit()
-        rows = conn.execute("SELECT * FROM accounts_state").fetchall()
-        db_accs = {r["account_name"]: dict(r) for r in rows}
+    init_db(db_path)
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            for acc_name in cfg_accs.keys():
+                conn.execute(
+                    "INSERT OR IGNORE INTO accounts_state (account_name, is_paused) VALUES (?, 0)",
+                    (acc_name,),
+                )
+            # Purge accounts from SQLite that were deleted from config
+            if cfg_accs:
+                placeholders = ",".join(["?"] * len(cfg_accs))
+                conn.execute(
+                    f"DELETE FROM accounts_state WHERE account_name NOT IN ({placeholders})",
+                    list(cfg_accs.keys()),
+                )
+            else:
+                conn.execute("DELETE FROM accounts_state")
+            conn.commit()
+            rows = conn.execute("SELECT * FROM accounts_state").fetchall()
+            db_accs = {r["account_name"]: dict(r) for r in rows}
 
     result = []
     for acc_name, a_cfg in cfg_accs.items():
@@ -219,36 +222,35 @@ def get_disk_view() -> Tuple[str, InlineKeyboardMarkup]:
 
 
 def get_daily_summary_text(cfg: Optional[Dict[str, Any]] = None) -> str:
-    """Generates daily publication report for all accounts."""
+    """Generates daily publication report for all accounts (MSK calendar day)."""
     if cfg is None:
         cfg = load_config()
-    today_utc = datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_msk = get_now_msk().strftime("%Y-%m-%d")
     accounts = sync_and_get_accounts(cfg)
-    total_posted = get_daily_posted_count(target_date=today_utc)
+    total_posted = get_daily_posted_count(target_date=today_msk)
     total_target = sum(a["posts_per_day"] for a in accounts)
 
     text = (
-        f"📊 <b>Ежедневный отчёт Reels Factory ({today_utc})</b>\n\n"
+        f"📊 <b>Ежедневный отчёт Reels Factory ({today_msk} МСК)</b>\n\n"
         f"Всего опубликовано сегодня: <b>{total_posted} / {total_target}</b> роликов\n\n"
         f"<b>По аккаунтам:</b>\n"
     )
 
     for a in accounts:
         acc = a["name"]
-        posted = get_daily_posted_count(account_name=acc, target_date=today_utc)
+        posted = get_daily_posted_count(account_name=acc, target_date=today_msk)
         target = a["posts_per_day"]
-        scheduled = get_daily_scheduled_count(account_name=acc, target_date=today_utc)
+        scheduled = get_daily_scheduled_count(account_name=acc, target_date=today_msk)
         status_icon = "🏆" if posted >= target else ("⏳" if scheduled > 0 else "💤")
         text += (
             f"• <code>{html.escape(acc)}</code>: {status_icon} <b>{posted} из {target}</b> выложено "
             f"(в очереди на сегодня: {scheduled})\n"
         )
 
-    # Disk usage
-    vstats = get_volume_stats()
-    vol_data = vstats.get("data", {})
-    if vol_data:
-        text += f"\n💾 <b>Диск Volume:</b> {vol_data.get('used_mb', 0)} / {vol_data.get('total_mb', 0)} MB ({vol_data.get('used_pct', 0)}%)\n"
+    # Disk usage (accurate 500 MB Railway Volume breakdown)
+    vb = get_volume_breakdown()
+    if vb:
+        text += f"\n💾 <b>Диск Volume:</b> {vb.get('used_mb', 0)} / {vb.get('total_mb', 500)} MB ({vb.get('used_pct', 0)}%)\n"
 
     autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
     text += f"⚡ Режим: <b>{'АВТОПИЛОТ (автопостинг)' if autopilot else 'РУЧНАЯ ПРОВЕРКА'}</b>\n"
@@ -1076,18 +1078,19 @@ async def cb_clean_disk_all_queue(callback: types.CallbackQuery):
                 for r in rows:
                     if r["rendered_path"]:
                         try:
-                            p = Path(r["rendered_path"])
-                            if p.exists():
+                            p = resolve_project_path(r["rendered_path"])
+                            if p and p.exists():
                                 p.unlink(missing_ok=True)
-                            thumb = p.with_suffix(".thumb.jpg")
-                            if thumb.exists():
-                                thumb.unlink(missing_ok=True)
+                            if p:
+                                thumb = p.with_suffix(".thumb.jpg")
+                                if thumb.exists():
+                                    thumb.unlink(missing_ok=True)
                         except Exception:
                             pass
                     if r["raw_path"]:
                         try:
-                            p_raw = Path(r["raw_path"])
-                            if p_raw.exists():
+                            p_raw = resolve_project_path(r["raw_path"])
+                            if p_raw and p_raw.exists():
                                 p_raw.unlink(missing_ok=True)
                         except Exception:
                             pass
@@ -1241,7 +1244,7 @@ async def cb_menu_base_caption(callback: types.CallbackQuery):
 async def cb_set_base_cap_prompt(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
-    acc = callback.data.replace("set_base_cap_", "")
+    acc = callback.data.removeprefix("set_base_cap_")
     user_waiting_base_caption[callback.from_user.id] = acc
     cancel_kb = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_base_cap")]]
@@ -1259,7 +1262,7 @@ async def cb_set_base_cap_prompt(callback: types.CallbackQuery):
 async def cb_clear_base_cap(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
-    acc = callback.data.replace("clear_base_cap_", "")
+    acc = callback.data.removeprefix("clear_base_cap_")
     cfg = load_config()
     if acc in cfg.get("accounts", {}):
         cfg["accounts"][acc]["default_caption"] = ""
@@ -1609,6 +1612,10 @@ async def handle_forwarded_circle(message: types.Message):
         caption=user_caption,
         duration=float(dur),
     )
+    if not vid_id:
+        dest.unlink(missing_ok=True)
+        await message.reply("♻️ Этот кружок уже был в базе (дубликат пропущен).")
+        return
     await message.reply(
         f"📥 Кружок <b>#{vid_id}</b> принят для <code>{html.escape(account_name)}</code> ({dur}с) — отправлен в рендер.",
         parse_mode="HTML",
@@ -1641,9 +1648,9 @@ async def handle_forwarded_video(message: types.Message):
 
     try:
         from modules.renderer import crop_white_borders_if_needed
-        processed = crop_white_borders_if_needed(dest, temp_dir=RAW_DIR)
+        processed = await asyncio.to_thread(crop_white_borders_if_needed, dest, temp_dir=RAW_DIR)
         if processed != dest and processed.exists():
-            processed.rename(dest)
+            processed.replace(dest)
     except Exception as e:
         logger.warning(f"Error checking white borders on video: {e}")
 
@@ -1658,6 +1665,10 @@ async def handle_forwarded_video(message: types.Message):
         caption=user_caption,
         duration=float(dur),
     )
+    if not vid_id:
+        dest.unlink(missing_ok=True)
+        await message.reply("♻️ Это видео уже было в базе (дубликат пропущен).")
+        return
     await message.reply(
         f"📥 Видео <b>#{vid_id}</b> принято для <code>{html.escape(account_name)}</code> ({dur}с) — отправлен в рендер.",
         parse_mode="HTML",
@@ -1699,18 +1710,29 @@ async def cb_approve(callback: types.CallbackQuery):
         )
 
         if callback.message and callback.message.caption is not None:
-            old_caption = html.escape(callback.message.caption or "")
-            await callback.message.edit_caption(
-                caption=(
-                    f"{old_caption}\n\n"
-                    f"✅ <b>ОДОБРЕНО И ПОСТАВЛЕНО В ОЧЕРЕДЬ!</b>\n"
-                    f"⏰ <b>Время публикации:</b> <code>{human_time}</code>\n"
-                    f"👤 <b>Профиль:</b> <code>{html.escape(acc_name)}</code>\n"
-                    f"🛡️ <i>По правилам Instagram: интервал между постами в активные часы.</i>"
-                ),
-                reply_markup=publish_kb,
-                parse_mode="HTML",
+            old_raw = (callback.message.caption or "")[:650]
+            old_caption = html.escape(old_raw)
+            approved_caption = (
+                f"{old_caption}\n\n"
+                f"✅ <b>ОДОБРЕНО И ПОСТАВЛЕНО В ОЧЕРЕДЬ!</b>\n"
+                f"⏰ <b>Время публикации:</b> <code>{human_time}</code>\n"
+                f"👤 <b>Профиль:</b> <code>{html.escape(acc_name)}</code>\n"
+                f"🛡️ <i>По правилам Instagram: интервал между постами в активные часы.</i>"
             )
+            try:
+                await callback.message.edit_caption(
+                    caption=approved_caption,
+                    reply_markup=publish_kb,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                await callback.message.answer(
+                    f"✅ <b>Ролик #{vid_id} одобрен и поставлен в очередь!</b>\n\n"
+                    f"⏰ <b>Время публикации:</b> <code>{human_time}</code>\n"
+                    f"👤 <b>Профиль:</b> <code>{html.escape(acc_name)}</code>",
+                    reply_markup=publish_kb,
+                    parse_mode="HTML",
+                )
         elif callback.message:
             await callback.message.answer(
                 f"✅ <b>Ролик #{vid_id} одобрен и поставлен в очередь!</b>\n\n"
@@ -1795,18 +1817,19 @@ async def cb_reject(callback: types.CallbackQuery):
                 p_val = vid.get(p_key)
                 if p_val:
                     try:
-                        p = Path(p_val)
-                        if p.exists():
+                        p = resolve_project_path(p_val)
+                        if p and p.exists():
                             p.unlink(missing_ok=True)
-                        thumb = p.with_suffix(".thumb.jpg")
-                        if thumb.exists():
-                            thumb.unlink(missing_ok=True)
+                        if p:
+                            thumb = p.with_suffix(".thumb.jpg")
+                            if thumb.exists():
+                                thumb.unlink(missing_ok=True)
                     except Exception as fe:
                         logger.warning(f"Error removing file {p_val} on reject: {fe}")
 
         if callback.message:
             if callback.message.caption is not None:
-                old_caption = html.escape(callback.message.caption or "")
+                old_caption = html.escape((callback.message.caption or "")[:850])
                 try:
                     await callback.message.edit_caption(
                         caption=f"{old_caption}\n\n❌ <b>ОТКЛОНЕНО И УДАЛЕНО</b>",
@@ -2000,13 +2023,13 @@ async def send_video_for_review(bot: Bot, video_record: dict):
     if not admin_id:
         return
 
-    rendered_path = Path(video_record["rendered_path"])
-    if not rendered_path.exists():
+    rendered_path = resolve_project_path(video_record.get("rendered_path"))
+    if not rendered_path or not rendered_path.exists():
         return
 
     vid_id = video_record["id"]
     acc = video_record.get("account_name", "acc1")
-    caption = video_record.get("caption", "")
+    caption = (video_record.get("caption") or "")[:650]
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -2041,9 +2064,11 @@ async def send_video_for_review(bot: Bot, video_record: dict):
         thumb_path = rendered_path.with_suffix(".thumb.jpg")
         if not thumb_path.exists():
             try:
-                subprocess.run(
+                await asyncio.to_thread(
+                    subprocess.run,
                     [
                         get_ffmpeg_bin(), "-y",
+                        "-threads", "1",
                         "-ss", "00:00:01",
                         "-i", str(rendered_path),
                         "-vframes", "1",
@@ -2054,6 +2079,7 @@ async def send_video_for_review(bot: Bot, video_record: dict):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=True,
+                    timeout=20,
                 )
             except Exception as e:
                 logger.warning(f"Failed to generate thumbnail for {rendered_path}: {e}")
@@ -2061,17 +2087,29 @@ async def send_video_for_review(bot: Bot, video_record: dict):
     video_file = FSInputFile(str(rendered_path))
     thumb_file = FSInputFile(str(thumb_path)) if thumb_path.exists() else None
 
-    await bot.send_video(
-        chat_id=admin_id,
-        video=video_file,
-        caption=caption_text,
-        reply_markup=kb,
-        parse_mode="HTML",
-        width=1080,
-        height=1920,
-        supports_streaming=True,
-        thumbnail=thumb_file,
-    )
+    try:
+        await bot.send_video(
+            chat_id=admin_id,
+            video=video_file,
+            caption=caption_text,
+            reply_markup=kb,
+            parse_mode="HTML",
+            width=1080,
+            height=1920,
+            supports_streaming=True,
+            thumbnail=thumb_file,
+        )
+    except Exception as e:
+        logger.error(f"Failed sending review video #{vid_id} to Telegram ({e}). Falling back to text alert.")
+        try:
+            await bot.send_message(
+                chat_id=admin_id,
+                text=f"{caption_text}\n\n⚠️ <i>Превью видео не загрузилось в Telegram ({html.escape(str(e)[:80])}), но ролик готов к модерации.</i>",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception as e2:
+            logger.error(f"Fallback text alert also failed for #{vid_id}: {e2}")
 
 
 # --- Bot Polling Lifecycle ---

@@ -295,7 +295,7 @@ class TestVideoCovers(unittest.TestCase):
 
         cover_file = PROJECT_ROOT / "data" / "uploads" / "covers" / "test_fallback_cover.jpg"
         cover_file.parent.mkdir(parents=True, exist_ok=True)
-        cover_file.write_bytes(b"dummy jpg data")
+        Image.new("RGB", (1080, 1920), color=(10, 20, 30)).save(cover_file, "JPEG", quality=88)
 
         init_account("acc1")
         update_account_state("acc1", is_paused=0, pause_reason=None)
@@ -344,6 +344,65 @@ class TestVideoCovers(unittest.TestCase):
             # Account MUST NOT be paused!
             acc_state = get_account_state("acc1")
             self.assertEqual(acc_state["is_paused"], 0)
+        finally:
+            rendered_file.unlink(missing_ok=True)
+            cover_file.unlink(missing_ok=True)
+
+    def test_head_request_on_public_media_returns_real_headers(self):
+        from starlette.testclient import TestClient
+        from modules.studio_ui import app
+
+        cover_file = PROJECT_ROOT / "data" / "uploads" / "covers" / "test_head_cover.jpg"
+        cover_file.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (1080, 1920), color=(30, 40, 50)).save(cover_file, "JPEG", quality=88)
+        expected_size = str(cover_file.stat().st_size)
+        token = "test_head_meta_token"
+        PUBLIC_MEDIA_TOKENS[token] = cover_file
+        try:
+            client = TestClient(app, raise_server_exceptions=False)
+            resp = client.head(f"/public_media/{token}.jpg")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("content-type"), "image/jpeg")
+            self.assertEqual(resp.headers.get("content-length"), expected_size)
+            self.assertEqual(resp.headers.get("accept-ranges"), "bytes")
+        finally:
+            PUBLIC_MEDIA_TOKENS.pop(token, None)
+            cover_file.unlink(missing_ok=True)
+
+    @patch("modules.publisher.send_telegram_alert", return_value=None)
+    @patch("modules.publisher.publish_reel")
+    def test_corrupt_legacy_cover_is_safely_ignored(self, mock_publish_reel, mock_alert):
+        import asyncio
+        import uuid
+        from modules.database import init_account, update_account_state
+        from modules.publisher import publish_due_video
+
+        rendered_file = PROJECT_ROOT / "data" / "rendered" / "test_corrupt_cov_reel.mp4"
+        rendered_file.parent.mkdir(parents=True, exist_ok=True)
+        rendered_file.write_bytes(b"dummy mp4 data")
+
+        cover_file = PROJECT_ROOT / "data" / "uploads" / "covers" / "test_corrupt_legacy.jpg"
+        cover_file.parent.mkdir(parents=True, exist_ok=True)
+        cover_file.write_bytes(b"not_an_image_garbage")
+
+        init_account("acc1")
+        update_account_state("acc1", is_paused=0)
+        vid_id = add_video(
+            source_key=f"test_corrupt_cov_{uuid.uuid4().hex[:8]}",
+            raw_path="data/raw/raw_test.mp4",
+            cover_path=str(cover_file.relative_to(PROJECT_ROOT)),
+            account_name="acc1",
+        )
+        update_video(vid_id, status="APPROVED", rendered_path=str(rendered_file.relative_to(PROJECT_ROOT)))
+        mock_publish_reel.return_value = "media_id_clean_111"
+
+        cfg = {"accounts": {"acc1": {"ig_user_id": "123", "access_token": "EAA_TEST", "posts_per_day": 3}}}
+        try:
+            with patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://test.up.railway.app", "R2_BUCKET_NAME": ""}):
+                success = asyncio.run(publish_due_video(get_video_by_id(vid_id), cfg))
+            self.assertTrue(success)
+            self.assertIsNone(mock_publish_reel.call_args[1].get("cover_public_url"))
+            self.assertEqual(get_video_by_id(vid_id)["status"], "POSTED")
         finally:
             rendered_file.unlink(missing_ok=True)
             cover_file.unlink(missing_ok=True)

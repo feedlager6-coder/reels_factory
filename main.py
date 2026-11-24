@@ -25,6 +25,7 @@ from modules.config import (
     get_logger,
     get_volume_stats,
     load_config,
+    resolve_project_path,
 )
 from modules.database import (
     count_active_queue,
@@ -90,12 +91,12 @@ async def render_worker_loop():
             raw_path_str = vid.get("raw_path")
             acc_name = vid.get("account_name") or "acc1"
 
-            if not raw_path_str or not Path(raw_path_str).exists():
+            raw_path = resolve_project_path(raw_path_str)
+            if not raw_path or not raw_path.exists():
                 logger.warning(f"⚠️ Video #{vid_id} raw file not found: {raw_path_str}")
                 update_video(vid_id, status="FAILED", error_msg="Raw input file missing")
                 continue
 
-            raw_path = Path(raw_path_str)
             logger.info(f"⏳ [Render Worker] Starting render for Video #{vid_id} (profile: {acc_name})...")
             update_video(vid_id, status="PROCESSING")
 
@@ -201,7 +202,7 @@ async def render_worker_loop():
             logger.info(f"✨ Video #{vid_id} rendered in {render_elapsed:.1f}s -> {rendered_file.name}")
 
             # Run Quality Review
-            dur = get_duration(rendered_file)
+            dur = await asyncio.to_thread(get_duration, rendered_file)
             qa = await asyncio.to_thread(review_video, rendered_file)
             logger.info(f"🔍 Video #{vid_id} QA result: {qa.get('status')} ({qa.get('reason')})")
 
@@ -313,7 +314,7 @@ async def local_scanner_loop():
     logger.info("📥 [Local Scanner] Started. Monitoring data/input_local/...")
     while True:
         try:
-            count = scan_input_local()
+            count = await asyncio.to_thread(scan_input_local)
             if count > 0:
                 logger.info(f"📥 [Local Scanner] Added {count} new videos from data/input_local/")
             await asyncio.sleep(30)

@@ -12,15 +12,32 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def cleanup_volume_storage() -> Dict[str, Any]:
+def resolve_project_path(path_str: Optional[str]) -> Optional[Path]:
+    """Resolves a path string cleanly whether stored as absolute or relative to PROJECT_ROOT."""
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if p.exists():
+        return p
+    if not p.is_absolute():
+        rel_p = PROJECT_ROOT / p
+        if rel_p.exists():
+            return rel_p
+    return p
+
+
+def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
     """
     Railway Volume 500 MB protection:
     Aggressively scans and purges heavy files (e.g. accidental banner_alpha.mov which is >400MB),
-    removes corrupted 0-byte cache files, trims old logs, and keeps disk strictly under 30-50 MB.
-    Checks all possible persistent volume mount paths (/app/data, /data, /mnt/data).
+    removes corrupted 0-byte cache files, trims old logs, and keeps disk clean.
+    Never deletes active queue files ('NEW', 'PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')
+    or user-uploaded media in data/uploads/ and data/input_local/.
+    When force=True, skips the 10-minute grace window for non-active files.
     """
     cleaned_files = []
     freed_bytes = 0
+    grace_sec = 0 if force else 600
 
     candidate_dirs = [
         PROJECT_ROOT / "data",
@@ -72,9 +89,20 @@ def cleanup_volume_storage() -> Dict[str, Any]:
         except Exception:
             continue
 
-        # 1. Delete any banner_alpha.* or *.mov files anywhere on the volume
-        for p in list(resolved.rglob("banner_alpha.*")) + list(resolved.rglob("*.mov")):
+        # 1. Delete any banner_alpha.* anywhere on the volume, and accidental *.mov outside uploads/input_local
+        for p in resolved.rglob("banner_alpha.*"):
             try:
+                if p.is_file():
+                    sz = p.stat().st_size
+                    p.unlink()
+                    cleaned_files.append({"path": str(p), "size_mb": round(sz / (1024 * 1024), 2)})
+                    freed_bytes += sz
+            except Exception:
+                pass
+        for p in resolved.rglob("*.mov"):
+            try:
+                if any(part in ("uploads", "input_local") for part in p.parts):
+                    continue
                 if p.is_file():
                     sz = p.stat().st_size
                     p.unlink()
@@ -137,8 +165,12 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                             "SELECT rendered_path FROM videos WHERE status IN ('PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING') AND rendered_path IS NOT NULL"
                         ).fetchall()
                         for r in rows:
-                            if r["rendered_path"]:
-                                active_rendered.add(Path(r["rendered_path"]).resolve())
+                            rp = r["rendered_path"]
+                            if rp:
+                                p_obj = Path(rp)
+                                active_rendered.add(p_obj.resolve())
+                                if not p_obj.is_absolute():
+                                    active_rendered.add((PROJECT_ROOT / p_obj).resolve())
                 except Exception:
                     pass
 
@@ -156,8 +188,8 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                         resolved_f = f.resolve()
                         if resolved_f in active_rendered:
                             continue
-                        # Protect any rendered file created or touched within the last 10 minutes
-                        if (now_ts - f.stat().st_mtime) < 600:
+                        # Protect any rendered file created or touched within grace window
+                        if grace_sec > 0 and (now_ts - f.stat().st_mtime) < grace_sec:
                             continue
 
                         sz = f.stat().st_size
@@ -200,8 +232,12 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                             "SELECT raw_path FROM videos WHERE status IN ('NEW', 'PROCESSING') AND raw_path IS NOT NULL"
                         ).fetchall()
                         for r in rows:
-                            if r["raw_path"]:
-                                active_raw.add(Path(r["raw_path"]).resolve())
+                            rp = r["raw_path"]
+                            if rp:
+                                p_obj = Path(rp)
+                                active_raw.add(p_obj.resolve())
+                                if not p_obj.is_absolute():
+                                    active_raw.add((PROJECT_ROOT / p_obj).resolve())
                 except Exception:
                     pass
 
@@ -210,7 +246,7 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                         resolved_f = f.resolve()
                         if resolved_f in active_raw:
                             continue
-                        if (now_ts - f.stat().st_mtime) < 600:
+                        if grace_sec > 0 and (now_ts - f.stat().st_mtime) < grace_sec:
                             continue
 
                         sz = f.stat().st_size
@@ -254,7 +290,7 @@ def cleanup_volume_storage() -> Dict[str, Any]:
                     # Skip protected files
                     if res_path in active_rendered or res_path in active_raw:
                         continue
-                    if (now_ts - f.stat().st_mtime) < 600:
+                    if grace_sec > 0 and (now_ts - f.stat().st_mtime) < grace_sec:
                         continue
                     if f.suffix in (".db", ".db-wal", ".db-shm", ".yaml", ".yml", ".json"):
                         continue
@@ -768,7 +804,7 @@ def get_available_music(cfg: Optional[Dict[str, Any]] = None) -> List[Path]:
     seen = set()
     for d in dirs:
         if d.exists():
-            for ext in ("*.mp3", "*.wav"):
+            for ext in ("*.mp3", "*.wav", "*.m4a", "*.aac", "*.ogg"):
                 for p in d.glob(ext):
                     if p.name not in seen and not is_asset_hidden("music", p, cfg):
                         seen.add(p.name)
@@ -818,6 +854,9 @@ def cleanup_temporary_files() -> Dict[str, Any]:
             try:
                 sz = f.stat().st_size
                 f.unlink()
+                thumb = f.with_suffix(".thumb.jpg")
+                if thumb.exists():
+                    thumb.unlink(missing_ok=True)
                 freed_bytes += sz
                 cleaned_items.append(f.name)
             except Exception:
@@ -831,11 +870,14 @@ def cleanup_temporary_files() -> Dict[str, Any]:
             for r in rows:
                 for p_str in (r["rendered_path"], r["raw_path"]):
                     if p_str:
-                        p = Path(p_str)
-                        if p.exists() and p.is_file():
+                        p = resolve_project_path(p_str)
+                        if p and p.exists() and p.is_file():
                             try:
                                 sz = p.stat().st_size
                                 p.unlink()
+                                thumb = p.with_suffix(".thumb.jpg")
+                                if thumb.exists():
+                                    thumb.unlink(missing_ok=True)
                                 freed_bytes += sz
                                 cleaned_items.append(p.name)
                             except Exception:

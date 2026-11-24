@@ -3,7 +3,7 @@ import threading
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from modules.config import PROJECT_ROOT, get_logger
+from modules.config import PROJECT_ROOT, get_logger, resolve_project_path
 
 logger = get_logger("database")
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "state.db"
@@ -476,6 +476,10 @@ def update_account_state(
 
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO accounts_state (account_name, is_paused) VALUES (?, 0)",
+                (account_name,),
+            )
             conn.execute(query, params)
             conn.commit()
 
@@ -567,7 +571,8 @@ def recover_stuck_videos(db_path: Optional[Path] = None) -> Dict[str, int]:
             for r in proc_rows:
                 vid_id = r["id"]
                 raw_path = r["raw_path"]
-                if raw_path and Path(raw_path).exists():
+                raw_p = resolve_project_path(raw_path)
+                if raw_p and raw_p.exists():
                     conn.execute("UPDATE videos SET status = 'NEW', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (vid_id,))
                     recovered_proc += 1
                 else:
@@ -625,12 +630,13 @@ def clear_history(
                         p_val = r[p_key]
                         if p_val:
                             try:
-                                f = Path(p_val)
-                                if f.exists():
+                                f = resolve_project_path(p_val)
+                                if f and f.exists():
                                     f.unlink(missing_ok=True)
-                                thumb = f.with_suffix(".thumb.jpg")
-                                if thumb.exists():
-                                    thumb.unlink(missing_ok=True)
+                                if f:
+                                    thumb = f.with_suffix(".thumb.jpg")
+                                    if thumb.exists():
+                                        thumb.unlink(missing_ok=True)
                             except Exception:
                                 pass
 

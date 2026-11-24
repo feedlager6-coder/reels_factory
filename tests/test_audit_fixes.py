@@ -445,7 +445,7 @@ class TestAuditFixes(unittest.TestCase):
             update_video(v2, status="APPROVED", scheduled_at=t2, db_path=temp_db)
             update_video(v3, status="APPROVED", scheduled_at=t3, db_path=temp_db)
 
-            async def fake_publish(vid, c):
+            async def fake_publish(vid, c, db_path=None):
                 update_video(vid["id"], status="POSTED", db_path=temp_db)
                 return True
 
@@ -585,6 +585,120 @@ class TestAuditFixes(unittest.TestCase):
                 temp_db.unlink(missing_ok=True)
             except Exception:
                 pass
+
+
+    def test_cleanup_volume_storage_accepts_force_and_preserves_mov_backgrounds(self):
+        bg_dir = PROJECT_ROOT / "data" / "uploads" / "backgrounds" / "acc_test_mov"
+        bg_dir.mkdir(parents=True, exist_ok=True)
+        user_mov = bg_dir / "iphone_bg.mov"
+        user_mov.write_bytes(b"mov data" * 200)
+        old_time = time.time() - 3600
+        os.utime(user_mov, (old_time, old_time))
+
+        try:
+            with patch("modules.database.get_db_connection") as mock_conn:
+                mock_db = MagicMock()
+                mock_db.execute.return_value.fetchall.return_value = []
+                mock_conn.return_value.__enter__.return_value = mock_db
+
+                cleanup_volume_storage(force=True)
+                self.assertTrue(user_mov.exists(), "User-uploaded .mov background was deleted by cleanup_volume_storage!")
+        finally:
+            user_mov.unlink(missing_ok=True)
+            try:
+                bg_dir.rmdir()
+            except Exception:
+                pass
+
+    def test_get_available_music_includes_m4a(self):
+        from modules.config import get_available_music
+        m_dir = PROJECT_ROOT / "data" / "uploads" / "music"
+        m_dir.mkdir(parents=True, exist_ok=True)
+        m4a_file = m_dir / "iphone_track_test.m4a"
+        m4a_file.write_bytes(b"m4a dummy bytes")
+        try:
+            tracks = get_available_music()
+            self.assertIn("iphone_track_test.m4a", [p.name for p in tracks])
+        finally:
+            m4a_file.unlink(missing_ok=True)
+
+    @patch("modules.publisher.send_telegram_alert", return_value=None)
+    @patch("requests.post")
+    def test_publish_due_video_transient_error_keeps_approved_and_file(self, mock_post, mock_alert):
+        import asyncio
+        import gc
+        import tempfile
+        import requests
+        from modules.database import add_video, get_account_state, get_video_by_id, init_account, init_db, update_video
+        from modules.publisher import publish_due_video
+
+        mock_post.side_effect = requests.exceptions.ReadTimeout("Simulated Meta 30s timeout")
+
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+        rendered_file = PROJECT_ROOT / "data" / "rendered" / "test_transient_timeout.mp4"
+        rendered_file.parent.mkdir(parents=True, exist_ok=True)
+        rendered_file.write_bytes(b"rendered reel bytes")
+
+        try:
+            init_db(temp_db)
+            init_account("acc_net", db_path=temp_db)
+            vid_id = add_video(source_key="transient_test_1", raw_path="raw.mp4", account_name="acc_net", db_path=temp_db)
+            update_video(vid_id, status="APPROVED", rendered_path=str(rendered_file), db_path=temp_db)
+
+            cfg = {"accounts": {"acc_net": {"ig_user_id": "123", "access_token": "EAA_TEST"}}}
+            with patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://test.up.railway.app", "R2_BUCKET_NAME": ""}):
+                ok = asyncio.run(publish_due_video(get_video_by_id(vid_id, db_path=temp_db), cfg, db_path=temp_db))
+
+            self.assertFalse(ok)
+            self.assertTrue(rendered_file.exists(), "Rendered file must NOT be deleted on network timeout!")
+            v_after = get_video_by_id(vid_id, db_path=temp_db)
+            self.assertEqual(v_after["status"], "APPROVED")
+            acc_state = get_account_state("acc_net", db_path=temp_db)
+            self.assertEqual(acc_state["is_paused"], 0)
+        finally:
+            rendered_file.unlink(missing_ok=True)
+            gc.collect()
+            try:
+                temp_db.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def test_update_account_state_creates_missing_row(self):
+        import gc
+        import tempfile
+        from modules.database import get_account_state, init_db, set_account_paused
+
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+        try:
+            init_db(temp_db)
+            set_account_paused("brand_new_auto_acc", True, reason="First error", db_path=temp_db)
+            st = get_account_state("brand_new_auto_acc", db_path=temp_db)
+            self.assertIsNotNone(st)
+            self.assertEqual(st["is_paused"], 1)
+            self.assertEqual(st["pause_reason"], "First error")
+        finally:
+            gc.collect()
+            try:
+                temp_db.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def test_get_daily_summary_text_uses_msk_and_volume_breakdown(self):
+        from modules.bot_control import get_daily_summary_text
+        summary = get_daily_summary_text()
+        self.assertIn("МСК", summary)
+        self.assertIn("Диск Volume:", summary)
+
+    def test_path_traversal_blocked_on_media_endpoints(self):
+        import base64
+        valid_auth = base64.b64encode(b"testadmin:secret123").decode("ascii")
+        client = TestClient(app, raise_server_exceptions=False)
+        r = client.get("/api/preview/music/..%2F..%2Fconfig.yaml", headers={"Authorization": f"Basic {valid_auth}"})
+        self.assertIn(r.status_code, (400, 404))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 import requests
 
-from modules.config import get_logger, load_config
+from modules.config import PROJECT_ROOT, get_logger, load_config, resolve_project_path
 from modules.database import (
     DB_WRITE_LOCK,
     get_account_state,
@@ -61,6 +61,93 @@ class InstagramPublishError(Exception):
     pass
 
 
+class InstagramTransientError(Exception):
+    """Temporary network / 5xx / timeout error where video must stay APPROVED without pausing."""
+    pass
+
+
+def _parse_active_hours(hours_str: str) -> tuple[int, int]:
+    """Parses 'HH:MM-HH:MM' into (start_h, end_h), treating '00:00' end as 24."""
+    try:
+        start_h, end_h = [int(x.split(":")[0]) for x in hours_str.split("-")]
+        if end_h == 0:
+            end_h = 24
+        if end_h <= start_h:
+            return 9, 23
+        return start_h, end_h
+    except Exception:
+        return 9, 23
+
+
+def prepare_meta_compliant_cover(cover_path: Path) -> Optional[Path]:
+    """
+    Ensures cover image matches strict Meta Reels Cover specs before public URL generation:
+    baseline sRGB JPEG, no EXIF/ICC profile, 1080x1920, < 8 MB.
+    If cover_path is already compliant, returns cover_path unchanged.
+    If cover_path is PNG/WEBP/progressive JPEG/wrong size, converts to a clean cache JPEG.
+    Returns None if the file cannot be decoded as an image at all.
+    """
+    if not cover_path or not cover_path.exists():
+        return None
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(cover_path) as img:
+            is_compliant_jpg = (
+                img.format == "JPEG"
+                and img.mode == "RGB"
+                and img.size == (1080, 1920)
+                and not img.info.get("progressive")
+                and not img.info.get("icc_profile")
+                and not img.info.get("exif")
+                and cover_path.stat().st_size < 8 * 1024 * 1024
+            )
+            if is_compliant_jpg:
+                return cover_path
+
+            try:
+                img = ImageOps.exif_transpose(img)
+            except Exception:
+                pass
+
+            if img.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", img.size, (0, 0, 0))
+                if "A" in img.mode:
+                    bg.paste(img, mask=img.split()[-1])
+                else:
+                    bg.paste(img.convert("RGB"))
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+
+            target_w, target_h = 1080, 1920
+            target_ratio = target_w / target_h
+            current_ratio = img.width / img.height
+            if abs(current_ratio - target_ratio) > 0.01:
+                if current_ratio > target_ratio:
+                    crop_w = int(img.height * target_ratio)
+                    offset = (img.width - crop_w) // 2
+                    img = img.crop((offset, 0, offset + crop_w, img.height))
+                else:
+                    crop_h = int(img.width / target_ratio)
+                    offset = (img.height - crop_h) // 2
+                    img = img.crop((0, offset, img.width, offset + crop_h))
+
+            img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            clean_img = Image.new("RGB", (target_w, target_h))
+            clean_img.paste(img, (0, 0))
+
+            cache_dir = PROJECT_ROOT / "data" / "studio_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            norm_path = cache_dir / f"meta_cover_{uuid.uuid4().hex[:8]}.jpg"
+            clean_img.save(norm_path, "JPEG", quality=88, progressive=False, optimize=True)
+            if norm_path.stat().st_size > 8 * 1024 * 1024:
+                clean_img.save(norm_path, "JPEG", quality=75, progressive=False, optimize=True)
+            return norm_path
+    except Exception as e:
+        logger.warning(f"⚠️ [Publisher] Cover '{cover_path.name}' is corrupt/unreadable for Meta API: {e}")
+        return None
+
+
 def get_graph_base_url(access_token: str) -> str:
     """
     Returns the appropriate Meta Graph API base URL:
@@ -101,12 +188,22 @@ def publish_reel(
     else:
         logger.info(f"   📦 [publish_reel] Creating Reel container without custom cover")
 
-    r1 = requests.post(
-        f"{base_url}/{ig_user_id}/media",
-        data=payload,
-        timeout=30,
-    )
-    d1 = r1.json()
+    try:
+        r1 = requests.post(
+            f"{base_url}/{ig_user_id}/media",
+            data=payload,
+            timeout=30,
+        )
+    except requests.exceptions.RequestException as e:
+        raise InstagramTransientError(f"Network error creating container: {e}")
+
+    try:
+        d1 = r1.json()
+    except Exception as e:
+        if not r1.ok:
+            raise InstagramTransientError(f"Meta API HTTP error creating container: {e}")
+        raise InstagramPublishError(f"Invalid response from Meta API creating container: {e}")
+
     if not r1.ok or "id" not in d1:
         err = d1.get("error", {})
         err_msg = err.get("message") or str(d1)
@@ -118,12 +215,16 @@ def publish_reel(
     # Step 2: Poll container status
     for _ in range(20):
         time.sleep(15)
-        r2 = requests.get(
-            f"{base_url}/{container_id}",
-            params={"fields": "status_code,status", "access_token": access_token},
-            timeout=20,
-        )
-        d2 = r2.json()
+        try:
+            r2 = requests.get(
+                f"{base_url}/{container_id}",
+                params={"fields": "status_code,status", "access_token": access_token},
+                timeout=20,
+            )
+            d2 = r2.json()
+        except Exception as poll_err:
+            logger.warning(f"⚠️ Transient poll error for container {container_id}: {poll_err}. Retrying next poll...")
+            continue
         code = d2.get("status_code")
         if code == "FINISHED":
             break
@@ -135,12 +236,22 @@ def publish_reel(
         raise InstagramPublishError("Container polling timeout (5 min)")
 
     # Step 3: Publish container
-    r3 = requests.post(
-        f"{base_url}/{ig_user_id}/media_publish",
-        data={"creation_id": container_id, "access_token": access_token},
-        timeout=30,
-    )
-    d3 = r3.json()
+    try:
+        r3 = requests.post(
+            f"{base_url}/{ig_user_id}/media_publish",
+            data={"creation_id": container_id, "access_token": access_token},
+            timeout=30,
+        )
+    except requests.exceptions.RequestException as e:
+        raise InstagramTransientError(f"Network error publishing container: {e}")
+
+    try:
+        d3 = r3.json()
+    except Exception as e:
+        if not r3.ok:
+            raise InstagramTransientError(f"Meta API HTTP error publishing container: {e}")
+        raise InstagramPublishError(f"Invalid response from Meta API publishing container: {e}")
+
     if not r3.ok or "id" not in d3:
         err = d3.get("error", {})
         err_msg = err.get("message") or str(d3)
@@ -167,9 +278,9 @@ def refresh_long_lived_token(access_token: str) -> dict:
     return data
 
 
-def check_and_refresh_token(account_name: str) -> Optional[str]:
+def check_and_refresh_token(account_name: str, db_path: Optional[Path] = None) -> Optional[str]:
     """Auto-refreshes long-lived access token after 45 days. Skips permanent EAA tokens."""
-    state = get_account_state(account_name)
+    state = get_account_state(account_name, db_path=db_path)
     if not state or not state.get("access_token"):
         return None
 
@@ -191,7 +302,7 @@ def check_and_refresh_token(account_name: str) -> Optional[str]:
                     res = refresh_long_lived_token(token)
                     new_token = res["access_token"]
                     now_str = now.isoformat()
-                    update_account_state(account_name, access_token=new_token, token_updated_at=now_str)
+                    update_account_state(account_name, access_token=new_token, token_updated_at=now_str, db_path=db_path)
                     logger.info(f"✅ Token for {account_name} refreshed successfully.")
                     return new_token
         except Exception as e:
@@ -264,10 +375,7 @@ def schedule_video_time(
     jitter_min = int(acc_cfg.get("jitter_minutes", 20))
     posts_per_day = max(1, int(acc_cfg.get("posts_per_day", 3)))
 
-    try:
-        start_h, end_h = [int(x.split(":")[0]) for x in hours_str.split("-")]
-    except Exception:
-        start_h, end_h = 9, 23
+    start_h, end_h = _parse_active_hours(hours_str)
 
     # Calculate optimal interval between posts in minutes
     total_active_minutes = max(60, (end_h - start_h) * 60)
@@ -518,42 +626,42 @@ def temp_public_cover_url(local_path: Path) -> Generator[str, None, None]:
             unregister_public_media(token)
 
 
-async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
+async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], db_path: Optional[Path] = None) -> bool:
     """
     Publishes a single due video:
     Uploads to R2 / Direct server -> Instagram API -> Deletes temporary media.
     Guarantees atomic duplicate protection and non-blocking background thread execution.
-    If Meta rejects cover thumbnail (code 2207052), automatically retries without cover.
+    If Meta rejects cover thumbnail (code 2207052/2207050), automatically retries without cover.
+    Temporary network errors leave video APPROVED for safe retry without pausing account.
     """
     vid_id = video_record["id"]
-    account_name = video_record.get("account_name", "acc1")
+    account_name = video_record.get("account_name") or "acc1"
     rendered_path_str = video_record.get("rendered_path")
     caption = video_record.get("caption", "")
 
     # Atomic protection against double publication / race conditions
-    cur_rec = get_video_by_id(vid_id)
+    cur_rec = get_video_by_id(vid_id, db_path=db_path)
     if not cur_rec or cur_rec.get("status") in ("PUBLISHING", "POSTED"):
         logger.info(f"⚠️ Video #{vid_id} is already in state '{cur_rec.get('status') if cur_rec else 'None'}'. Skipping.")
         return False
 
     # Immediately lock video in PUBLISHING state
-    update_video(vid_id, status="PUBLISHING")
+    update_video(vid_id, status="PUBLISHING", db_path=db_path)
 
-    if not rendered_path_str or not Path(rendered_path_str).exists():
-        update_video(vid_id, status="FAILED", error_msg="Rendered file does not exist")
+    rendered_path = resolve_project_path(rendered_path_str)
+    if not rendered_path or not rendered_path.exists():
+        update_video(vid_id, status="FAILED", error_msg="Rendered file does not exist", db_path=db_path)
         return False
 
-    rendered_path = Path(rendered_path_str)
-
     # Check account state
-    acc_state = get_account_state(account_name)
+    acc_state = get_account_state(account_name, db_path=db_path)
     if acc_state and acc_state.get("is_paused"):
         logger.info(f"⏸️ Account {account_name} is paused. Skipping video ID {vid_id}")
         # Return to APPROVED so it can be published after unpausing
-        update_video(vid_id, status="APPROVED")
+        update_video(vid_id, status="APPROVED", db_path=db_path)
         return False
 
-    # Get credentials for this account
+    # Get credentials for this account (aligned with collector.is_account_configured)
     def _get_acc_env(key_suffix: str) -> str:
         val = os.getenv(f"IG_{account_name.upper()}_{key_suffix}", "").strip()
         if not val:
@@ -561,23 +669,45 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
             val = os.getenv(f"IG_{sanitized}_{key_suffix}", "").strip()
         return val
 
-    acc_dict = cfg.get("accounts", {}).get(account_name, {})
-    ig_user_id = _get_acc_env("USER_ID") or str(acc_dict.get("instagram_account_id", "")).strip()
-    access_token = check_and_refresh_token(account_name) or _get_acc_env("ACCESS_TOKEN") or str(acc_dict.get("access_token", "")).strip()
+    all_accounts = cfg.get("accounts", {})
+    acc_dict = all_accounts.get(account_name, {})
+    creds_dict = acc_dict.get("credentials", {}) if isinstance(acc_dict.get("credentials"), dict) else {}
+
+    ig_user_id = (
+        _get_acc_env("USER_ID")
+        or str(acc_dict.get("instagram_account_id", "")).strip()
+        or str(acc_dict.get("ig_user_id", "")).strip()
+        or str(creds_dict.get("ig_user_id", "")).strip()
+        or (os.getenv("IG_USER_ID", "").strip() if len(all_accounts) == 1 else "")
+    )
+    access_token = (
+        await asyncio.to_thread(check_and_refresh_token, account_name, db_path)
+        or _get_acc_env("ACCESS_TOKEN")
+        or str(acc_dict.get("access_token", "")).strip()
+        or str(creds_dict.get("access_token", "")).strip()
+        or (os.getenv("IG_ACCESS_TOKEN", "").strip() if len(all_accounts) == 1 else "")
+    )
 
     if not (ig_user_id and access_token):
         logger.warning(f"⚠️ Instagram credentials for {account_name} not configured in .env (IG_{account_name.upper()}_USER_ID/ACCESS_TOKEN)")
-        update_video(vid_id, status="APPROVED", error_msg=f"Instagram credentials missing for {account_name}")
+        update_video(vid_id, status="APPROVED", error_msg=f"Instagram credentials missing for {account_name}", db_path=db_path)
         return False
 
     if not is_r2_configured() and not os.getenv("PUBLIC_BASE_URL", "").strip():
         logger.warning(f"⚠️ Neither Cloudflare R2 nor PUBLIC_BASE_URL configured, cannot publish video ID {vid_id}")
-        update_video(vid_id, status="APPROVED", error_msg="Public media serving not configured")
+        update_video(vid_id, status="APPROVED", error_msg="Public media serving not configured", db_path=db_path)
         return False
 
     # Check if a custom cover is available (video-specific -> account-specific -> global default)
     from modules.config import get_effective_cover_path
     effective_cover = get_effective_cover_path(video_record, account_name, cfg)
+    meta_cover_path: Optional[Path] = None
+    temp_cover_created = False
+    if effective_cover and effective_cover.exists():
+        norm_cover = await asyncio.to_thread(prepare_meta_compliant_cover, effective_cover)
+        if norm_cover and norm_cover.exists():
+            meta_cover_path = norm_cover
+            temp_cover_created = (norm_cover != effective_cover)
 
     logger.info(f"📤 [Publisher] Starting publish flow for video ID {vid_id} -> {account_name}...")
     cover_rejected_fallback = False
@@ -586,9 +716,9 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
         # Context manager guarantees cleanup in finally block
         with temp_public_video_url(rendered_path) as public_url:
             logger.info(f"   Public Video URL: {public_url}")
-            if effective_cover and effective_cover.exists():
-                logger.info(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name} ({effective_cover})")
-                with temp_public_cover_url(effective_cover) as public_cover_url:
+            if meta_cover_path and meta_cover_path.exists():
+                logger.info(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name} ({meta_cover_path})")
+                with temp_public_cover_url(meta_cover_path) as public_cover_url:
                     logger.info(f"   Public Cover URL: {public_cover_url}")
                     try:
                         media_id = await asyncio.to_thread(
@@ -601,9 +731,15 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
                         )
                     except InstagramPublishError as cov_err:
                         err_str = str(cov_err)
-                        if "2207052" in err_str or "Media upload has failed" in err_str:
+                        err_lower = err_str.lower()
+                        if (
+                            "2207052" in err_str
+                            or "2207050" in err_str
+                            or "media upload has failed" in err_lower
+                            or "cover_url" in err_lower
+                        ):
                             logger.warning(
-                                f"⚠️ [Publisher] Cover upload rejected by Meta (2207052 / Media upload has failed). "
+                                f"⚠️ [Publisher] Cover upload rejected by Meta ({err_str}). "
                                 f"Retrying publication WITHOUT cover thumbnail..."
                             )
                             cover_rejected_fallback = True
@@ -629,8 +765,8 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
                 )
 
         now_str = datetime.datetime.now(timezone.utc).isoformat()
-        update_video(vid_id, status="POSTED", ig_media_id=media_id)
-        update_account_state(account_name, last_post_at=now_str)
+        update_video(vid_id, status="POSTED", ig_media_id=media_id, db_path=db_path)
+        update_account_state(account_name, last_post_at=now_str, db_path=db_path)
         logger.info(f"🎉 Successfully published Reel! IG Media ID: {media_id}")
 
         # Immediately delete rendered_path and thumbnail to save 500 MB Volume space
@@ -639,12 +775,11 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
 
         # Notify admin of publication progress and daily quota
         try:
-            from modules.database import get_daily_posted_count
-            posted_today = get_daily_posted_count(account_name=account_name)
-            target_ppd = int(cfg.get("accounts", {}).get(account_name, {}).get("posts_per_day", 3))
+            posted_today = get_daily_posted_count(account_name=account_name, db_path=db_path)
+            target_ppd = max(1, int(cfg.get("accounts", {}).get(account_name, {}).get("posts_per_day", 3)))
             if cover_rejected_fallback:
                 cover_info = "\n⚠️ <i>Обложка отклонена Meta (2207052), ролик выложен со стандартным кадром.</i>"
-            elif effective_cover and effective_cover.exists():
+            elif meta_cover_path and effective_cover:
                 cover_info = f"\n🖼️ Обложка: <code>{effective_cover.name}</code>"
             else:
                 cover_info = ""
@@ -663,13 +798,19 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
 
         return True
 
+    except InstagramTransientError as e:
+        err_msg = str(e)
+        logger.warning(f"⏳ [Publisher] Transient Meta API error (video #{vid_id} kept APPROVED for retry, account NOT paused): {err_msg}")
+        update_video(vid_id, status="APPROVED", error_msg=err_msg, db_path=db_path)
+        return False
+
     except InstagramPublishError as e:
         err_msg = str(e)
         logger.error(f"❌ [Publisher] InstagramPublishError: {err_msg}")
         # Pause ONLY this account
-        set_account_paused(account_name, True, reason=err_msg)
+        set_account_paused(account_name, True, reason=err_msg, db_path=db_path)
         # Keep video APPROVED so it can be retried once resumed
-        update_video(vid_id, status="APPROVED", error_msg=err_msg)
+        update_video(vid_id, status="APPROVED", error_msg=err_msg, db_path=db_path)
         # Alert admin in Telegram
         await send_telegram_alert(f"Аккаунт {account_name} поставлен на паузу из-за ошибки публикации:\n{err_msg}")
         return False
@@ -677,10 +818,18 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any]) -
     except Exception as e:
         err_msg = str(e)
         logger.error(f"❌ [Publisher] Unexpected error: {err_msg}", exc_info=True)
-        update_video(vid_id, status="FAILED", error_msg=err_msg)
+        update_video(vid_id, status="FAILED", error_msg=err_msg, db_path=db_path)
         rendered_path.unlink(missing_ok=True)
         rendered_path.with_suffix(".thumb.jpg").unlink(missing_ok=True)
+        await send_telegram_alert(f"❌ <b>Неожиданная ошибка публикации Reel #{vid_id}</b> ({account_name}):\n<code>{err_msg[:300]}</code>")
         return False
+
+    finally:
+        if temp_cover_created and meta_cover_path and meta_cover_path.exists():
+            try:
+                meta_cover_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 async def run_publisher_cycle(db_path: Optional[Path] = None, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -711,7 +860,7 @@ async def run_publisher_cycle(db_path: Optional[Path] = None, cfg: Optional[Dict
         for acc in accounts:
             # 1. Token refresh check
             try:
-                check_and_refresh_token(acc)
+                await asyncio.to_thread(check_and_refresh_token, acc, db_path)
             except Exception as e:
                 logger.warning(f"Token refresh check failed for '{acc}': {e}")
 
@@ -726,10 +875,7 @@ async def run_publisher_cycle(db_path: Optional[Path] = None, cfg: Optional[Dict
             acc_cfg = cfg.get("accounts", {}).get(acc, {})
             hours_str = acc_cfg.get("active_hours", "09:00-23:00")
             posts_per_day = max(1, int(acc_cfg.get("posts_per_day", 3)))
-            try:
-                start_h, end_h = [int(x.split(":")[0]) for x in hours_str.split("-")]
-            except Exception:
-                start_h, end_h = 9, 23
+            start_h, end_h = _parse_active_hours(hours_str)
 
             now_msk = get_now_msk()
             if now_msk.hour < start_h or now_msk.hour >= end_h:
@@ -780,7 +926,7 @@ async def run_publisher_cycle(db_path: Optional[Path] = None, cfg: Optional[Dict
             # Take the earliest video and publish it immediately
             first_vid = due_videos[0]
             logger.info(f"🚀 Publishing due video #{first_vid['id']} for account '{acc}'...")
-            published = await publish_due_video(first_vid, cfg)
+            published = await publish_due_video(first_vid, cfg, db_path=db_path)
 
             if published:
                 published_list.append({"account": acc, "video_id": first_vid["id"]})
@@ -801,10 +947,11 @@ async def run_publisher_cycle(db_path: Optional[Path] = None, cfg: Optional[Dict
 
                 # Check daily completion across all accounts
                 try:
-                    from modules.bot_control import sync_and_get_accounts
-                    accounts_list = sync_and_get_accounts(cfg)
-                    total_target = sum(a.get("posts_per_day", 3) for a in accounts_list)
-                    total_posted = get_daily_posted_count(db_path=db_path)
+                    total_target = sum(
+                        max(1, int(cfg.get("accounts", {}).get(a, {}).get("posts_per_day", 3)))
+                        for a in accounts
+                    )
+                    total_posted = get_daily_posted_count(target_date=today_date_str, db_path=db_path)
                     if total_posted >= total_target and total_target > 0:
                         if getattr(run_publisher_cycle, "_last_completed_day", None) != today_date_str:
                             run_publisher_cycle._last_completed_day = today_date_str

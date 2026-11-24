@@ -52,13 +52,14 @@ def check_technical_quality(video_path: Path) -> Tuple[bool, str]:
     ffmpeg_bin = get_ffmpeg_bin()
     cmd_vol = [
         ffmpeg_bin, "-y",
+        "-threads", "1",
         "-i", str(video_path),
         "-af", "volumedetect",
         "-vn", "-sn", "-dn",
         "-f", "null", "-",
     ]
     try:
-        res = subprocess.run(cmd_vol, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = subprocess.run(cmd_vol, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         # Parse mean_volume
         match = re.search(r"mean_volume:\s*(-?[\d\.]+)\s*dB", res.stderr)
         if match:
@@ -71,13 +72,14 @@ def check_technical_quality(video_path: Path) -> Tuple[bool, str]:
     # 5. Black screen check (blackdetect)
     cmd_black = [
         ffmpeg_bin, "-y",
+        "-threads", "1",
         "-i", str(video_path),
         "-vf", "blackdetect=d=3:pix_th=0.10",
         "-an",
         "-f", "null", "-",
     ]
     try:
-        res = subprocess.run(cmd_black, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = subprocess.run(cmd_black, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         # Look for black_duration
         durations = re.findall(r"black_duration:\s*([\d\.]+)", res.stderr)
         for bd in durations:
@@ -112,10 +114,11 @@ def generate_frame_grid_2x2(video_path: Path, output_image_path: Path) -> Path:
         temp_frames.append(tmp_frame)
 
     # Combine into 2x2 grid
-    imgs = [Image.open(f) for f in temp_frames]
-    # Resize each frame to 540x960
     w_half, h_half = 540, 960
-    imgs_resized = [im.resize((w_half, h_half), Image.Resampling.LANCZOS) for im in imgs]
+    imgs_resized = []
+    for f in temp_frames:
+        with Image.open(f) as im:
+            imgs_resized.append(im.resize((w_half, h_half), Image.Resampling.LANCZOS))
 
     grid = Image.new("RGB", (1080, 1920))
     grid.paste(imgs_resized[0], (0, 0))

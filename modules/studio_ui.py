@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import requests
 import uvicorn
@@ -41,9 +42,11 @@ from modules.config import (
     get_volume_stats,
     is_asset_hidden,
     load_config,
+    resolve_project_path,
     save_config,
 )
 from modules.database import (
+    DB_WRITE_LOCK,
     count_active_queue,
     delete_video,
     get_account_state,
@@ -142,25 +145,44 @@ def unregister_public_media(token: str) -> None:
     PUBLIC_MEDIA_TOKENS.pop(token, None)
 
 
+def _safe_filename(name: str) -> str:
+    """Strips directory components and rejects path traversal attempts."""
+    clean = Path(name or "").name
+    if not clean or clean in (".", "..") or "/" in name or "\\" in name or ".." in clean:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return clean
+
+
+def _sanitize_media_upload_name(orig_name: Optional[str], fallback_stem: str, allowed_exts: tuple[str, ...]) -> str:
+    """Produces a clean filesystem- and URL-safe filename preserving ASCII characters and allowed extension."""
+    raw = Path(orig_name or fallback_stem)
+    ext = raw.suffix.lower()
+    if ext not in allowed_exts:
+        raise HTTPException(status_code=400, detail=f"Неподдерживаемый формат файла ({ext or 'unknown'}). Разрешены: {', '.join(allowed_exts)}")
+    ascii_stem = "".join(c if (c.isascii() and (c.isalnum() or c in ("-", "_"))) else "_" for c in raw.stem)
+    ascii_stem = re.sub(r"_+", "_", ascii_stem).strip("_")[:36] or fallback_stem
+    return f"{ascii_stem}{ext}"
+
+
 class BasicAuthMiddleware(BaseHTTPMiddleware):
     """
     Protects Studio UI and API endpoints with HTTP Basic Auth.
-    Open without password: /health and /public_media/* (needed by Instagram API).
+    Open without password: /health, /ping, and /public_media/* (needed by Meta Reels crawler, including HEAD).
     """
     async def dispatch(self, request: Request, call_next):
         # Allow OPTIONS for CORS preflights
         if request.method == "OPTIONS":
             return await call_next(request)
 
-        # Allow HEAD requests without auth (used by load balancers and Railway health checks)
-        if request.method == "HEAD":
-            return Response(status_code=200)
-
         path = request.url.path
 
-        # Allow open access strictly to healthcheck and public media for Meta crawler
+        # Allow open access strictly to healthcheck and public media for Meta crawler (GET and HEAD)
         if path in ("/health", "/ping") or path.startswith("/public_media/"):
             return await call_next(request)
+
+        # Allow generic HEAD requests without auth (used by load balancers)
+        if request.method == "HEAD":
+            return Response(status_code=200)
 
         expected_user = os.getenv("STUDIO_USER", "admin").strip()
         expected_pass = os.getenv("STUDIO_PASSWORD", "changeme").strip()
@@ -350,24 +372,27 @@ async def api_save_config(config_data: Dict[str, Any]):
         active_accs = list(config_data.get("accounts", {}).keys())
         save_config(config_data, get_config_path())
 
-        # Synchronize accounts_state in SQLite
+        # Synchronize accounts_state in SQLite under DB_WRITE_LOCK
         from modules.database import get_db_connection
-        with get_db_connection() as conn:
-            for acc_name in active_accs:
-                try:
+        with DB_WRITE_LOCK:
+            with get_db_connection() as conn:
+                for acc_name in active_accs:
+                    try:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO accounts_state (account_name, is_paused) VALUES (?, 0)",
+                            (acc_name,),
+                        )
+                    except Exception:
+                        pass
+                if active_accs:
+                    placeholders = ",".join(["?"] * len(active_accs))
                     conn.execute(
-                        "INSERT OR IGNORE INTO accounts_state (account_name, is_paused) VALUES (?, 0)",
-                        (acc_name,),
+                        f"DELETE FROM accounts_state WHERE account_name NOT IN ({placeholders})",
+                        active_accs,
                     )
-                except Exception:
-                    pass
-            if active_accs:
-                placeholders = ",".join(["?"] * len(active_accs))
-                conn.execute(
-                    f"DELETE FROM accounts_state WHERE account_name NOT IN ({placeholders})",
-                    active_accs,
-                )
-            conn.commit()
+                else:
+                    conn.execute("DELETE FROM accounts_state")
+                conn.commit()
 
         # Also sync to root config.yaml if present so root config doesn't re-seed deleted accounts
         try:
@@ -561,10 +586,15 @@ def api_delete_video(video_id: int):
     for path_key in ("rendered_path", "raw_path"):
         p_str = video.get(path_key)
         if p_str:
-            p = Path(p_str)
-            if p.exists():
+            p = resolve_project_path(p_str)
+            if p and p.exists():
                 try:
-                    p.unlink()
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            if p:
+                try:
+                    p.with_suffix(".thumb.jpg").unlink(missing_ok=True)
                 except Exception:
                     pass
 
@@ -580,10 +610,12 @@ def api_get_video_thumb(video_id: int):
         raise HTTPException(status_code=404, detail="Video not found")
 
     source_path = None
-    if video.get("rendered_path") and Path(video["rendered_path"]).exists():
-        source_path = Path(video["rendered_path"])
-    elif video.get("raw_path") and Path(video["raw_path"]).exists():
-        source_path = Path(video["raw_path"])
+    ren_p = resolve_project_path(video.get("rendered_path"))
+    raw_p = resolve_project_path(video.get("raw_path"))
+    if ren_p and ren_p.exists():
+        source_path = ren_p
+    elif raw_p and raw_p.exists():
+        source_path = raw_p
 
     if not source_path:
         fallback = PROJECT_ROOT / "data" / "banner_test_preview.png"
@@ -651,33 +683,38 @@ def api_set_autopilot(data: Dict[str, Any]):
 @app.get("/api/assets/backgrounds/{account}")
 def api_get_backgrounds(account: str):
     """Returns available backgrounds for account, excluding hidden_assets."""
-    bg_list = get_available_backgrounds(account)
+    safe_acc = _safe_filename(account)
+    bg_list = get_available_backgrounds(safe_acc)
     files = []
     for p in bg_list:
         files.append({
             "name": p.name,
             "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
-            "url": f"/api/preview/background/{account}/{p.name}",
+            "url": f"/api/preview/background/{quote(safe_acc)}/{quote(p.name)}",
         })
     return {"backgrounds": files}
 
 
 @app.post("/api/assets/backgrounds/{account}/upload")
 async def api_upload_background(account: str, file: UploadFile = File(...)):
-    upload_dir = PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account
+    safe_acc = _safe_filename(account)
+    safe_name = _sanitize_media_upload_name(file.filename, f"bg_{int(time.time())}", (".mp4", ".mov"))
+    upload_dir = PROJECT_ROOT / "data" / "uploads" / "backgrounds" / safe_acc
     upload_dir.mkdir(parents=True, exist_ok=True)
 
-    target_path = upload_dir / file.filename
+    target_path = upload_dir / safe_name
     with open(target_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    return {"status": "ok", "filename": file.filename}
+    return {"status": "ok", "filename": safe_name}
 
 
 @app.delete("/api/assets/backgrounds/{account}/{filename}")
 def api_delete_background(account: str, filename: str):
     """Deletes uploaded background physically, or adds assets/... background to hidden_assets."""
-    upload_file = PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account / filename
+    safe_acc = _safe_filename(account)
+    safe_name = _safe_filename(filename)
+    upload_file = PROJECT_ROOT / "data" / "uploads" / "backgrounds" / safe_acc / safe_name
     if upload_file.exists():
         try:
             upload_file.unlink()
@@ -685,10 +722,10 @@ def api_delete_background(account: str, filename: str):
             logger.warning(f"Failed deleting uploaded background {upload_file}: {e}")
 
     # Mark as hidden in data/config.yaml for assets/...
-    asset_rel = f"assets/backgrounds/{account}/{filename}"
+    asset_rel = f"assets/backgrounds/{safe_acc}/{safe_name}"
     asset_file = PROJECT_ROOT / asset_rel
     add_hidden_asset("backgrounds", asset_rel)
-    add_hidden_asset("backgrounds", filename)
+    add_hidden_asset("backgrounds", safe_name)
     if asset_file.exists():
         try:
             asset_file.unlink()
@@ -707,27 +744,29 @@ def api_get_music():
         tracks.append({
             "name": p.name,
             "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
-            "url": f"/api/preview/music/{p.name}",
+            "url": f"/api/preview/music/{quote(p.name)}",
         })
     return {"tracks": tracks}
 
 
 @app.post("/api/assets/music/upload")
 async def api_upload_music(file: UploadFile = File(...)):
+    safe_name = _sanitize_media_upload_name(file.filename, f"track_{int(time.time())}", (".mp3", ".wav", ".m4a", ".aac", ".ogg"))
     upload_dir = PROJECT_ROOT / "data" / "uploads" / "music"
     upload_dir.mkdir(parents=True, exist_ok=True)
 
-    target_path = upload_dir / file.filename
+    target_path = upload_dir / safe_name
     with open(target_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    return {"status": "ok", "filename": file.filename}
+    return {"status": "ok", "filename": safe_name}
 
 
 @app.delete("/api/assets/music/{filename}")
 def api_delete_music(filename: str):
     """Deletes uploaded music physically, or adds assets/... music to hidden_assets."""
-    upload_file = PROJECT_ROOT / "data" / "uploads" / "music" / filename
+    safe_name = _safe_filename(filename)
+    upload_file = PROJECT_ROOT / "data" / "uploads" / "music" / safe_name
     if upload_file.exists():
         try:
             upload_file.unlink()
@@ -735,10 +774,10 @@ def api_delete_music(filename: str):
             logger.warning(f"Failed deleting uploaded music {upload_file}: {e}")
 
     # Mark as hidden in data/config.yaml for assets/...
-    asset_rel = f"assets/music/{filename}"
+    asset_rel = f"assets/music/{safe_name}"
     asset_file = PROJECT_ROOT / asset_rel
     add_hidden_asset("music", asset_rel)
-    add_hidden_asset("music", filename)
+    add_hidden_asset("music", safe_name)
     if asset_file.exists():
         try:
             asset_file.unlink()
@@ -843,8 +882,9 @@ def api_get_covers():
 @app.get("/api/preview/cover/{filename}")
 def api_preview_cover(filename: str):
     """Serves a cover image for preview."""
+    safe_name = _safe_filename(filename)
     for cdir in [PROJECT_ROOT / "data" / "uploads" / "covers", PROJECT_ROOT / "assets" / "covers"]:
-        p = cdir / filename
+        p = cdir / safe_name
         if p.exists() and p.is_file():
             ext = p.suffix.lower()
             media_type = "image/jpeg" if ext in (".jpg", ".jpeg") else f"image/{ext.lstrip('.')}"
@@ -934,10 +974,12 @@ async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = 
     # Fallback to FFmpeg if PIL fails
     if not processed:
         temp_input = upload_dir / f"tmp_in_{uuid.uuid4().hex[:8]}"
+        tmp_recomp = upload_dir / f"tmp_recomp_{uuid.uuid4().hex[:8]}.jpg"
         try:
             temp_input.write_bytes(raw_bytes)
+            ffmpeg_bin = get_ffmpeg_bin()
             cmd = [
-                "ffmpeg", "-y", "-i", str(temp_input),
+                ffmpeg_bin, "-y", "-threads", "1", "-i", str(temp_input),
                 "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
                 "-q:v", "2",
                 str(target_path)
@@ -945,20 +987,23 @@ async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = 
             res = subprocess.run(cmd, capture_output=True, timeout=15)
             if res.returncode == 0 and target_path.exists() and target_path.stat().st_size > 0:
                 if target_path.stat().st_size > 8 * 1024 * 1024:
-                    subprocess.run([
-                        "ffmpeg", "-y", "-i", str(target_path),
+                    res2 = subprocess.run([
+                        ffmpeg_bin, "-y", "-threads", "1", "-i", str(target_path),
                         "-q:v", "5",
-                        str(target_path)
+                        str(tmp_recomp)
                     ], capture_output=True, timeout=15)
+                    if res2.returncode == 0 and tmp_recomp.exists() and tmp_recomp.stat().st_size > 0:
+                        tmp_recomp.replace(target_path)
                 processed = True
         except Exception as fe:
             logger.warning(f"FFmpeg fallback failed for cover: {fe}")
         finally:
-            if temp_input.exists():
-                try:
-                    temp_input.unlink()
-                except Exception:
-                    pass
+            for tmpf in (temp_input, tmp_recomp):
+                if tmpf.exists():
+                    try:
+                        tmpf.unlink()
+                    except Exception:
+                        pass
 
     if not processed or not target_path.exists() or target_path.stat().st_size == 0:
         if target_path.exists():
@@ -1030,14 +1075,13 @@ def api_set_default_cover(payload: SetDefaultCoverRequest):
 
     return {"status": "ok", "default_cover": cover_path}
 
-    return {"status": "ok", "default_cover": cover_path}
-
 
 @app.delete("/api/assets/covers/{filename}")
 def api_delete_cover(filename: str):
     """Deletes an uploaded cover image file."""
+    safe_name = _safe_filename(filename)
     for cdir in [PROJECT_ROOT / "data" / "uploads" / "covers", PROJECT_ROOT / "assets" / "covers"]:
-        p = cdir / filename
+        p = cdir / safe_name
         if p.exists() and p.is_file():
             try:
                 p.unlink()
@@ -1420,12 +1464,14 @@ def api_debug_volume_clean():
 
 @app.get("/api/preview/background/{account}/{filename}")
 def api_preview_background(account: str, filename: str):
+    safe_acc = _safe_filename(account)
+    safe_name = _safe_filename(filename)
     dirs = [
-        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account,
-        PROJECT_ROOT / "assets" / "backgrounds" / account,
+        PROJECT_ROOT / "data" / "uploads" / "backgrounds" / safe_acc,
+        PROJECT_ROOT / "assets" / "backgrounds" / safe_acc,
     ]
     for d in dirs:
-        bg_path = d / filename
+        bg_path = d / safe_name
         if bg_path.exists():
             frame = get_cached_frame(bg_path, timestamp=2.0, is_alpha=False)
             return FileResponse(frame, media_type="image/jpeg")
@@ -1434,26 +1480,37 @@ def api_preview_background(account: str, filename: str):
 
 @app.get("/api/preview/music/{filename}")
 def api_stream_music(filename: str):
+    safe_name = _safe_filename(filename)
     dirs = [
         PROJECT_ROOT / "data" / "uploads" / "music",
         PROJECT_ROOT / "assets" / "music",
     ]
+    audio_mime_map = {
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".ogg": "audio/ogg",
+    }
     for d in dirs:
-        p = d / filename
+        p = d / safe_name
         if p.exists():
-            return FileResponse(p, media_type="audio/mpeg")
+            mime = audio_mime_map.get(p.suffix.lower(), "audio/mpeg")
+            return FileResponse(p, media_type=mime)
     raise HTTPException(status_code=404, detail="Music file not found")
 
 
 @app.get("/api/video/rendered/{filename}")
 def api_get_rendered_video(filename: str, download: int = Query(0)):
+    safe_name = _safe_filename(filename)
     rendered_dir = PROJECT_ROOT / "data" / "rendered"
-    v_path = rendered_dir / filename
+    v_path = rendered_dir / safe_name
     if not v_path.exists():
         raise HTTPException(status_code=404, detail="Rendered video not found")
     headers = {}
     if download:
-        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        ascii_name = "".join(c if (c.isascii() and (c.isalnum() or c in ("-", "_", "."))) else "_" for c in safe_name)
+        headers["Content-Disposition"] = f'attachment; filename="{ascii_name or "reel.mp4"}"'
     return FileResponse(v_path, media_type="video/mp4", headers=headers)
 
 
@@ -3692,6 +3749,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let activeTab = "studio";
     const scale = 300 / 1080; // Exactly 0.27777... canvas coordinate ratio
     let pollTimer = null;
+    window._queueVideosMap = {};
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
 
     // --- Tab Switching (Synchronized between Desktop Header & Mobile Bottom Bar) ---
     function switchMainTab(tabId, clickedEl) {
@@ -3921,7 +3988,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           body: formData,
         });
         const data = await res.json();
-        if (data.status === "ok") {
+        if (res.ok && data.status === "ok") {
           showToast(`✅ Обложка установлена для всех видео!`);
           if (typeof config !== "undefined" && config) {
             config.default_cover = data.rel_path;
@@ -3930,7 +3997,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
           await loadCoversUI();
         } else {
-          showToast("❌ Ошибка загрузки обложки");
+          showToast("❌ " + (data.detail || data.message || "Ошибка загрузки обложки"));
         }
       } catch (e) {
         showToast(`❌ Ошибка сети: ${e}`);
@@ -3962,6 +4029,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     async function changeVideoCoverPrompt(videoId, currentCover) {
+      if (currentCover === undefined) {
+        const rec = window._queueVideosMap && window._queueVideosMap[videoId];
+        currentCover = (rec && rec.cover_path) || "";
+      }
       const choice = prompt(
         `Обложка для видео #${videoId}:\n` +
         `• Укажите путь к файлу (например: data/uploads/covers/my_cover.jpg)\n` +
@@ -4367,11 +4438,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           data.backgrounds.forEach((bg, idx) => {
             const thumb = document.createElement("div");
             thumb.className = `bg-thumb ${idx === 0 ? "active" : ""}`;
-            thumb.innerHTML = `
-              <img src="${bg.url}" alt="${bg.name}">
-              <div class="bg-thumb-label">${bg.name}</div>
-              <button class="bg-thumb-del" title="Удалить фон" onclick="event.stopPropagation(); deleteBackground('${bg.name}')">✕</button>
-            `;
+            const img = document.createElement("img");
+            img.src = bg.url;
+            img.alt = bg.name;
+            const label = document.createElement("div");
+            label.className = "bg-thumb-label";
+            label.textContent = bg.name;
+            const delBtn = document.createElement("button");
+            delBtn.className = "bg-thumb-del";
+            delBtn.title = "Удалить фон";
+            delBtn.textContent = "✕";
+            delBtn.onclick = (e) => {
+              e.stopPropagation();
+              deleteBackground(bg.name);
+            };
+            thumb.appendChild(img);
+            thumb.appendChild(label);
+            thumb.appendChild(delBtn);
             thumb.onclick = () => {
               document.querySelectorAll(".bg-thumb").forEach(t => t.classList.remove("active"));
               thumb.classList.add("active");
@@ -4391,7 +4474,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function deleteBackground(filename) {
       if (!confirm(`Удалить фон "${filename}"?`)) return;
       try {
-        const res = await fetch(`/api/assets/backgrounds/${currentAccount}/${filename}`, { method: "DELETE" });
+        const res = await fetch(`/api/assets/backgrounds/${encodeURIComponent(currentAccount)}/${encodeURIComponent(filename)}`, { method: "DELETE" });
         if (res.ok) {
           showToast(`Фон ${filename} удалён`);
           loadBackgrounds();
@@ -4443,12 +4526,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             item.style.cssText = "display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.05); padding: 8px 12px; border-radius: 10px; gap: 10px;";
             item.innerHTML = `
               <div style="display: flex; flex-direction: column; overflow: hidden; flex: 1;">
-                <span style="font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${t.name}</span>
+                <span style="font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(t.name)}</span>
                 <span style="font-size: 11px; color: var(--text-muted);">${t.size_mb} MB</span>
               </div>
-              <audio controls src="${t.url}" preload="none" style="height: 32px; max-width: 180px;"></audio>
-              <button class="btn btn-secondary" style="color: var(--danger); padding: 4px 8px; font-size: 11px;" onclick="deleteMusic('${t.name}')" title="Удалить трек">🗑️</button>
+              <audio controls src="${escapeHtml(t.url)}" preload="none" style="height: 32px; max-width: 180px;"></audio>
             `;
+            const delBtn = document.createElement("button");
+            delBtn.className = "btn btn-secondary";
+            delBtn.style.cssText = "color: var(--danger); padding: 4px 8px; font-size: 11px;";
+            delBtn.title = "Удалить трек";
+            delBtn.textContent = "🗑️";
+            delBtn.onclick = () => deleteMusic(t.name);
+            item.appendChild(delBtn);
             list.appendChild(item);
           });
         } else {
@@ -4475,7 +4564,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           showToast("Музыка успешно загружена!");
           loadMusic();
         } else {
-          showToast("Ошибка загрузки музыки");
+          let errText = "Ошибка загрузки музыки";
+          try { const d = await res.json(); if (d.detail) errText = d.detail; } catch(_) {}
+          showToast(errText);
         }
       } catch (e) {
         showToast("Ошибка соединения");
@@ -4487,7 +4578,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function deleteMusic(filename) {
       if (!confirm(`Удалить аудио-трек "${filename}"?`)) return;
       try {
-        const res = await fetch(`/api/assets/music/${filename}`, { method: "DELETE" });
+        const res = await fetch(`/api/assets/music/${encodeURIComponent(filename)}`, { method: "DELETE" });
         if (res.ok) {
           showToast(`Трек ${filename} удалён`);
           loadMusic();
@@ -4782,6 +4873,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    function _sanitizeEnvAccName(accKey) {
+      return String(accKey || "").toUpperCase().replace(/[.-]/g, "_");
+    }
+
     // --- Instagram Accounts UI in Config Tab ---
     function renderInstagramAccountsConfig() {
       const container = document.getElementById("igAccountsContainer");
@@ -4789,61 +4884,90 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       container.innerHTML = "";
 
       Object.entries(config.accounts || {}).forEach(([accKey, acc]) => {
-        const tokenKey = 'IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN';
-        const currentToken = envVars[tokenKey] || '';
+        const sanAcc = _sanitizeEnvAccName(accKey);
+        const tokenKey = 'IG_' + sanAcc + '_ACCESS_TOKEN';
+        const uidKey = 'IG_' + sanAcc + '_USER_ID';
+        const currentToken = envVars[tokenKey] || envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || '';
+        const currentUid = acc.instagram_account_id || acc.ig_user_id || envVars[uidKey] || envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || '';
+        const safeAccHtml = escapeHtml(accKey);
         const card = document.createElement("div");
         card.className = "ig-acc-card";
         card.innerHTML = `
           <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
             <div style="display: flex; align-items: center; gap: 8px;">
-              <span style="font-weight: 700; font-size: 15px;">Профиль: <code>${accKey}</code></span>
+              <span style="font-weight: 700; font-size: 15px;">Профиль: <code>${safeAccHtml}</code></span>
               <span class="section-badge" style="background: rgba(10, 132, 255, 0.15); color: var(--accent); padding: 2px 8px; border-radius: 6px; font-size: 11px;">Instagram Graph API v24.0</span>
             </div>
-            <button class="btn-secondary" style="color: var(--danger); font-size: 11px; padding: 4px 8px;" onclick="deleteInstagramAccountUI('${accKey}')">✕ Удалить профиль</button>
+            <button class="btn-secondary js-del-acc" style="color: var(--danger); font-size: 11px; padding: 4px 8px;">✕ Удалить профиль</button>
           </div>
 
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
             <div class="input-group">
               <div class="input-label">Instagram User ID (числовой)</div>
-              <input type="text" id="ig_userid_${accKey}" class="text-input" value="${acc.instagram_account_id || envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || ''}" placeholder="Заполнится автоматически при проверке" onchange="config.accounts['${accKey}'].instagram_account_id = this.value.trim(); envVars['IG_${accKey.toUpperCase()}_USER_ID'] = this.value.trim()">
+              <input type="text" id="ig_userid_${safeAccHtml}" class="text-input js-uid-input" placeholder="Заполнится автоматически при проверке">
             </div>
             <div class="input-group">
               <div class="input-label">Постов в день (суточная норма)</div>
-              <input type="number" class="text-input" min="1" max="100" value="${acc.posts_per_day || 3}" onchange="config.accounts['${accKey}'].posts_per_day = parseInt(this.value); saveConfigSilently();">
+              <input type="number" class="text-input js-ppd-input" min="1" max="100" value="${acc.posts_per_day || 3}">
             </div>
           </div>
 
           <div class="input-group" style="margin-bottom: 12px;">
             <div class="input-label">Long-lived Access Token (Meta Graph API)</div>
             <div class="text-input-wrap">
-              <input type="password" id="ig_token_${accKey}" class="text-input" value="${currentToken}" placeholder="EAAB..." onchange="envVars['${tokenKey}'] = this.value.trim()">
-              <button class="btn-toggle-eye" onclick="toggleSecret('ig_token_${accKey}')">👁️</button>
+              <input type="password" id="ig_token_${safeAccHtml}" class="text-input js-tok-input" placeholder="EAAB...">
+              <button type="button" class="btn-toggle-eye js-eye-btn">👁️</button>
             </div>
           </div>
 
           <div class="input-group" style="margin-bottom: 12px;">
-            <div class="input-label">Базовое описание (подпись к Reels по умолчанию для ${accKey})</div>
-            <textarea class="text-input" rows="2" style="resize: vertical; font-family: inherit;" placeholder="Например: Подписывайся на @${accKey}! 🔥 Ставь лайк и сохраняй 📌" onchange="config.accounts['${accKey}'].default_caption = this.value">${acc.default_caption || ''}</textarea>
+            <div class="input-label">Базовое описание (подпись к Reels по умолчанию для ${safeAccHtml})</div>
+            <textarea class="text-input js-defcap-input" rows="2" style="resize: vertical; font-family: inherit;" placeholder="Например: Подписывайся на @${safeAccHtml}! 🔥 Ставь лайк и сохраняй 📌"></textarea>
           </div>
 
           <div style="display: flex; align-items: center; gap: 10px; margin-top: 8px;">
-            <button type="button" class="btn-secondary" id="btn_verify_${accKey}" style="font-weight: 600;" onclick="verifyInstagramToken('${accKey}')">
+            <button type="button" class="btn-secondary js-verify-btn" id="btn_verify_${safeAccHtml}" style="font-weight: 600;">
               <span>🧪 Проверить токен</span>
             </button>
-            <div id="ig_verify_status_${accKey}" style="font-size: 12px;"></div>
+            <div id="ig_verify_status_${safeAccHtml}" style="font-size: 12px;"></div>
           </div>
         `;
+        const uidEl = card.querySelector(".js-uid-input");
+        uidEl.value = currentUid;
+        uidEl.onchange = () => {
+          config.accounts[accKey].instagram_account_id = uidEl.value.trim();
+          envVars[uidKey] = uidEl.value.trim();
+        };
+        const ppdEl = card.querySelector(".js-ppd-input");
+        ppdEl.onchange = () => {
+          config.accounts[accKey].posts_per_day = parseInt(ppdEl.value) || 3;
+          saveConfigSilently();
+        };
+        const tokEl = card.querySelector(".js-tok-input");
+        tokEl.value = currentToken;
+        tokEl.onchange = () => {
+          envVars[tokenKey] = tokEl.value.trim();
+        };
+        card.querySelector(".js-eye-btn").onclick = () => toggleSecret(tokEl.id);
+        const capEl = card.querySelector(".js-defcap-input");
+        capEl.value = acc.default_caption || "";
+        capEl.onchange = () => {
+          config.accounts[accKey].default_caption = capEl.value;
+        };
+        card.querySelector(".js-del-acc").onclick = () => deleteInstagramAccountUI(accKey);
+        card.querySelector(".js-verify-btn").onclick = () => verifyInstagramToken(accKey);
         container.appendChild(card);
       });
     }
 
     async function verifyInstagramToken(accKey) {
+      const sanAcc = _sanitizeEnvAccName(accKey);
       const statusEl = document.getElementById(`ig_verify_status_${accKey}`);
       const btn = document.getElementById(`btn_verify_${accKey}`);
       const tokenInput = document.getElementById(`ig_token_${accKey}`);
       const uidInput = document.getElementById(`ig_userid_${accKey}`);
-      const tokenVal = tokenInput ? tokenInput.value.trim() : (envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || '');
-      const uidVal = uidInput ? uidInput.value.trim() : (envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || '');
+      const tokenVal = tokenInput ? tokenInput.value.trim() : (envVars['IG_' + sanAcc + '_ACCESS_TOKEN'] || envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || '');
+      const uidVal = uidInput ? uidInput.value.trim() : (envVars['IG_' + sanAcc + '_USER_ID'] || envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || '');
 
       if (!tokenVal) {
         statusEl.innerHTML = `<span style="color: var(--danger);">⚠️ Введите токен перед проверкой!</span>`;
@@ -4862,10 +4986,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const res = await resp.json();
 
         if (res.status === "ok") {
-          let warnHtml = res.warning ? `<div style="color: var(--warning); margin-top: 3px;">⚠️ ${res.warning}</div>` : '';
-          const daysText = (typeof res.days_left === 'number') ? `⏳ До автообновления: <b>${res.days_left} дн.</b>` : `⏳ Срок действия: <b>${res.days_left}</b>`;
+          let warnHtml = res.warning ? `<div style="color: var(--warning); margin-top: 3px;">⚠️ ${escapeHtml(res.warning)}</div>` : '';
+          const daysText = (typeof res.days_left === 'number') ? `⏳ До автообновления: <b>${res.days_left} дн.</b>` : `⏳ Срок действия: <b>${escapeHtml(res.days_left)}</b>`;
           statusEl.innerHTML = `
-            <div style="color: var(--success); font-weight: 600;">✅ ${res.message}</div>
+            <div style="color: var(--success); font-weight: 600;">✅ ${escapeHtml(res.message)}</div>
             <div style="color: var(--text-muted); font-size: 11px;">${daysText}</div>
             ${warnHtml}
           `;
@@ -4878,15 +5002,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (config.accounts && config.accounts[accKey]) {
               config.accounts[accKey].instagram_account_id = res.ig_user_id;
             }
-            envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] = res.ig_user_id;
+            envVars['IG_' + sanAcc + '_USER_ID'] = res.ig_user_id;
             saveConfigSilently();
           }
           showToast(`Токен ${accKey} подтверждён: @${res.username}`);
         } else {
-          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${res.message}</span>`;
+          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml(res.message)}</span>`;
         }
       } catch (e) {
-        statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${e}</span>`;
+        statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${escapeHtml(e)}</span>`;
       } finally {
         btn.disabled = false;
       }
@@ -4918,8 +5042,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       try {
         await fetch(`/api/accounts/${encodeURIComponent(accKey)}`, { method: "DELETE" });
         delete config.accounts[accKey];
+        if (currentAccount === accKey) {
+          currentAccount = Object.keys(config.accounts)[0] || "";
+        }
         renderInstagramAccountsConfig();
         renderAccountTabs();
+        if (currentAccount) {
+          loadAccount(currentAccount);
+          loadBackgrounds();
+        }
         showToast(`Аккаунт ${accKey} удалён и синхронизирован`);
       } catch (e) {
         showToast(`Ошибка удаления: ${e}`);
@@ -5015,6 +5146,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function renderQueueTable(videos) {
       const tbody = document.getElementById("queueTableBody");
       tbody.innerHTML = "";
+      window._queueVideosMap = {};
 
       if (videos.length === 0) {
         tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 30px;">В очереди пока нет роликов</td></tr>';
@@ -5022,8 +5154,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       videos.forEach(v => {
+        window._queueVideosMap[v.id] = v;
         const tr = document.createElement("tr");
-        const statusClass = `badge-${v.status}`;
+        const statusClass = `badge-${escapeHtml(v.status)}`;
         const durText = v.duration ? `${v.duration.toFixed(1)}с` : "—";
         const scoreText = v.qa_score ? `${v.qa_score.toFixed(1)} / 10` : "OK";
         const timeText = v.scheduled_at ? new Date(v.scheduled_at).toLocaleTimeString() : (v.created_at ? new Date(v.created_at).toLocaleTimeString() : "—");
@@ -5033,23 +5166,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <td>
             <div class="thumb-cell" style="position: relative;">
               <img src="/api/video/thumb/${v.id}" alt="Thumb" onerror="this.src='/api/preview/circle-frame'">
-              ${hasCover ? `<span title="Своя обложка: ${v.cover_path}" style="position: absolute; bottom: 2px; right: 2px; background: rgba(0,0,0,0.8); border-radius: 4px; font-size: 10px; padding: 1px 3px;">🖼️</span>` : ''}
+              ${hasCover ? `<span title="Своя обложка: ${escapeHtml(v.cover_path)}" style="position: absolute; bottom: 2px; right: 2px; background: rgba(0,0,0,0.8); border-radius: 4px; font-size: 10px; padding: 1px 3px;">🖼️</span>` : ''}
             </div>
           </td>
-          <td style="font-weight: 600;">#${v.id} <span style="font-size: 11px; color: var(--text-muted);">${v.source_key || ''}</span></td>
-          <td><span class="section-badge">${v.account_name || 'acc1'}</span></td>
+          <td style="font-weight: 600;">#${v.id} <span style="font-size: 11px; color: var(--text-muted);">${escapeHtml(v.source_key || '')}</span></td>
+          <td><span class="section-badge">${escapeHtml(v.account_name || 'acc1')}</span></td>
           <td>
-            <span class="status-badge ${statusClass}">${v.status}</span>
-            ${v.status === 'FAILED' && v.error_msg ? `<div style="font-size: 11px; color: var(--danger); margin-top: 4px; max-width: 180px; word-break: break-word;" title="${v.error_msg}">⚠️ ${v.error_msg}</div>` : ''}
+            <span class="status-badge ${statusClass}">${escapeHtml(v.status)}</span>
+            ${v.status === 'FAILED' && v.error_msg ? `<div style="font-size: 11px; color: var(--danger); margin-top: 4px; max-width: 180px; word-break: break-word;" title="${escapeHtml(v.error_msg)}">⚠️ ${escapeHtml(v.error_msg)}</div>` : ''}
           </td>
           <td>${durText}</td>
           <td>${scoreText}</td>
-          <td style="font-size: 12px; color: var(--text-muted);">${timeText}</td>
+          <td style="font-size: 12px; color: var(--text-muted);">${escapeHtml(timeText)}</td>
           <td style="text-align: right;">
-            ${v.status === 'NEEDS_REVIEW' ? `<button class="btn-secondary" style="color: var(--success); margin-right: 6px;" onclick="approveVideo(${v.id})">✅ Одобрить</button>` : ''}
-            <button class="btn-secondary" style="margin-right: 6px;" title="Задать обложку" onclick="changeVideoCoverPrompt(${v.id}, '${v.cover_path || ''}')">🖼️</button>
-            <button class="btn-secondary" style="margin-right: 6px;" onclick="previewQueueVideo('${v.rendered_path}')">👁️</button>
-            <button class="btn-secondary" style="color: var(--danger);" onclick="deleteQueueVideo(${v.id})">🗑️</button>
+            ${v.status === 'NEEDS_REVIEW' ? `<button class="btn-secondary" style="color: var(--success); margin-right: 6px;" onclick="approveVideo(${Number(v.id)})">✅ Одобрить</button>` : ''}
+            <button class="btn-secondary" style="margin-right: 6px;" title="Задать обложку" onclick="changeVideoCoverPrompt(${Number(v.id)})">🖼️</button>
+            <button class="btn-secondary" style="margin-right: 6px;" onclick="previewQueueVideo(${Number(v.id)})">👁️</button>
+            <button class="btn-secondary" style="color: var(--danger);" onclick="deleteQueueVideo(${Number(v.id)})">🗑️</button>
           </td>
         `;
         tbody.appendChild(tr);
@@ -5097,14 +5230,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
-    function previewQueueVideo(renderedPath) {
+    function previewQueueVideo(idOrPath) {
+      let renderedPath = idOrPath;
+      if (typeof idOrPath === "number") {
+        const rec = window._queueVideosMap && window._queueVideosMap[idOrPath];
+        renderedPath = rec ? rec.rendered_path : "";
+      }
       if (!renderedPath) {
         alert("Видео ещё не отрендерено!");
         return;
       }
       const filename = renderedPath.split(/[\\/]/).pop();
       const player = document.getElementById("renderedPlayer");
-      player.src = `/api/video/rendered/${filename}`;
+      player.src = `/api/video/rendered/${encodeURIComponent(filename)}`;
       const studioTabBtn = document.querySelectorAll(".nav-tab")[0];
       switchMainTab('studio', studioTabBtn);
       player.style.display = "block";

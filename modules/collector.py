@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -42,6 +43,7 @@ HEADERS = {
 }
 
 _rr_index = 0
+_COLLECTOR_LOCK = threading.RLock()
 
 
 def is_account_configured(account_name: str, cfg: Dict[str, Any]) -> bool:
@@ -181,20 +183,51 @@ def fetch_channel_page(channel: str, before_id: Optional[int] = None) -> Dict[st
 
 
 def download_mp4(url: str, dest: Path, max_size_mb: int = 25) -> Path:
-    """Streams and saves MP4 file, enforcing maximum file size limit."""
+    """Streams and saves MP4 file, enforcing maximum file size limit. Cleans partial file on error."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with requests.get(url, headers=HEADERS, stream=True, timeout=30) as r:
-        r.raise_for_status()
-        total = 0
-        limit = max_size_mb * 1024 * 1024
-        with open(dest, "wb") as f:
-            for chunk in r.iter_content(chunk_size=65536):
-                if chunk:
-                    total += len(chunk)
-                    if total > limit:
-                        raise ValueError(f"File exceeds {max_size_mb} MB limit")
-                    f.write(chunk)
-    return dest
+    try:
+        with requests.get(url, headers=HEADERS, stream=True, timeout=30) as r:
+            r.raise_for_status()
+            total = 0
+            limit = max_size_mb * 1024 * 1024
+            with open(dest, "wb") as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if chunk:
+                        total += len(chunk)
+                        if total > limit:
+                            raise ValueError(f"File exceeds {max_size_mb} MB limit")
+                        f.write(chunk)
+        return dest
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def _try_download_and_queue(item: Dict[str, Any], channel: str, cfg: Dict[str, Any], tag: str = "Collector") -> bool:
+    """Downloads a round video item and queues it in DB, removing file if already duplicate."""
+    dest = RAW_DIR / f"{item['source_key']}.mp4"
+    dur = item.get("duration")
+    try:
+        download_mp4(item["video_url"], dest)
+        acc = pick_next_account(cfg)
+        vid_id = add_video(
+            source_key=item["source_key"],
+            raw_path=str(dest),
+            account_name=acc,
+            status="NEW",
+            duration=float(dur) if dur is not None else None,
+        )
+        if vid_id:
+            logger.info(f"📥 [{tag}] @{channel} #{item['msg_id']} ({dur}с) -> ID #{vid_id} [{acc}]")
+            return True
+        dest.unlink(missing_ok=True)
+        return False
+    except Exception as e:
+        logger.warning(f"Не удалось скачать кружок {item['source_key']}: {e}")
+        return False
 
 
 def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> int:
@@ -242,8 +275,7 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
         cursor["oldest_id"] = page_min
 
     # Filter items
-    fresh_items = res.get("items", [])
-    for item in fresh_items:
+    for item in res.get("items", []):
         if downloaded_count >= max_needed:
             break
         dur = item.get("duration")
@@ -251,24 +283,8 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
             continue
         if exists_source_key(item["source_key"]):
             continue
-
-        # Download
-        dest = RAW_DIR / f"{item['source_key']}.mp4"
-        try:
-            download_mp4(item["video_url"], dest)
-            acc = pick_next_account(cfg)
-            vid_id = add_video(
-                source_key=item["source_key"],
-                raw_path=str(dest),
-                account_name=acc,
-                status="NEW",
-                duration=float(dur) if dur is not None else None,
-            )
-            if vid_id:
-                logger.info(f"📥 [Collector] @{ch} #{item['msg_id']} ({dur}с) -> ID #{vid_id} [{acc}]")
-                downloaded_count += 1
-        except Exception as e:
-            logger.warning(f"Не удалось скачать кружок {item['source_key']}: {e}")
+        if _try_download_and_queue(item, ch, cfg, tag="Collector"):
+            downloaded_count += 1
 
     # 2. If we still need more circles, walk back in history (?before={oldest_id})
     cursor = get_channel_cursor(ch)
@@ -307,23 +323,8 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
                 continue
             if exists_source_key(item["source_key"]):
                 continue
-
-            dest = RAW_DIR / f"{item['source_key']}.mp4"
-            try:
-                download_mp4(item["video_url"], dest)
-                acc = pick_next_account(cfg)
-                vid_id = add_video(
-                    source_key=item["source_key"],
-                    raw_path=str(dest),
-                    account_name=acc,
-                    status="NEW",
-                    duration=float(dur) if dur is not None else None,
-                )
-                if vid_id:
-                    logger.info(f"📥 [Collector Backfill] @{ch} #{item['msg_id']} ({dur}с) -> ID #{vid_id} [{acc}]")
-                    downloaded_count += 1
-            except Exception as e:
-                logger.warning(f"Не удалось скачать кружок {item['source_key']}: {e}")
+            if _try_download_and_queue(item, ch, cfg, tag="Collector Backfill"):
+                downloaded_count += 1
 
     return downloaded_count
 
@@ -336,6 +337,11 @@ def collect_from_all_channels(limit_batch: Optional[int] = None, return_details:
     3. Otherwise downloads only as many round videos as needed to fill the buffer.
     If return_details is True, returns Tuple[int, str] with explanatory message.
     """
+    with _COLLECTOR_LOCK:
+        return _collect_from_all_channels_locked(limit_batch=limit_batch, return_details=return_details)
+
+
+def _collect_from_all_channels_locked(limit_batch: Optional[int] = None, return_details: bool = False) -> Any:
     init_db()
     cfg = load_config()
     RAW_DIR.mkdir(parents=True, exist_ok=True)
@@ -452,7 +458,7 @@ def scan_input_local() -> int:
                 target_raw = RAW_DIR / f"{source_key}_{filepath.name}"
 
                 if processed_path != filepath and processed_path.exists():
-                    processed_path.rename(target_raw)
+                    processed_path.replace(target_raw)
                 else:
                     shutil.copy2(filepath, target_raw)
 
@@ -466,6 +472,8 @@ def scan_input_local() -> int:
                 if vid_id:
                     logger.info(f"📥 [Input Local] Добавлено видео {filepath.name} -> ID #{vid_id} [{assigned_acc}]")
                     count += 1
+                else:
+                    target_raw.unlink(missing_ok=True)
             except Exception as e:
                 logger.warning(f"Ошибка обработки {filepath}: {e}")
 
