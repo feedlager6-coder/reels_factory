@@ -275,6 +275,7 @@ def update_video(
     caption: Optional[str] = None,
     error_msg: Optional[str] = None,
     scheduled_at: Optional[str] = None,
+    clear_scheduled_at: bool = False,
     ig_media_id: Optional[str] = None,
     account_name: Optional[str] = None,
     qa_score: Optional[float] = None,
@@ -298,7 +299,9 @@ def update_video(
     if error_msg is not None:
         updates.append("error_msg = ?")
         params.append(error_msg)
-    if scheduled_at is not None:
+    if clear_scheduled_at:
+        updates.append("scheduled_at = NULL")
+    elif scheduled_at is not None:
         updates.append("scheduled_at = ?")
         params.append(scheduled_at)
     if ig_media_id is not None:
@@ -333,6 +336,7 @@ def get_stats(db_path: Optional[Path] = None) -> Dict[str, int]:
         counts = {row["status"]: row["cnt"] for row in cur.fetchall()}
         return {
             "NEW": counts.get("NEW", 0),
+            "PROCESSING": counts.get("PROCESSING", 0),
             "NEEDS_REVIEW": counts.get("NEEDS_REVIEW", 0),
             "APPROVED": counts.get("APPROVED", 0),
             "POSTED": counts.get("POSTED", 0),
@@ -410,6 +414,19 @@ def reject_all_pending(db_path: Optional[Path] = None) -> int:
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
             cur = conn.execute("UPDATE videos SET status = 'REJECTED' WHERE status = 'NEEDS_REVIEW'")
+            conn.commit()
+            return cur.rowcount
+
+
+def demote_approved_to_review(db_path: Optional[Path] = None) -> int:
+    """Moves all APPROVED scheduled videos back to NEEDS_REVIEW and clears scheduled_at."""
+    now = datetime.now(timezone.utc).isoformat()
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            cur = conn.execute(
+                "UPDATE videos SET status = 'NEEDS_REVIEW', scheduled_at = NULL, updated_at = ? WHERE status = 'APPROVED'",
+                (now,),
+            )
             conn.commit()
             return cur.rowcount
 

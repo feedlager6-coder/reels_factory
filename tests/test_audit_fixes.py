@@ -1088,6 +1088,188 @@ class TestAuditFixes(unittest.TestCase):
         finally:
             active_mov.unlink(missing_ok=True)
 
+    def test_status_view_shows_processing_videos_and_demote_approved(self):
+        import gc
+        import tempfile
+        from modules.database import add_video, demote_approved_to_review, get_video_by_id, init_db, update_video
+        from modules.bot_control import _build_autopilot_toggle_feedback, get_status_view
+
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+        try:
+            init_db(temp_db)
+            v_proc = add_video(source_key="fwd_proc_202", raw_path="raw202.mp4", account_name="acc1", status="PROCESSING", db_path=temp_db)
+            v_app1 = add_video(source_key="tg_app_1", raw_path="raw1.mp4", account_name="acc1", status="APPROVED", db_path=temp_db)
+            v_app2 = add_video(source_key="tg_app_2", raw_path="raw2.mp4", account_name="acc1", status="APPROVED", db_path=temp_db)
+            update_video(v_app1, scheduled_at="2026-11-26T10:00:00+00:00", db_path=temp_db)
+            update_video(v_app2, scheduled_at="2026-11-26T14:00:00+00:00", db_path=temp_db)
+
+            cfg = {
+                "autopilot": False,
+                "telegram": {"autopilot": False, "channel_collection_enabled": True, "channels": ["krugodon"]},
+                "accounts": {"acc1": {"posts_per_day": 10}},
+            }
+            from modules.database import get_db_connection as real_get_conn
+            with patch("modules.bot_control.get_db_connection", side_effect=lambda *a, **kw: real_get_conn(temp_db)), patch(
+                "modules.bot_control.get_daily_posted_count", return_value=0
+            ), patch("modules.bot_control.sync_and_get_accounts", return_value=[
+                {"name": "acc1", "is_paused": False, "pause_reason": "", "posts_per_day": 10, "default_caption": ""}
+            ]):
+                msg, _ = get_status_view(cfg)
+                self.assertIn(f"#{v_proc}", msg)
+                self.assertIn("Рендерятся сейчас (PROCESSING)", msg)
+                self.assertIn("рендерится...", msg)
+
+                fb_text, fb_kb = _build_autopilot_toggle_feedback(False, cfg)
+                self.assertIn("Автопилот ВЫКЛЮЧЕН", fb_text)
+                self.assertIn("продолжат выходить по расписанию", fb_text)
+                cb_data = [b.callback_data for r in fb_kb.inline_keyboard for b in r]
+                self.assertIn("demote_approved_to_review", cb_data)
+
+            moved = demote_approved_to_review(db_path=temp_db)
+            self.assertEqual(moved, 2)
+            for vid in (v_app1, v_app2):
+                rec = get_video_by_id(vid, db_path=temp_db)
+                self.assertEqual(rec["status"], "NEEDS_REVIEW")
+                self.assertIsNone(rec["scheduled_at"])
+        finally:
+            gc.collect()
+            try:
+                temp_db.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def test_forwarded_duplicate_smart_handling_for_active_posted_and_failed(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from modules.bot_control import _PENDING_REFORWARD, _handle_forwarded_media
+
+        def make_msg():
+            return SimpleNamespace(
+                from_user=SimpleNamespace(id=12345),
+                caption=None,
+                bot=SimpleNamespace(download=AsyncMock()),
+                reply=AsyncMock(),
+            )
+
+        media = SimpleNamespace(file_id="fid_abc_123", file_unique_id="uniq_202", duration=18)
+
+        # 1. PROCESSING existing -> tells status #202 instead of dead duplicate
+        m1 = make_msg()
+        with patch("modules.bot_control.is_admin", return_value=True), patch(
+            "modules.bot_control.get_video_by_source_key",
+            return_value={"id": 202, "status": "PROCESSING", "account_name": "acc1"},
+        ):
+            asyncio.run(_handle_forwarded_media(m1, media, is_video_note=True))
+        m1.reply.assert_awaited_once()
+        self.assertIn("#202", m1.reply.call_args[0][0])
+        self.assertIn("рендерится прямо сейчас", m1.reply.call_args[0][0])
+
+        # 2. APPROVED existing -> offers sendfile_, pubnow_, to_review_, reject_
+        m2 = make_msg()
+        with patch("modules.bot_control.is_admin", return_value=True), patch(
+            "modules.bot_control.get_video_by_source_key",
+            return_value={"id": 202, "status": "APPROVED", "account_name": "acc1", "scheduled_at": "2026-11-26T10:00:00+00:00"},
+        ):
+            asyncio.run(_handle_forwarded_media(m2, media, is_video_note=True))
+        kb2 = m2.reply.call_args[1]["reply_markup"]
+        cbs2 = [b.callback_data for r in kb2.inline_keyboard for b in r]
+        self.assertIn("sendfile_202", cbs2)
+        self.assertIn("pubnow_202", cbs2)
+        self.assertIn("to_review_202", cbs2)
+
+        # 3. POSTED existing -> offers repost_fwd_202 and caches file_id
+        m3 = make_msg()
+        with patch("modules.bot_control.is_admin", return_value=True), patch(
+            "modules.bot_control.get_video_by_source_key",
+            return_value={"id": 202, "status": "POSTED", "account_name": "acc1", "ig_media_id": "ig_99"},
+        ):
+            asyncio.run(_handle_forwarded_media(m3, media, is_video_note=True))
+        kb3 = m3.reply.call_args[1]["reply_markup"]
+        cbs3 = [b.callback_data for r in kb3.inline_keyboard for b in r]
+        self.assertIn("repost_fwd_202", cbs3)
+        self.assertIn(202, _PENDING_REFORWARD)
+        _PENDING_REFORWARD.pop(202, None)
+
+        # 4. FAILED existing -> allows seamless re-submission with fresh unique key
+        m4 = make_msg()
+        raw_dests = []
+
+        async def fake_dl(_m, destination):
+            raw_dests.append(Path(destination))
+            Path(destination).write_bytes(b"mp4")
+
+        m4.bot.download = AsyncMock(side_effect=fake_dl)
+        try:
+            with patch("modules.bot_control.is_admin", return_value=True), patch(
+                "modules.bot_control.get_video_by_source_key",
+                return_value={"id": 202, "status": "FAILED", "account_name": "acc1"},
+            ), patch("modules.collector.pick_next_account", return_value="acc1"), patch(
+                "modules.bot_control.load_config", return_value={"autopilot": False}
+            ), patch("modules.bot_control.add_video", return_value=203) as mock_add:
+                asyncio.run(_handle_forwarded_media(m4, media, is_video_note=True))
+            mock_add.assert_called_once()
+            self.assertTrue(mock_add.call_args[1]["source_key"].startswith("fwd_uniq_202_"))
+            self.assertIn("#203", m4.reply.call_args[0][0])
+        finally:
+            for d in raw_dests:
+                d.unlink(missing_ok=True)
+
+    def test_render_worker_reloads_autopilot_after_ffmpeg(self):
+        import asyncio
+        from main import render_worker_loop
+
+        raw_file = PROJECT_ROOT / "data" / "raw" / "unit_mid_render_toggle.mp4"
+        raw_file.parent.mkdir(parents=True, exist_ok=True)
+        raw_file.write_bytes(b"raw")
+        bg_file = PROJECT_ROOT / "assets" / "backgrounds" / "acc1" / "bg_unit_tmp.mp4"
+        banner_file = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+
+        # Simulate cfg changing from autopilot=True (before render) to autopilot=False (after render)
+        cfg_before = {"autopilot": True, "telegram": {"autopilot": True}, "accounts": {"acc1": {"posts_per_day": 3}}}
+        cfg_after = {"autopilot": False, "telegram": {"autopilot": False}, "accounts": {"acc1": {"posts_per_day": 10}}}
+        rendered_out = PROJECT_ROOT / "data" / "rendered" / "unit_mid_render_out.mp4"
+        rendered_out.parent.mkdir(parents=True, exist_ok=True)
+        rendered_out.write_bytes(b"rendered")
+
+        vid_row = {"id": 505, "source_key": "fwd_505", "raw_path": str(raw_file), "account_name": "acc1", "caption": None}
+        sleep_calls = 0
+
+        async def stop_after_one(_secs):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            raise asyncio.CancelledError()
+
+        try:
+            with patch("main.load_config", side_effect=[cfg_before, cfg_after]), patch(
+                "main.get_videos_by_status", side_effect=[[vid_row], []]
+            ), patch("main.update_video") as mock_upd, patch(
+                "main.get_available_backgrounds", return_value=[bg_file]
+            ), patch("main.get_available_music", return_value=[]), patch(
+                "modules.config.get_volume_breakdown", return_value={"free_mb": 300}
+            ), patch("main.render_reel", return_value=rendered_out), patch(
+                "main.get_duration", return_value=18.0
+            ), patch("main.review_video", return_value={"passed": True, "status": "QA_PASSED", "caption": "Auto"}), patch(
+                "main.is_bot_configured", return_value=True
+            ), patch("main.get_bot", return_value=MagicMock()), patch(
+                "main.get_video_by_id", return_value={**vid_row, "status": "NEEDS_REVIEW"}
+            ), patch("main.send_video_for_review", return_value=asyncio.sleep(0)) as mock_send_review, patch(
+                "pathlib.Path.exists", return_value=True
+            ), patch("main.asyncio.sleep", side_effect=stop_after_one):
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(render_worker_loop())
+
+            # Must have routed to NEEDS_REVIEW and called send_video_for_review (not APPROVED!)
+            statuses = [c[1].get("status") for c in mock_upd.call_args_list if "status" in c[1]]
+            self.assertIn("NEEDS_REVIEW", statuses)
+            self.assertNotIn("APPROVED", statuses)
+            mock_send_review.assert_called_once()
+        finally:
+            raw_file.unlink(missing_ok=True)
+            rendered_out.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

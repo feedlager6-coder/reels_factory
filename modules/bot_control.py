@@ -38,6 +38,7 @@ from modules.database import (
     DB_WRITE_LOCK,
     add_video,
     clear_history,
+    demote_approved_to_review,
     exists_source_key,
     get_account_state,
     get_channel_cursor,
@@ -45,6 +46,7 @@ from modules.database import (
     get_daily_scheduled_count,
     get_db_connection,
     get_video_by_id,
+    get_video_by_source_key,
     get_videos_by_status,
     init_account,
     init_db,
@@ -66,6 +68,7 @@ RAW_DIR = PROJECT_ROOT / "data" / "raw"
 # User interaction state buffers
 user_waiting_caption: Dict[int, int] = {}       # user_id -> video_id (editing specific Reel caption)
 user_waiting_base_caption: Dict[int, str] = {}  # user_id -> account_name (editing default caption)
+_PENDING_REFORWARD: Dict[int, Dict[str, Any]] = {}  # old_video_id -> {file_id, is_video_note, duration, caption}
 
 _bot_instance: Optional[Bot] = None
 
@@ -322,9 +325,13 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         approved_rows = conn.execute(
             "SELECT id, account_name, scheduled_at, caption, duration FROM videos WHERE status = 'APPROVED' ORDER BY scheduled_at ASC LIMIT 5"
         ).fetchall()
+        active_render_rows = conn.execute(
+            "SELECT id, account_name, status FROM videos WHERE status IN ('NEW', 'PROCESSING') ORDER BY id ASC LIMIT 5"
+        ).fetchall()
 
     needs_review_count = counts.get("NEEDS_REVIEW", 0)
     approved_count = counts.get("APPROVED", 0)
+    processing_count = counts.get("PROCESSING", 0)
 
     msg = (
         f"📊 <b>Статус Reels Factory</b>\n"
@@ -333,12 +340,19 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         f"Выложено сегодня: <b>{total_posted_today} из {total_target_today}</b> роликов\n\n"
         f"<b>Очередь видео:</b>\n"
         f"• Новых (NEW): <code>{counts.get('NEW', 0)}</code>\n"
+        f"• Рендерятся сейчас (PROCESSING): <b>{processing_count}</b>\n"
         f"• На проверке (NEEDS_REVIEW): <b>{needs_review_count}</b>\n"
         f"• В очереди (APPROVED): <b>{approved_count}</b>\n"
         f"• Опубликовано (POSTED): <code>{counts.get('POSTED', 0)}</code>\n"
         f"• Отклонено: <code>{counts.get('REJECTED', 0)}</code>\n"
         f"• Ошибки: <code>{counts.get('FAILED', 0)}</code>\n\n"
     )
+    if active_render_rows:
+        msg += "⏳ <b>Сейчас в рендере / ожидают рендера:</b>\n"
+        for rr in active_render_rows:
+            st_lbl = "рендерится..." if rr["status"] == "PROCESSING" else "в очереди на рендер"
+            msg += f"• <b>#{rr['id']}</b> [<code>{html.escape(rr['account_name'] or 'acc1')}</code>] — <i>{st_lbl}</i>\n"
+        msg += "\n"
     if autopilot and not collect_enabled:
         msg += "⚠️ <i>Автопилот включён, но автосбор из каналов выключен — новые кружки сами не загружаются!</i>\n\n"
 
@@ -478,13 +492,29 @@ async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
             ).fetchall()
 
         if not rows:
+            with get_db_connection() as conn:
+                pending_render = conn.execute(
+                    "SELECT id, status FROM videos WHERE status IN ('NEW', 'PROCESSING') ORDER BY id ASC LIMIT 5"
+                ).fetchall()
+                rev_cnt = conn.execute(
+                    "SELECT COUNT(*) as cnt FROM videos WHERE status = 'NEEDS_REVIEW'"
+                ).fetchone()["cnt"]
+            extra_lines = ""
+            if pending_render:
+                ids_str = ", ".join(f"#{r['id']}" for r in pending_render)
+                extra_lines += f"\n⏳ Сейчас рендерятся: <b>{ids_str}</b> (результат придёт через ~30–60 сек)."
+            if rev_cnt > 0:
+                extra_lines += f"\n📋 Ожидают вашей проверки: <b>{rev_cnt} шт.</b> (раздел «🎬 На проверке»)."
             text = (
-                "🎉 <b>Очередь публикаций пуста!</b>\n\n"
-                "Нет роликов, ожидающих выхода. Одобрите ролики из раздела «📋 На проверке» или перешлите кружок в чат."
+                "🎉 <b>Очередь публикаций (APPROVED) пуста!</b>\n\n"
+                "Нет роликов, запланированных к автоматическому выходу."
+                f"{extra_lines or ' Одобрите ролики из раздела «📋 На проверке» или перешлите кружок в чат.'}"
             )
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status")]]
-            )
+            btns = []
+            if rev_cnt > 0:
+                btns.append([InlineKeyboardButton(text=f"📋 На проверке ({rev_cnt})", callback_data="view_reviews")])
+            btns.append([InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status")])
+            kb = InlineKeyboardMarkup(inline_keyboard=btns)
             if isinstance(target, types.CallbackQuery):
                 await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
                 await target.answer()
@@ -690,8 +720,9 @@ async def show_autopilot_menu(target: types.Message | types.CallbackQuery):
     val = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
     text = (
         f"⚡ <b>Режим автопилота:</b> <code>{'ВКЛЮЧЁН ⚡' if val else 'ВЫКЛЮЧЕН (Ручная модерация) 🛡️'}</code>\n\n"
-        f"• <b>ВКЛЮЧЁН:</b> ролики после рендера сразу планируются на публикацию без ожидания проверки.\n"
-        f"• <b>ВЫКЛЮЧЕН:</b> каждый ролик присылается вам в Telegram для подтверждения.\n"
+        f"• <b>ВКЛЮЧЁН:</b> ролики после рендера сразу планируются в график (<code>APPROVED</code>), а для пересланных вами вручную приходит карточка с кнопками.\n"
+        f"• <b>ВЫКЛЮЧЕН:</b> новые и ещё рендерящиеся ролики приходят вам на проверку в Telegram.\n"
+        f"• <i>Уже запланированная очередь при выключении продолжает выходить по расписанию (при желании её можно перенести на проверку в 1 клик).</i>\n"
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -762,6 +793,56 @@ async def cmd_settings(target: types.Message | types.CallbackQuery):
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
+def _build_autopilot_toggle_feedback(enabled: bool, cfg: Dict[str, Any]) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    """Builds transparent explanation + queue transition buttons after toggling autopilot."""
+    with get_db_connection() as conn:
+        rows = conn.execute("SELECT status, count(*) as cnt FROM videos GROUP BY status").fetchall()
+        counts = {r["status"]: r["cnt"] for r in rows}
+
+    proc_cnt = counts.get("NEW", 0) + counts.get("PROCESSING", 0)
+    review_cnt = counts.get("NEEDS_REVIEW", 0)
+    approved_cnt = counts.get("APPROVED", 0)
+    collect_enabled = bool(cfg.get("telegram", {}).get("channel_collection_enabled", False))
+    channels = get_telegram_channels(cfg)
+    buttons: List[List[InlineKeyboardButton]] = []
+
+    if enabled:
+        ch_hint = (
+            f"Автосбор каналов (<code>{len(channels)} шт.</code>) активирован — ищу и загружаю новые кружки."
+            if channels
+            else "Добавьте каналы командой <code>/add_channel &lt;имя&gt;</code>, чтобы они собирались сами."
+        )
+        text = (
+            f"⚡ <b>Автопилот ВКЛЮЧЁН!</b>\n\n"
+            f"• Все новые и рендерящиеся сейчас ролики (<code>{proc_cnt} шт.</code>) после рендера сразу встанут в график публикации.\n"
+            f"• {ch_hint}\n"
+        )
+        if review_cnt > 0:
+            text += f"\n📋 На ручной проверке сейчас лежат <b>{review_cnt} шт.</b> — можете отправить их в очередь одной кнопкой:"
+            buttons.append([InlineKeyboardButton(text=f"✅ Одобрить все ожидающие ({review_cnt})", callback_data="approve_all_pending")])
+    else:
+        col_line = "✅ ВКЛ (собранные ролики будут ждать вашей проверки)" if collect_enabled else "⏸️ ВЫКЛ"
+        text = (
+            f"🛡️ <b>Автопилот ВЫКЛЮЧЕН! Включена ручная проверка.</b>\n\n"
+            f"• <b>Новые и рендерящиеся сейчас ({proc_cnt} шт.):</b> после рендера придут сюда в Telegram (с видеофайлом и кнопками) и <b>не</b> выйдут без вашего одобрения.\n"
+            f"• <b>Уже в очереди ({approved_cnt} шт.):</b> остаются в графике и продолжат выходить по расписанию, если не перенести их на проверку.\n"
+            f"• <b>Автосбор из каналов:</b> {col_line}."
+        )
+        if approved_cnt > 0:
+            buttons.append([
+                InlineKeyboardButton(
+                    text=f"📋 Перенести всю очередь ({approved_cnt}) на проверку",
+                    callback_data="demote_approved_to_review",
+                )
+            ])
+            buttons.append([InlineKeyboardButton(text="📅 Посмотреть очередь", callback_data="view_approved_queue")])
+        if collect_enabled:
+            buttons.append([InlineKeyboardButton(text="⏸️ Отключить автосбор каналов", callback_data="toggle_channel_collect")])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+    return text, kb
+
+
 def _apply_autopilot_toggle(enabled: bool) -> Dict[str, Any]:
     """Updates autopilot flags in config, enables channel auto-collection when activated, and triggers immediate fetch."""
     cfg = load_config()
@@ -799,6 +880,8 @@ async def cb_toggle_autopilot_quick(callback: types.CallbackQuery):
             await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
         except Exception:
             await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        fb_text, fb_kb = _build_autopilot_toggle_feedback(new_val, cfg)
+        await callback.message.answer(fb_text, reply_markup=fb_kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error toggling autopilot quick: {e}", exc_info=True)
         await callback.answer(f"Ошибка: {e}")
@@ -1368,16 +1451,8 @@ async def cb_set_autopilot_on(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
     cfg = _apply_autopilot_toggle(True)
-    channels = get_telegram_channels(cfg)
-    hint = (
-        f"Автосбор из каналов (<code>{len(channels)} шт.</code>) включён, запускаю проверку..."
-        if channels
-        else "Добавьте каналы командой <code>/add_channel &lt;имя&gt;</code>, чтобы ролики собирались сами."
-    )
-    await callback.message.answer(
-        f"⚡ <b>Автопилот ВКЛЮЧЁН!</b> Ролики будут публиковаться автоматически.\n<i>{hint}</i>",
-        parse_mode="HTML",
-    )
+    fb_text, fb_kb = _build_autopilot_toggle_feedback(True, cfg)
+    await callback.message.answer(fb_text, reply_markup=fb_kb, parse_mode="HTML")
     await callback.answer("Автопилот включён")
 
 
@@ -1385,9 +1460,35 @@ async def cb_set_autopilot_on(callback: types.CallbackQuery):
 async def cb_set_autopilot_off(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
-    _apply_autopilot_toggle(False)
-    await callback.message.answer("🛡️ <b>Автопилот ВЫКЛЮЧЕН!</b> Включена ручная проверка роликов админом.", parse_mode="HTML")
+    cfg = _apply_autopilot_toggle(False)
+    fb_text, fb_kb = _build_autopilot_toggle_feedback(False, cfg)
+    await callback.message.answer(fb_text, reply_markup=fb_kb, parse_mode="HTML")
     await callback.answer("Автопилот выключен")
+
+
+@dp.callback_query(F.data == "demote_approved_to_review")
+async def cb_demote_approved_to_review(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        cnt = demote_approved_to_review()
+        if cnt > 0:
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=f"📋 Открыть «На проверке» ({cnt})", callback_data="view_reviews")],
+                [InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status")],
+            ])
+            await callback.message.answer(
+                f"📋 <b>Перенесено на ручную проверку: {cnt} шт.</b>\n"
+                f"Автопубликация для них остановлена — теперь вы сами решите, что выложить, а что отменить.",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            await callback.answer(f"Перенесено {cnt} роликов")
+        else:
+            await callback.answer("В очереди APPROVED сейчас нет роликов.")
+    except Exception as e:
+        logger.error(f"Error in demote_approved_to_review: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
 
 
 @dp.message(Command("autopilot"))
@@ -1400,9 +1501,9 @@ async def cmd_autopilot(message: types.Message):
         return
 
     val = parts[1].lower() == "on"
-    _apply_autopilot_toggle(val)
-    status_str = "ВКЛЮЧЁН ⚡ (+ автосбор каналов)" if val else "ВЫКЛЮЧЕН 🛡️"
-    await message.answer(f"⚡ Режим автопилота: <code>{status_str}</code>", parse_mode="HTML")
+    cfg = _apply_autopilot_toggle(val)
+    fb_text, fb_kb = _build_autopilot_toggle_feedback(val, cfg)
+    await message.answer(fb_text, reply_markup=fb_kb, parse_mode="HTML")
 
 
 # --- Handlers: Pause / Resume ---
@@ -1616,34 +1717,112 @@ async def cmd_backfill(message: types.Message):
 
 # --- Handlers: Forwarded Videos & Circles ---
 
-@dp.message(F.video_note)
-async def handle_forwarded_circle(message: types.Message):
-    """Handles forwarded or sent Telegram round video notes (video_note)."""
-    if not is_admin(message.from_user.id):
+def _cache_pending_reforward(vid_id: int, file_id: str, is_video_note: bool, duration: int, caption: Optional[str]) -> None:
+    if len(_PENDING_REFORWARD) >= 50:
+        _PENDING_REFORWARD.pop(next(iter(_PENDING_REFORWARD)))
+    _PENDING_REFORWARD[vid_id] = {
+        "file_id": file_id,
+        "is_video_note": is_video_note,
+        "duration": duration,
+        "caption": caption,
+    }
+
+
+def _existing_forward_actions_kb(vid: Dict[str, Any], allow_repost: bool = False) -> InlineKeyboardMarkup:
+    vid_id = vid["id"]
+    st = vid.get("status")
+    rows: List[List[InlineKeyboardButton]] = []
+    if st in ("NEEDS_REVIEW", "APPROVED"):
+        row1 = [InlineKeyboardButton(text="📤 Получить готовый файл", callback_data=f"sendfile_{vid_id}")]
+        row1.append(InlineKeyboardButton(text="🚀 Выложить сразу", callback_data=f"pubnow_{vid_id}"))
+        rows.append(row1)
+        row2 = []
+        if st == "NEEDS_REVIEW":
+            row2.append(InlineKeyboardButton(text="✅ В очередь", callback_data=f"approve_{vid_id}"))
+        elif st == "APPROVED":
+            row2.append(InlineKeyboardButton(text="📋 Взять на проверку", callback_data=f"to_review_{vid_id}"))
+        row2.append(InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"))
+        rows.append(row2)
+    elif st in ("NEW", "PROCESSING"):
+        rows.append([InlineKeyboardButton(text="📊 Обновить статус", callback_data="refresh_status")])
+    elif allow_repost and st == "POSTED":
+        rows.append([InlineKeyboardButton(text=f"🔁 Отрендерить и отправить ещё раз (#{vid_id})", callback_data=f"repost_fwd_{vid_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status")]])
+
+
+async def _handle_forwarded_media(message: types.Message, media_obj: Any, is_video_note: bool) -> None:
+    """Shared handler for forwarded Telegram round circles (video_note) and short clips (video)."""
+    if not message.from_user or not is_admin(message.from_user.id) or not media_obj:
         return
 
-    vn = message.video_note
-    if not vn:
-        return
-
-    dur = vn.duration
+    dur = int(getattr(media_obj, "duration", 0) or 0)
     if dur < 4 or dur > 60:
         await message.reply(f"⚠️ Длительность {dur}с вне лимита (4–60с).")
         return
 
-    source_key = f"fwd_{vn.file_unique_id}"
-    if exists_source_key(source_key):
-        await message.reply("♻️ Этот кружок уже был в базе (дубликат пропущен).")
-        return
+    base_source_key = f"fwd_{media_obj.file_unique_id}"
+    existing = get_video_by_source_key(base_source_key)
+    label_kind = "Кружок" if is_video_note else "Видео"
+    user_caption = message.caption.strip() if message.caption else None
+
+    if existing:
+        ex_id = existing["id"]
+        ex_status = existing.get("status")
+        ex_acc = existing.get("account_name") or "acc1"
+        if ex_status in ("NEW", "PROCESSING"):
+            st_ru = "ожидает рендера" if ex_status == "NEW" else "рендерится прямо сейчас"
+            await message.reply(
+                f"⏳ {label_kind} <b>#{ex_id}</b> уже в работе (<code>{st_ru}</code>, профиль <code>{html.escape(ex_acc)}</code>).\n"
+                f"Подождите ~30–60 сек, бот пришлёт результат.",
+                reply_markup=_existing_forward_actions_kb(existing),
+                parse_mode="HTML",
+            )
+            return
+        if ex_status == "NEEDS_REVIEW":
+            await message.reply(
+                f"📋 {label_kind} <b>#{ex_id}</b> уже отрендерен и ждёт вашей проверки (<code>{html.escape(ex_acc)}</code>):",
+                reply_markup=_existing_forward_actions_kb(existing),
+                parse_mode="HTML",
+            )
+            return
+        if ex_status == "APPROVED":
+            human_t = format_scheduled_time_human(existing.get("scheduled_at"))
+            await message.reply(
+                f"📅 {label_kind} <b>#{ex_id}</b> уже в очереди на выход: <b>{html.escape(human_t)}</b> (<code>{html.escape(ex_acc)}</code>).",
+                reply_markup=_existing_forward_actions_kb(existing),
+                parse_mode="HTML",
+            )
+            return
+        if ex_status == "POSTED":
+            _cache_pending_reforward(ex_id, media_obj.file_id, is_video_note, dur, user_caption)
+            await message.reply(
+                f"✅ Этот ролик уже был опубликован ранее (<b>#{ex_id}</b>, IG ID: <code>{html.escape(str(existing.get('ig_media_id') or '—'))}</code>).\n"
+                f"Нажмите кнопку ниже, чтобы отрендерить и выложить его заново:",
+                reply_markup=_existing_forward_actions_kb(existing, allow_repost=True),
+                parse_mode="HTML",
+            )
+            return
+        # If existing is FAILED / REJECTED, allow seamless re-submission under a fresh unique key
+        source_key = f"{base_source_key}_{int(datetime.datetime.now().timestamp())}"
+    else:
+        source_key = base_source_key
 
     dest = RAW_DIR / f"{source_key}.mp4"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    await message.bot.download(vn, destination=dest)
+    await message.bot.download(media_obj, destination=dest)
+
+    if not is_video_note:
+        try:
+            from modules.renderer import crop_white_borders_if_needed
+            processed = await asyncio.to_thread(crop_white_borders_if_needed, dest, temp_dir=RAW_DIR)
+            if processed != dest and processed.exists():
+                processed.replace(dest)
+        except Exception as e:
+            logger.warning(f"Error checking white borders on video: {e}")
 
     from modules.collector import pick_next_account
     cfg = load_config()
     account_name = pick_next_account(cfg)
-    user_caption = message.caption.strip() if message.caption else None
     vid_id = add_video(
         source_key=source_key,
         account_name=account_name,
@@ -1653,65 +1832,151 @@ async def handle_forwarded_circle(message: types.Message):
     )
     if not vid_id:
         dest.unlink(missing_ok=True)
-        await message.reply("♻️ Этот кружок уже был в базе (дубликат пропущен).")
+        await message.reply(f"♻️ Этот ролик уже в очереди.")
         return
+
+    autopilot = bool(cfg.get("autopilot", False) or cfg.get("telegram", {}).get("autopilot", False))
+    mode_hint = (
+        "⚡ Режим <b>Автопилот</b>: после рендера встанет в график и придёт уведомление с видео/кнопками."
+        if autopilot
+        else "🛡️ Режим <b>Ручной проверки</b>: после рендера готовое видео придёт сюда в чат."
+    )
     await message.reply(
-        f"📥 Кружок <b>#{vid_id}</b> принят для <code>{html.escape(account_name)}</code> ({dur}с) — отправлен в рендер.",
+        f"📥 {label_kind} <b>#{vid_id}</b> принят для <code>{html.escape(account_name)}</code> ({dur}с) — отправлен в рендер.\n{mode_hint}",
         parse_mode="HTML",
     )
+
+
+@dp.message(F.video_note)
+async def handle_forwarded_circle(message: types.Message):
+    """Handles forwarded or sent Telegram round video notes (video_note)."""
+    await _handle_forwarded_media(message, message.video_note, is_video_note=True)
 
 
 @dp.message(F.video)
 async def handle_forwarded_video(message: types.Message):
     """Handles forwarded short videos (e.g. cropped square clips)."""
-    if not is_admin(message.from_user.id):
+    await _handle_forwarded_media(message, message.video, is_video_note=False)
+
+
+@dp.callback_query(F.data.startswith("repost_fwd_"))
+async def cb_repost_forwarded(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
         return
-
-    v = message.video
-    if not v:
-        return
-
-    dur = v.duration
-    if dur < 4 or dur > 60:
-        await message.reply(f"⚠️ Длительность {dur}с вне лимита (4–60с).")
-        return
-
-    source_key = f"fwd_{v.file_unique_id}"
-    if exists_source_key(source_key):
-        await message.reply("♻️ Это видео уже было в базе (дубликат пропущен).")
-        return
-
-    dest = RAW_DIR / f"{source_key}.mp4"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    await message.bot.download(v, destination=dest)
-
     try:
-        from modules.renderer import crop_white_borders_if_needed
-        processed = await asyncio.to_thread(crop_white_borders_if_needed, dest, temp_dir=RAW_DIR)
-        if processed != dest and processed.exists():
-            processed.replace(dest)
-    except Exception as e:
-        logger.warning(f"Error checking white borders on video: {e}")
+        old_id = int(callback.data.split("_")[2])
+        meta = _PENDING_REFORWARD.get(old_id)
+        if not meta:
+            await callback.answer("Срок кнопки истёк — просто перешлите видео заново.", show_alert=True)
+            return
 
-    from modules.collector import pick_next_account
-    cfg = load_config()
-    account_name = pick_next_account(cfg)
-    user_caption = message.caption.strip() if message.caption else None
-    vid_id = add_video(
-        source_key=source_key,
-        account_name=account_name,
-        raw_path=str(dest),
-        caption=user_caption,
-        duration=float(dur),
-    )
-    if not vid_id:
-        dest.unlink(missing_ok=True)
-        await message.reply("♻️ Это видео уже было в базе (дубликат пропущен).")
+        source_key = f"fwd_repost_{old_id}_{int(datetime.datetime.now().timestamp())}"
+        dest = RAW_DIR / f"{source_key}.mp4"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        await callback.bot.download(meta["file_id"], destination=dest)
+
+        if not meta["is_video_note"]:
+            try:
+                from modules.renderer import crop_white_borders_if_needed
+                processed = await asyncio.to_thread(crop_white_borders_if_needed, dest, temp_dir=RAW_DIR)
+                if processed != dest and processed.exists():
+                    processed.replace(dest)
+            except Exception:
+                pass
+
+        from modules.collector import pick_next_account
+        cfg = load_config()
+        account_name = pick_next_account(cfg)
+        vid_id = add_video(
+            source_key=source_key,
+            account_name=account_name,
+            raw_path=str(dest),
+            caption=meta.get("caption"),
+            duration=float(meta.get("duration") or 0),
+        )
+        if not vid_id:
+            dest.unlink(missing_ok=True)
+            await callback.answer("Не удалось добавить видео в очередь.")
+            return
+        await callback.message.answer(
+            f"📥 Повторный рендер <b>#{vid_id}</b> принят для <code>{html.escape(account_name)}</code>!",
+            parse_mode="HTML",
+        )
+        await callback.answer("Отправлено в рендер!")
+    except Exception as e:
+        logger.error(f"Error in cb_repost_forwarded: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data.startswith("sendfile_"))
+async def cb_send_rendered_file(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
         return
-    await message.reply(
-        f"📥 Видео <b>#{vid_id}</b> принято для <code>{html.escape(account_name)}</code> ({dur}с) — отправлен в рендер.",
-        parse_mode="HTML",
-    )
+    try:
+        vid_id = int(callback.data.split("_")[1])
+        vid = get_video_by_id(vid_id)
+        if not vid:
+            await callback.answer("Ролик не найден.", show_alert=True)
+            return
+        st = vid.get("status")
+        if st in ("NEW", "PROCESSING"):
+            await callback.answer("⏳ Ролик ещё рендерится, подождите 20–40 секунд.", show_alert=True)
+            return
+        rendered_path = resolve_project_path(vid.get("rendered_path"))
+        if not rendered_path or not rendered_path.exists():
+            await callback.answer("⚠️ Готовый файл не найден на диске (возможно, уже опубликован или удалён).", show_alert=True)
+            return
+
+        await callback.answer("📤 Отправляю готовый файл...")
+        acc = vid.get("account_name") or "acc1"
+        cap = (vid.get("caption") or "")[:600]
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🚀 Выложить в Instagram сейчас", callback_data=f"pubnow_{vid_id}"),
+                InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
+            ]
+        ])
+        await callback.bot.send_video(
+            chat_id=callback.from_user.id,
+            video=FSInputFile(str(rendered_path)),
+            caption=(
+                f"🎬 <b>Готовый ролик #{vid_id}</b> [<code>{html.escape(acc)}</code>]\n"
+                f"Статус: <code>{html.escape(str(st))}</code>\n"
+                f"Подпись: {html.escape(cap)}"
+            ),
+            reply_markup=kb,
+            parse_mode="HTML",
+            width=1080,
+            height=1920,
+            supports_streaming=True,
+        )
+    except Exception as e:
+        logger.error(f"Error in cb_send_rendered_file: {e}", exc_info=True)
+        await callback.answer(f"Ошибка отправки видео: {e}")
+
+
+@dp.callback_query(F.data.startswith("to_review_"))
+async def cb_move_to_review(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        vid_id = int(callback.data.split("_")[2])
+        vid = get_video_by_id(vid_id)
+        if not vid:
+            await callback.answer("Ролик не найден.", show_alert=True)
+            return
+        if vid.get("status") in ("PUBLISHING", "POSTED"):
+            await callback.answer("Ролик уже публикуется или опубликован!", show_alert=True)
+            return
+
+        update_video(vid_id, status="NEEDS_REVIEW", clear_scheduled_at=True)
+        updated = get_video_by_id(vid_id)
+        await callback.answer("Перенесено на ручную проверку!")
+        if updated:
+            await send_video_for_review(callback.bot, updated)
+    except Exception as e:
+        logger.error(f"Error in cb_move_to_review: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
 
 
 _TG_AUDIO_DIRECT_EXTS = (".mp3", ".wav", ".m4a", ".aac")
@@ -2150,6 +2415,42 @@ async def handle_user_text(message: types.Message):
 
 
 # --- Core Function: Send Video For Review ---
+
+async def send_autopilot_forward_notice(bot: Bot, video_record: dict):
+    """Notifies admin when a manually forwarded video finishes rendering under Autopilot."""
+    admin_id = int(os.getenv("ADMIN_CHAT_ID", "0"))
+    if not admin_id or not video_record:
+        return
+    vid_id = video_record["id"]
+    acc = video_record.get("account_name") or "acc1"
+    human_t = format_scheduled_time_human(video_record.get("scheduled_at"))
+    caption = (video_record.get("caption") or "")[:300]
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🚀 Выложить сразу", callback_data=f"pubnow_{vid_id}"),
+            InlineKeyboardButton(text="📤 Получить видео-файл", callback_data=f"sendfile_{vid_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="📋 Взять на проверку", callback_data=f"to_review_{vid_id}"),
+            InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
+        ],
+    ])
+    try:
+        await bot.send_message(
+            chat_id=admin_id,
+            text=(
+                f"⚡ <b>Ролик #{vid_id} отрендерен и поставлен в очередь!</b>\n"
+                f"Профиль: <code>{html.escape(str(acc))}</code>\n"
+                f"⏰ <b>Выйдет:</b> <code>{html.escape(human_t)}</code>\n"
+                f"Подпись: <i>{html.escape(caption)}</i>"
+            ),
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.warning(f"Failed sending autopilot forward notice for #{vid_id}: {e}")
+
 
 async def send_video_for_review(bot: Bot, video_record: dict):
     """Sends rendered video note to admin with action buttons and Instagram Reels metadata."""

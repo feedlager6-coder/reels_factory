@@ -13,7 +13,7 @@ import uvicorn
 PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from modules.bot_control import get_bot, is_bot_configured, send_video_for_review, start_bot_polling
+from modules.bot_control import get_bot, is_bot_configured, send_autopilot_forward_notice, send_video_for_review, start_bot_polling
 from modules.collector import collect_from_all_channels, scan_input_local
 from modules.config import (
     cleanup_volume_storage,
@@ -206,7 +206,11 @@ async def render_worker_loop():
             qa = await asyncio.to_thread(review_video, rendered_file)
             logger.info(f"🔍 Video #{vid_id} QA result: {qa.get('status')} ({qa.get('reason')})")
 
+            # Reload config AFTER FFmpeg/QA so mid-render changes (autopilot off, posts_per_day) apply immediately
+            cfg = load_config()
+            acc_cfg = cfg.get("accounts", {}).get(acc_name, {})
             autopilot = bool(cfg.get("autopilot", False) or cfg.get("telegram", {}).get("autopilot", False))
+            is_manual_forward = str(vid.get("source_key") or "").startswith("fwd_")
 
             if qa.get("passed"):
                 # Clean up source raw file immediately after QA pass to protect 500 MB Volume
@@ -236,6 +240,12 @@ async def render_worker_loop():
                         qa_score=10.0,
                     )
                     logger.info(f"⚡ [Autopilot] Video #{vid_id} approved and scheduled for {scheduled_at}")
+                    if is_manual_forward and is_bot_configured():
+                        bot = get_bot()
+                        if bot:
+                            updated_rec = get_video_by_id(vid_id)
+                            if updated_rec:
+                                asyncio.create_task(send_autopilot_forward_notice(bot, updated_rec))
                 else:
                     update_video(
                         vid_id,
@@ -274,20 +284,39 @@ async def render_worker_loop():
                         updated_rec = get_video_by_id(vid_id)
                         asyncio.create_task(send_video_for_review(bot, updated_rec))
             else:
+                fail_reason = qa.get("reason") or "QA failed"
                 update_video(
                     vid_id,
                     status="FAILED",
                     duration=dur,
                     qa_score=2.0,
-                    error_msg=qa.get("reason"),
+                    error_msg=fail_reason,
                 )
-                logger.warning(f"❌ Video #{vid_id} failed QA: {qa.get('reason')}")
+                logger.warning(f"❌ Video #{vid_id} failed QA: {fail_reason}")
+                if is_manual_forward:
+                    import html as _html
+                    await send_telegram_alert(
+                        f"❌ <b>Ролик #{vid_id} не прошёл проверку качества</b>\n"
+                        f"Причина: <code>{_html.escape(str(fail_reason)[:250])}</code>\n\n"
+                        f"<i>Вы можете переслать другой ролик или повторить отправку этого.</i>"
+                    )
 
         except Exception as e:
             logger.error(f"💥 Error in render worker: {e}", exc_info=True)
             if vid_id is not None:
                 try:
                     update_video(vid_id, status="FAILED", error_msg=str(e)[:500])
+                except Exception:
+                    pass
+                try:
+                    failed_rec = get_video_by_id(vid_id)
+                    if failed_rec and str(failed_rec.get("source_key") or "").startswith("fwd_"):
+                        import html as _html
+                        await send_telegram_alert(
+                            f"❌ <b>Ошибка рендера ролика #{vid_id}</b>\n"
+                            f"<code>{_html.escape(str(e)[:250])}</code>\n\n"
+                            f"<i>Вы можете переслать кружок повторно.</i>"
+                        )
                 except Exception:
                     pass
             await asyncio.sleep(5)

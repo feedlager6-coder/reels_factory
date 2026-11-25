@@ -848,10 +848,14 @@ async def api_set_autopilot(data: Dict[str, Any]):
         except Exception:
             pass
     logger.info(f"Autopilot toggled to {val} (channel_collection_enabled={tg_cfg.get('channel_collection_enabled')})")
+    from modules.database import get_stats
+    st = get_stats()
     return {
         "status": "ok",
         "autopilot": val,
         "channel_collection_enabled": bool(tg_cfg.get("channel_collection_enabled", False)),
+        "approved_queue_count": st.get("APPROVED", 0),
+        "processing_count": st.get("NEW", 0) + st.get("PROCESSING", 0),
     }
 
 
@@ -5859,7 +5863,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               if (colEl) colEl.checked = data.channel_collection_enabled;
             }
           }
-          showToast(`Автопилот ${enabled ? 'ВКЛЮЧЁН ⚡ (идёт сбор кружков)' : 'ОТКЛЮЧЁН 🛡️'}`);
+          if (enabled) {
+            showToast("Автопилот ВКЛЮЧЁН ⚡ (идёт сбор кружков)");
+          } else {
+            const q = Number(data.approved_queue_count || 0);
+            const p = Number(data.processing_count || 0);
+            showToast(`Автопилот ОТКЛЮЧЁН 🛡️ (в графике: ${q}, в рендере: ${p} — новые пойдут на проверку)`);
+          }
         } else {
           showToast(`Ошибка: ${(data && data.detail) || res.status}`);
         }
