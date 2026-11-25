@@ -1270,6 +1270,118 @@ class TestAuditFixes(unittest.TestCase):
             raw_file.unlink(missing_ok=True)
             rendered_out.unlink(missing_ok=True)
 
+    def test_collector_round_robin_takes_turns_across_channels(self):
+        import modules.collector as col
+
+        cfg = {
+            "telegram": {"channels": ["ch_a", "ch_b"], "max_queue_buffer": 4, "min_duration": 6, "max_duration": 58},
+            "accounts": {"acc1": {"posts_per_day": 3}},
+        }
+        col._channel_rr_index = 0
+        calls = []
+
+        def fake_collect(ch, _cfg, max_needed):
+            calls.append((ch, max_needed))
+            return 1
+
+        with patch.object(col, "init_db"), patch.object(col, "load_config", return_value=cfg), patch(
+            "modules.config.get_volume_breakdown", return_value={"used_mb": 50, "free_mb": 450}
+        ), patch.object(col, "count_active_queue", return_value=0), patch.object(
+            col, "collect_from_channel", side_effect=fake_collect
+        ):
+            total = col.collect_from_all_channels()
+
+        self.assertEqual(total, 4)
+        self.assertEqual(calls, [("ch_a", 1), ("ch_b", 1), ("ch_a", 1), ("ch_b", 1)])
+
+        # Next tick rotates starting channel to ch_b
+        calls.clear()
+        with patch.object(col, "init_db"), patch.object(col, "load_config", return_value=cfg), patch(
+            "modules.config.get_volume_breakdown", return_value={"used_mb": 50, "free_mb": 450}
+        ), patch.object(col, "count_active_queue", return_value=2), patch.object(
+            col, "collect_from_channel", side_effect=fake_collect
+        ):
+            total2 = col.collect_from_all_channels()
+
+        self.assertEqual(total2, 2)
+        self.assertEqual(calls, [("ch_b", 1), ("ch_a", 1)])
+
+    def test_collector_private_channel_probe_and_telethon_fallback(self):
+        import modules.collector as col
+
+        self.assertEqual(col.normalize_channel("@krugodon"), "krugodon")
+        self.assertEqual(col.normalize_channel("https://t.me/s/krugodon/123"), "krugodon")
+        self.assertEqual(col.normalize_channel("https://t.me/+InviteHash99"), "+InviteHash99")
+        self.assertEqual(col.normalize_channel("https://t.me/joinchat/OldHash"), "+OldHash")
+
+        with patch.dict(os.environ, {"TELEGRAM_API_ID": "", "TELEGRAM_API_HASH": "", "TG_SESSION_STRING": ""}):
+            res = col.probe_channel_access("https://t.me/+InviteHash99")
+            self.assertFalse(res["accessible"])
+            self.assertTrue(res["is_private"])
+            self.assertEqual(col.collect_from_channel("+InviteHash99", {}, max_needed=2), 0)
+
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_API_ID": "123456", "TELEGRAM_API_HASH": "hash_abc", "TG_SESSION_STRING": "sess_xyz"},
+        ), patch.object(col, "get_channel_cursor", return_value={"newest_id": 0, "oldest_id": 0}), patch.object(
+            col, "_collect_via_telethon", return_value=2
+        ) as mock_tl:
+            got = col.collect_from_channel("+InviteHash99", {}, max_needed=2)
+            self.assertEqual(got, 2)
+            mock_tl.assert_called_once()
+
+    def test_channels_view_add_button_and_needs_review_video_buttons(self):
+        import asyncio
+        import gc
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from modules.bot_control import get_channels_view, handle_user_text, show_needs_review_list, user_waiting_channel
+        from modules.database import add_video, get_db_connection as real_conn, init_db, update_video
+
+        cfg = {"telegram": {"channels": ["krugodon"], "channel_collection_enabled": True}}
+        _, ch_kb = get_channels_view(cfg)
+        ch_cbs = [b.callback_data for r in ch_kb.inline_keyboard for b in r]
+        self.assertIn("add_channel_prompt", ch_cbs)
+
+        # Interactive channel add rejects private without Telethon, accepts valid public
+        uid = 999888
+        user_waiting_channel[uid] = True
+        status_msg = SimpleNamespace(edit_text=AsyncMock())
+        msg = SimpleNamespace(from_user=SimpleNamespace(id=uid), text="https://t.me/new_public_ch", reply=AsyncMock(return_value=status_msg))
+        with patch("modules.bot_control.is_admin", return_value=True), patch(
+            "modules.collector.probe_channel_access", return_value={"channel": "new_public_ch", "accessible": True, "is_private": False}
+        ), patch("modules.bot_control.add_telegram_channel", return_value=True) as mock_add_ch, patch(
+            "modules.bot_control.load_config", return_value={"telegram": {"channels": ["krugodon", "new_public_ch"], "channel_collection_enabled": False}}
+        ):
+            asyncio.run(handle_user_text(msg))
+        mock_add_ch.assert_called_once_with("new_public_ch")
+        self.assertIn("добавлен", status_msg.edit_text.call_args[0][0])
+
+        # show_needs_review_list includes send_all_pending_videos and sendfile_{id}
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        temp_db = Path(tf.name)
+        try:
+            init_db(temp_db)
+            vid_id = add_video(source_key="nr_test_1", raw_path="r.mp4", account_name="acc1", status="NEEDS_REVIEW", db_path=temp_db)
+            update_video(vid_id, caption="Test rev", db_path=temp_db)
+            target_msg = SimpleNamespace(answer=AsyncMock())
+            with patch("modules.bot_control.get_db_connection", side_effect=lambda *a, **kw: real_conn(temp_db)):
+                asyncio.run(show_needs_review_list(target_msg))
+            kb = target_msg.answer.call_args[1]["reply_markup"]
+            cbs = [b.callback_data for r in kb.inline_keyboard for b in r]
+            self.assertIn("send_all_pending_videos", cbs)
+            self.assertIn(f"sendfile_{vid_id}", cbs)
+            self.assertIn(f"approve_{vid_id}", cbs)
+        finally:
+            user_waiting_channel.pop(uid, None)
+            gc.collect()
+            try:
+                temp_db.unlink(missing_ok=True)
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

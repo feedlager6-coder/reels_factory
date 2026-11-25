@@ -68,6 +68,7 @@ RAW_DIR = PROJECT_ROOT / "data" / "raw"
 # User interaction state buffers
 user_waiting_caption: Dict[int, int] = {}       # user_id -> video_id (editing specific Reel caption)
 user_waiting_base_caption: Dict[int, str] = {}  # user_id -> account_name (editing default caption)
+user_waiting_channel: Dict[int, bool] = {}      # user_id -> True (awaiting channel username/link)
 _PENDING_REFORWARD: Dict[int, Dict[str, Any]] = {}  # old_video_id -> {file_id, is_video_note, duration, caption}
 
 _bot_instance: Optional[Bot] = None
@@ -100,12 +101,29 @@ def get_bot() -> Optional[Bot]:
 async def close_bot():
     """Safely closes the bot aiohttp session."""
     global _bot_instance
-    if _bot_instance is not None:
+    bot_to_close = _bot_instance
+    _bot_instance = None
+    if bot_to_close is not None:
         try:
-            await _bot_instance.session.close()
+            await bot_to_close.session.close()
         except Exception:
             pass
-        _bot_instance = None
+
+
+def _ensure_live_bot(bot: Optional[Bot]) -> Optional[Bot]:
+    """Returns a non-closed Bot instance (recreating singleton if polling closed its session)."""
+    if bot is None:
+        return get_bot()
+    try:
+        sess = getattr(bot, "session", None)
+        if sess is not None and getattr(sess, "closed", False) is True:
+            global _bot_instance
+            if _bot_instance is bot:
+                _bot_instance = None
+            return get_bot()
+    except Exception:
+        pass
+    return bot
 
 
 def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
@@ -264,16 +282,20 @@ def get_channels_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
     """Generates text and inline keyboard for Telegram channels."""
     if cfg is None:
         cfg = load_config()
+    from modules.collector import is_telethon_configured
     channels = get_telegram_channels(cfg)
     collect_enabled = bool(cfg.get("telegram", {}).get("channel_collection_enabled", False))
+    telethon_ok = is_telethon_configured()
     mode_text = "✅ Автосбор ВКЛЮЧЁН (раз в 15 мин)" if collect_enabled else "⏸️ Автосбор ОТКЛЮЧЁН (только ручная загрузка)"
+    scope_text = "🔐 Публичные + закрытые (Telethon активен)" if telethon_ok else "🔓 Только публичные (t.me/s/)"
 
     text = (
         f"📢 <b>Каналы для сбора кружков ({len(channels)}):</b>\n"
-        f"Режим: <code>{mode_text}</code>\n\n"
+        f"Режим: <code>{mode_text}</code>\n"
+        f"Доступ: <code>{scope_text}</code>\n\n"
     )
     if not channels:
-        text += "⚠️ <i>Каналы не настроены! Добавьте канал командой <code>/add_channel &lt;имя&gt;</code></i>\n"
+        text += "⚠️ <i>Каналы не настроены! Нажмите «➕ Добавить канал» ниже.</i>\n"
     else:
         for ch in channels:
             cursor = get_channel_cursor(ch)
@@ -283,12 +305,15 @@ def get_channels_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
             text += f"• <b>@{html.escape(ch)}</b> (сообщений: #{oldest}..#{newest}){exhausted}\n"
 
     text += (
-        "\n<b>Управление:</b>\n"
-        "➕ Добавить: <code>/add_channel &lt;имя&gt;</code> (например <code>/add_channel krugodon</code>)\n"
+        "\n<i>При нескольких каналах кружки берутся по очереди из каждого канала.</i>\n"
+        "<b>Управление:</b>\n"
+        "➕ Добавить: кнопка ниже или <code>/add_channel &lt;имя&gt;</code>\n"
         "➖ Удалить: <code>/del_channel &lt;имя&gt;</code>\n"
     )
 
-    buttons = []
+    buttons = [
+        [InlineKeyboardButton(text="➕ Добавить канал", callback_data="add_channel_prompt")],
+    ]
     for ch in channels:
         buttons.append([
             InlineKeyboardButton(text=f"🗑️ Удалить @{ch}", callback_data=f"delch_{ch}"),
@@ -449,7 +474,9 @@ async def show_needs_review_list(target: types.Message | types.CallbackQuery):
             return
 
         text = f"📋 <b>Ролики на проверке ({len(rows)} шт.):</b>\n\n"
-        buttons = []
+        buttons = [
+            [InlineKeyboardButton(text=f"📤 Прислать видео на проверку (до {min(len(rows), 5)} шт.)", callback_data="send_all_pending_videos")]
+        ]
         for r in rows:
             v = dict(r)
             vid_id = v["id"]
@@ -458,8 +485,9 @@ async def show_needs_review_list(target: types.Message | types.CallbackQuery):
             cap = (v.get("caption") or "—")[:40]
             text += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] ({dur})\n  <i>{html.escape(cap)}</i>\n\n"
             buttons.append([
+                InlineKeyboardButton(text=f"#{vid_id} 🎬 Видео", callback_data=f"sendfile_{vid_id}"),
                 InlineKeyboardButton(text=f"#{vid_id} ✅ В очередь", callback_data=f"approve_{vid_id}"),
-                InlineKeyboardButton(text=f"#{vid_id} ❌ Отклонить", callback_data=f"reject_{vid_id}"),
+                InlineKeyboardButton(text=f"#{vid_id} ❌", callback_data=f"reject_{vid_id}"),
             ])
 
         buttons.append([
@@ -1930,12 +1958,22 @@ async def cb_send_rendered_file(callback: types.CallbackQuery):
         await callback.answer("📤 Отправляю готовый файл...")
         acc = vid.get("account_name") or "acc1"
         cap = (vid.get("caption") or "")[:600]
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [
+        kb_rows = []
+        if st == "NEEDS_REVIEW":
+            kb_rows.append([
+                InlineKeyboardButton(text="✅ В очередь", callback_data=f"approve_{vid_id}"),
+                InlineKeyboardButton(text="🚀 Выложить в Instagram сейчас", callback_data=f"pubnow_{vid_id}"),
+            ])
+            kb_rows.append([
+                InlineKeyboardButton(text="✏️ Подпись", callback_data=f"edit_cap_{vid_id}"),
+                InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
+            ])
+        else:
+            kb_rows.append([
                 InlineKeyboardButton(text="🚀 Выложить в Instagram сейчас", callback_data=f"pubnow_{vid_id}"),
                 InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
-            ]
-        ])
+            ])
+        kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
         await callback.bot.send_video(
             chat_id=callback.from_user.id,
             video=FSInputFile(str(rendered_path)),
@@ -2340,20 +2378,140 @@ async def cmd_set_caption(message: types.Message):
     )
 
 
-# --- Handlers: Text Message Dispatcher (Caption Editing) ---
+@dp.callback_query(F.data == "add_channel_prompt")
+async def cb_add_channel_prompt(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    uid = callback.from_user.id
+    user_waiting_caption.pop(uid, None)
+    user_waiting_base_caption.pop(uid, None)
+    user_waiting_channel[uid] = True
+
+    from modules.collector import is_telethon_configured
+    extra_hint = (
+        "\n• <code>https://t.me/+...</code> (закрытый канал — Telethon активен)"
+        if is_telethon_configured()
+        else "\n<i>(Закрытые каналы без Telethon не парсятся — для них просто пересылайте кружки сюда в чат.)</i>"
+    )
+    cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_add_channel")]
+    ])
+    await callback.message.reply(
+        "➕ <b>Добавление Telegram-канала</b>\n\n"
+        "Отправьте следующим сообщением название или ссылку на канал:\n"
+        "• <code>@channelname</code>\n"
+        "• <code>https://t.me/channelname</code>"
+        f"{extra_hint}",
+        reply_markup=cancel_kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "cancel_add_channel")
+async def cb_cancel_add_channel(callback: types.CallbackQuery):
+    user_waiting_channel.pop(callback.from_user.id, None)
+    try:
+        await callback.message.edit_text("❌ Добавление канала отменено.")
+    except Exception:
+        pass
+    await callback.answer("Отменено.")
+
+
+@dp.callback_query(F.data == "send_all_pending_videos")
+async def cb_send_all_pending_videos(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        with get_db_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM videos WHERE status = 'NEEDS_REVIEW' ORDER BY id ASC LIMIT 5"
+            ).fetchall()
+        if not rows:
+            await callback.answer("На проверке нет роликов!")
+            return
+        await callback.answer(f"Отправляю {len(rows)} видео на проверку...")
+        sent = 0
+        for r in rows:
+            rec = dict(r)
+            rp = resolve_project_path(rec.get("rendered_path"))
+            if rp and rp.exists():
+                await send_video_for_review(callback.bot, rec)
+                sent += 1
+        if sent == 0:
+            await callback.message.answer(
+                "⚠️ <b>Готовые видеофайлы на диске для этих записей не найдены</b> (возможно, удалены при очистке).\n"
+                "Можете отклонить устаревшие записи кнопкой «🗑️ Отклонить все» и собрать/переслать свежие.",
+                parse_mode="HTML",
+            )
+    except Exception as e:
+        logger.error(f"Error in send_all_pending_videos: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+# --- Handlers: Text Message Dispatcher (Channel Add & Caption Editing) ---
 
 @dp.message(F.text & ~F.text.startswith("/"))
 async def handle_user_text(message: types.Message):
     """
     Handles text messages:
+    0. If user is in user_waiting_channel -> validates and adds Telegram channel
     1. If user is in user_waiting_base_caption -> saves default_caption for that account
     2. If user is in user_waiting_caption -> saves specific video caption
     3. If user replied to a review message -> saves specific video caption
     """
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
 
     user_id = message.from_user.id
+
+    # 0. Interactive adding of Telegram channel via button
+    if user_id in user_waiting_channel:
+        user_waiting_channel.pop(user_id, None)
+        raw_ch = (message.text or "").strip()
+        from modules.collector import normalize_channel, probe_channel_access
+        clean_ch = normalize_channel(raw_ch)
+        if not clean_ch or " " in clean_ch or len(clean_ch) < 3:
+            await message.reply(
+                "⚠️ Некорректное имя или ссылка канала. Пример: <code>@krugodon</code> или <code>https://t.me/krugodon</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        status_msg = await message.reply(f"🔍 Проверяю доступность канала <code>{html.escape(clean_ch)}</code>...", parse_mode="HTML")
+        probe = await asyncio.to_thread(probe_channel_access, clean_ch)
+        if not probe.get("accessible"):
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="➕ Попробовать другой канал", callback_data="add_channel_prompt")],
+                [InlineKeyboardButton(text="📢 Назад к каналам", callback_data="menu_channels")],
+            ])
+            await status_msg.edit_text(
+                f"❌ <b>Не удалось подключить <code>{html.escape(clean_ch)}</code></b>\n\n"
+                f"Причина: <i>{html.escape(str(probe.get('reason') or 'канал недоступен'))}</i>\n\n"
+                f"💡 Если это закрытый канал:\n"
+                f"• либо пересылайте кружки из него прямо сюда в чат с ботом (работает без настроек),\n"
+                f"• либо настройте <code>TELEGRAM_API_ID</code>, <code>TELEGRAM_API_HASH</code> и <code>TG_SESSION_STRING</code> для Telethon-парсинга.",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            return
+
+        added = add_telegram_channel(clean_ch)
+        cfg = load_config()
+        if cfg.get("telegram", {}).get("channel_collection_enabled"):
+            try:
+                from modules.collector import collect_from_all_channels
+                asyncio.create_task(asyncio.to_thread(collect_from_all_channels))
+            except Exception:
+                pass
+        prefix = (
+            f"✅ Канал <b>@{html.escape(clean_ch)}</b> добавлен и проверен!\n\n"
+            if added
+            else f"ℹ️ Канал <b>@{html.escape(clean_ch)}</b> уже был в списке.\n\n"
+        )
+        ch_text, ch_kb = get_channels_view(cfg)
+        await status_msg.edit_text(prefix + ch_text, reply_markup=ch_kb, parse_mode="HTML")
+        return
 
     # 1. Setting base default caption for an account
     if user_id in user_waiting_base_caption:
@@ -2419,7 +2577,8 @@ async def handle_user_text(message: types.Message):
 async def send_autopilot_forward_notice(bot: Bot, video_record: dict):
     """Notifies admin when a manually forwarded video finishes rendering under Autopilot."""
     admin_id = int(os.getenv("ADMIN_CHAT_ID", "0"))
-    if not admin_id or not video_record:
+    bot = _ensure_live_bot(bot)
+    if not admin_id or not video_record or not bot:
         return
     vid_id = video_record["id"]
     acc = video_record.get("account_name") or "acc1"
@@ -2455,7 +2614,8 @@ async def send_autopilot_forward_notice(bot: Bot, video_record: dict):
 async def send_video_for_review(bot: Bot, video_record: dict):
     """Sends rendered video note to admin with action buttons and Instagram Reels metadata."""
     admin_id = int(os.getenv("ADMIN_CHAT_ID", "0"))
-    if not admin_id:
+    bot = _ensure_live_bot(bot)
+    if not admin_id or not bot:
         return
 
     rendered_path = resolve_project_path(video_record.get("rendered_path"))

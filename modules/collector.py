@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import hashlib
 import logging
 import os
@@ -6,6 +7,7 @@ import re
 import shutil
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -43,6 +45,7 @@ HEADERS = {
 }
 
 _rr_index = 0
+_channel_rr_index = 0
 _COLLECTOR_LOCK = threading.RLock()
 
 
@@ -95,11 +98,26 @@ def pick_next_account(cfg: Optional[Dict[str, Any]] = None) -> str:
 
 
 def normalize_channel(raw: str) -> str:
-    """Cleans '@channel' or 'https://t.me/s/channel' into a bare channel username."""
+    """Cleans '@channel', 'https://t.me/s/channel', or 'https://t.me/+invite' into a canonical identifier."""
     s = raw.strip()
     s = re.sub(r"^https?://(t\.me|telegram\.me)/(s/)?", "", s)
+    if s.startswith("joinchat/"):
+        s = "+" + s.removeprefix("joinchat/")
     s = s.lstrip("@").split("/")[0].split("?")[0]
     return s.strip()
+
+
+def is_telethon_configured() -> bool:
+    """Returns True if TELEGRAM_API_ID, TELEGRAM_API_HASH, and TG_SESSION_STRING are all configured."""
+    api_id = os.getenv("TELEGRAM_API_ID", "").strip()
+    api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
+    session_str = os.getenv("TG_SESSION_STRING", "").strip()
+    return bool(api_id.isdigit() and api_hash and session_str)
+
+
+def _is_private_channel_id(ch: str) -> bool:
+    """Returns True if identifier is a private invite hash (+...) or numeric chat ID (-100...)."""
+    return bool(ch and (ch.startswith("+") or ch.lstrip("-").isdigit()))
 
 
 def parse_duration_sec(text: str) -> Optional[int]:
@@ -123,6 +141,9 @@ def fetch_channel_page(channel: str, before_id: Optional[int] = None) -> Dict[st
     round videos (video_note) with their post_id, mp4 URL and duration.
     """
     ch = normalize_channel(channel)
+    if _is_private_channel_id(ch):
+        return {"channel": ch, "items": [], "min_id": None, "max_id": None, "empty": True}
+
     url = f"https://t.me/s/{ch}"
     if before_id and before_id > 0:
         url += f"?before={before_id}"
@@ -230,13 +251,213 @@ def _try_download_and_queue(item: Dict[str, Any], channel: str, cfg: Dict[str, A
         return False
 
 
+def _run_coro_sync(coro_fn):
+    """Executes an async coroutine cleanly from sync context (safe even if caller thread has a running loop)."""
+    try:
+        asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(coro_fn())).result()
+    except RuntimeError:
+        return asyncio.run(coro_fn())
+
+
+async def _resolve_telethon_entity(client: Any, ch: str):
+    if ch.startswith("+"):
+        invite_hash = ch[1:]
+        from telethon.errors import UserAlreadyParticipantError
+        from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+        try:
+            res = await client(CheckChatInviteRequest(invite_hash))
+            if hasattr(res, "chat"):
+                return res.chat
+            res_join = await client(ImportChatInviteRequest(invite_hash))
+            if getattr(res_join, "chats", None):
+                return res_join.chats[0]
+        except UserAlreadyParticipantError:
+            res = await client(CheckChatInviteRequest(invite_hash))
+            if hasattr(res, "chat"):
+                return res.chat
+    if ch.lstrip("-").isdigit():
+        return await client.get_entity(int(ch))
+    return await client.get_entity(ch)
+
+
+def _probe_telethon_channel(ch: str) -> Dict[str, Any]:
+    async def _run():
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        api_id = int(os.getenv("TELEGRAM_API_ID", "").strip())
+        api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
+        session_str = os.getenv("TG_SESSION_STRING", "").strip()
+        client = TelegramClient(StringSession(session_str), api_id, api_hash)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                return {"accessible": False, "reason": "TG_SESSION_STRING не авторизована"}
+            entity = await _resolve_telethon_entity(client, ch)
+            title = getattr(entity, "title", None) or getattr(entity, "username", ch)
+            return {"accessible": True, "title": str(title), "reason": "Доступен через Telethon"}
+        except Exception as e:
+            return {"accessible": False, "reason": f"Telethon не смог открыть канал: {e}"}
+        finally:
+            await client.disconnect()
+
+    return _run_coro_sync(_run)
+
+
+def probe_channel_access(channel: str) -> Dict[str, Any]:
+    """Checks whether a Telegram channel can be scraped publicly via t.me/s/ or privately via Telethon."""
+    ch = normalize_channel(channel)
+    if not ch:
+        return {"channel": "", "accessible": False, "is_private": False, "reason": "Пустое имя канала"}
+
+    if not _is_private_channel_id(ch):
+        try:
+            res = fetch_channel_page(ch)
+            if not res.get("empty"):
+                return {
+                    "channel": ch,
+                    "accessible": True,
+                    "is_private": False,
+                    "items_count": len(res.get("items", [])),
+                    "reason": "Публичный канал доступен",
+                }
+        except Exception as e:
+            return {"channel": ch, "accessible": False, "is_private": False, "reason": f"Ошибка проверки t.me/s/{ch}: {e}"}
+
+    if is_telethon_configured():
+        t_res = _probe_telethon_channel(ch)
+        return {
+            "channel": ch,
+            "accessible": bool(t_res.get("accessible")),
+            "is_private": True,
+            "reason": t_res.get("reason", ""),
+        }
+
+    return {
+        "channel": ch,
+        "accessible": False,
+        "is_private": True,
+        "reason": "Закрытый канал (нет web-превью t.me/s/ и не настроена Telethon-сессия TG_SESSION_STRING)",
+    }
+
+
+def _collect_via_telethon(ch: str, cfg: Dict[str, Any], max_needed: int) -> int:
+    """Fallback collector for private channels using Telethon StringSession."""
+    if not is_telethon_configured() or max_needed <= 0:
+        return 0
+
+    tg_cfg = cfg.get("telegram", {})
+    min_dur = int(tg_cfg.get("min_duration", 6))
+    max_dur = int(tg_cfg.get("max_duration", 58))
+    max_bytes = 25 * 1024 * 1024
+    cursor = get_channel_cursor(ch)
+
+    async def _run() -> int:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        api_id = int(os.getenv("TELEGRAM_API_ID", "").strip())
+        api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
+        session_str = os.getenv("TG_SESSION_STRING", "").strip()
+        client = TelegramClient(StringSession(session_str), api_id, api_hash)
+        downloaded_count = 0
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                logger.warning("⚠️ TG_SESSION_STRING is invalid or expired; cannot read private channel.")
+                return 0
+            entity = await _resolve_telethon_entity(client, ch)
+            RAW_DIR.mkdir(parents=True, exist_ok=True)
+
+            async def _scan_batch(offset_id: int = 0) -> tuple[int, Optional[int], Optional[int], int]:
+                nonlocal downloaded_count
+                batch_min = None
+                batch_max = None
+                total_seen = 0
+                kwargs: Dict[str, Any] = {"limit": 40}
+                if offset_id > 0:
+                    kwargs["offset_id"] = offset_id
+                async for msg in client.iter_messages(entity, **kwargs):
+                    total_seen += 1
+                    msg_id = int(msg.id)
+                    batch_min = msg_id if batch_min is None else min(batch_min, msg_id)
+                    batch_max = msg_id if batch_max is None else max(batch_max, msg_id)
+                    if downloaded_count >= max_needed:
+                        continue
+                    vnote = getattr(msg, "video_note", None)
+                    if not vnote:
+                        continue
+                    dur = getattr(vnote, "duration", None)
+                    if dur is not None and (dur < min_dur or dur > max_dur):
+                        continue
+                    fsize = getattr(vnote, "size", 0) or 0
+                    if fsize and fsize > max_bytes:
+                        continue
+                    source_key = f"tg_{ch}_{msg_id}"
+                    if exists_source_key(source_key):
+                        continue
+                    dest = RAW_DIR / f"{source_key}.mp4"
+                    try:
+                        await client.download_media(msg, file=str(dest))
+                        if not dest.exists() or dest.stat().st_size == 0 or dest.stat().st_size > max_bytes:
+                            dest.unlink(missing_ok=True)
+                            continue
+                        acc = pick_next_account(cfg)
+                        vid_id = add_video(
+                            source_key=source_key,
+                            raw_path=str(dest),
+                            account_name=acc,
+                            status="NEW",
+                            duration=float(dur) if dur is not None else None,
+                        )
+                        if vid_id:
+                            downloaded_count += 1
+                            logger.info(f"📥 [Telethon] {ch} #{msg_id} ({dur}с) -> ID #{vid_id} [{acc}]")
+                        else:
+                            dest.unlink(missing_ok=True)
+                    except Exception as dl_err:
+                        dest.unlink(missing_ok=True)
+                        logger.warning(f"Не удалось скачать кружок Telethon {source_key}: {dl_err}")
+                return downloaded_count, batch_min, batch_max, total_seen
+
+            _, page_min, page_max, seen = await _scan_batch(offset_id=0)
+            if page_max:
+                update_channel_cursor(ch, newest_id=page_max)
+            if page_min and (cursor.get("oldest_id", 0) == 0 or page_min < cursor["oldest_id"]):
+                update_channel_cursor(ch, oldest_id=page_min)
+                cursor["oldest_id"] = page_min
+
+            cur_cursor = get_channel_cursor(ch)
+            history_exhausted = cur_cursor.get("history_exhausted", 0)
+            current_oldest = cur_cursor.get("oldest_id", 0)
+            steps = 0
+            while downloaded_count < max_needed and not history_exhausted and current_oldest > 1 and steps < 5:
+                steps += 1
+                _, b_min, _, b_seen = await _scan_batch(offset_id=current_oldest)
+                if b_seen == 0 or not b_min or b_min >= current_oldest:
+                    update_channel_cursor(ch, history_exhausted=1)
+                    break
+                current_oldest = b_min
+                update_channel_cursor(ch, oldest_id=current_oldest)
+            return downloaded_count
+        except Exception as e:
+            logger.warning(f"Ошибка Telethon-сбора для {ch}: {e}")
+            return downloaded_count
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    return int(_run_coro_sync(_run) or 0)
+
+
 def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> int:
     """
-    Collects up to max_needed round videos from a specific public channel:
+    Collects up to max_needed round videos from a specific public (t.me/s) or private (Telethon) channel:
     1. Checks latest page https://t.me/s/{channel}.
-    2. If needed and channel history is not exhausted, walks back via ?before={oldest_id}.
-    3. Filters duration (6..58s default) before downloading.
-    4. Downloads, deduplicates, and adds to DB.
+    2. If private / no web preview and Telethon credentials are configured, falls back to Telethon.
+    3. Otherwise walks back in history via ?before={oldest_id}, filters duration, deduplicates, and queues.
     """
     if max_needed <= 0:
         return 0
@@ -252,16 +473,21 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
     cursor = get_channel_cursor(ch)
     downloaded_count = 0
 
-    # 1. Fetch fresh page
-    try:
-        res = fetch_channel_page(ch)
-    except Exception as e:
-        logger.warning(f"Ошибка запроса канала @{ch}: {e}")
-        return 0
+    # 1. Fetch fresh page (unless private chat ID / invite hash)
+    if _is_private_channel_id(ch):
+        res = {"channel": ch, "items": [], "min_id": None, "max_id": None, "empty": True}
+    else:
+        try:
+            res = fetch_channel_page(ch)
+        except Exception as e:
+            logger.warning(f"Ошибка запроса канала @{ch}: {e}")
+            return 0
 
     if res.get("empty"):
+        if is_telethon_configured():
+            return _collect_via_telethon(ch, cfg, max_needed=max_needed)
         if cursor.get("newest_id", 0) == 0:
-            logger.warning(f"⚠️ Канал @{ch} закрытый (нет web-превью) — пересылайте кружки из него напрямую боту.")
+            logger.warning(f"⚠️ Канал @{ch} закрытый (нет web-превью) — добавьте TG_SESSION_STRING или пересылайте кружки вручную.")
         update_channel_cursor(ch)
         return 0
 
@@ -390,15 +616,24 @@ def _collect_from_all_channels_locked(limit_batch: Optional[int] = None, return_
         logger.info("ℹ️ Нет настроенных каналов в config.yaml (telegram.channels).")
         return (0, msg) if return_details else 0
 
+    global _channel_rr_index
     channels_display = ", ".join([f"@{normalize_channel(c)}" for c in channels])
-    logger.info(f"🚀 Запуск сбора кружков из {len(channels)} каналов (нужно пополнить очередь на {needed} шт)...")
+    logger.info(f"🚀 Запуск сбора кружков по очереди из {len(channels)} каналов (нужно пополнить очередь на {needed} шт)...")
+    start_idx = _channel_rr_index % len(channels)
+    rotated_channels = channels[start_idx:] + channels[:start_idx]
+    _channel_rr_index = (start_idx + 1) % len(channels)
+
     total_downloaded = 0
-    for ch in channels:
-        if total_downloaded >= needed:
+    while total_downloaded < needed:
+        downloaded_this_round = 0
+        for ch in rotated_channels:
+            if total_downloaded >= needed:
+                break
+            downloaded = collect_from_channel(ch, cfg, max_needed=1)
+            total_downloaded += downloaded
+            downloaded_this_round += downloaded
+        if downloaded_this_round == 0:
             break
-        to_fetch = needed - total_downloaded
-        downloaded = collect_from_channel(ch, cfg, max_needed=to_fetch)
-        total_downloaded += downloaded
 
     current_queue = count_active_queue()
     logger.info(f"🎉 Сбор завершён: получено {total_downloaded} новых кружков (активная очередь: {current_queue}/{max_queue_buffer}).")
