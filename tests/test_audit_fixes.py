@@ -970,6 +970,124 @@ class TestAuditFixes(unittest.TestCase):
             for p in music_dir.glob(f"*{unique_id}*"):
                 p.unlink(missing_ok=True)
 
+    def test_autopilot_auto_enables_channel_collection_and_preserves_manual_off(self):
+        import asyncio
+        from main import run_collector_iteration
+
+        cfg_auto = {
+            "autopilot": True,
+            "telegram": {
+                "autopilot": True,
+                "channel_collection_enabled": False,
+                "channels": ["krugodon"],
+            },
+        }
+        with patch("main.load_config", return_value=cfg_auto), patch(
+            "modules.config.save_config"
+        ) as mock_save, patch(
+            "main.collect_from_all_channels", return_value=(2, "ok")
+        ) as mock_collect, patch("main.count_active_queue", return_value=2):
+            asyncio.run(run_collector_iteration())
+            self.assertTrue(cfg_auto["telegram"]["channel_collection_enabled"])
+            mock_save.assert_called_once()
+            mock_collect.assert_called_once()
+
+        cfg_manual_off = {
+            "autopilot": True,
+            "telegram": {
+                "autopilot": True,
+                "channel_collection_enabled": False,
+                "channel_collection_manual_off": True,
+                "channels": ["krugodon"],
+            },
+        }
+        with patch("main.load_config", return_value=cfg_manual_off), patch(
+            "modules.config.save_config"
+        ) as mock_save2, patch("main.collect_from_all_channels") as mock_collect2, patch(
+            "main.count_active_queue", return_value=0
+        ), patch("main.send_telegram_alert") as mock_alert:
+            asyncio.run(run_collector_iteration())
+            mock_collect2.assert_not_called()
+            mock_save2.assert_not_called()
+            mock_alert.assert_awaited_once()
+
+    def test_api_autopilot_and_save_config_preserve_automation_flags(self):
+        from modules.config import get_config_path, load_config
+
+        cfg_file = get_config_path()
+        cfg_backup = cfg_file.read_bytes() if cfg_file.exists() else None
+        client = TestClient(app, raise_server_exceptions=False)
+        try:
+            with patch.dict(os.environ, {"STUDIO_USER": "", "STUDIO_PASSWORD": ""}), patch(
+                "modules.collector.collect_from_all_channels", return_value=0
+            ):
+                r_ap = client.post("/api/autopilot", json={"autopilot": True})
+                self.assertEqual(r_ap.status_code, 200)
+                d_ap = r_ap.json()
+                self.assertTrue(d_ap["autopilot"])
+                self.assertTrue(d_ap["channel_collection_enabled"])
+
+                # Saving design/accounts config with stale autopilot=False must NOT clobber server flags
+                cur = load_config(cfg_file)
+                stale_payload = {
+                    "accounts": cur.get("accounts", {}),
+                    "autopilot": False,
+                    "telegram": {"autopilot": False, "channel_collection_enabled": False, "channels": ["krugodon"]},
+                }
+                r_save = client.post("/api/config", json=stale_payload)
+                self.assertEqual(r_save.status_code, 200)
+
+                r_check = client.get("/api/autopilot")
+                self.assertEqual(r_check.status_code, 200)
+                self.assertTrue(r_check.json()["autopilot"])
+                self.assertTrue(r_check.json()["channel_collection_enabled"])
+
+                r_tog = client.post("/api/collector/toggle", json={"enabled": False})
+                self.assertEqual(r_tog.status_code, 200)
+                self.assertFalse(r_tog.json()["channel_collection_enabled"])
+                self.assertTrue(load_config(cfg_file)["telegram"]["channel_collection_manual_off"])
+        finally:
+            if cfg_backup is not None:
+                cfg_file.write_bytes(cfg_backup)
+            elif cfg_file.exists():
+                cfg_file.unlink(missing_ok=True)
+
+    def test_status_view_displays_channel_collection_state_and_warning(self):
+        from modules.bot_control import get_status_view
+
+        cfg = {
+            "autopilot": True,
+            "telegram": {"autopilot": True, "channel_collection_enabled": False, "channels": ["krugodon"]},
+            "accounts": {"acc1": {"posts_per_day": 3}},
+        }
+        msg, kb = get_status_view(cfg)
+        self.assertIn("Автосбор каналов", msg)
+        self.assertIn("ОТКЛЮЧЁН", msg)
+        callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+        self.assertIn("toggle_channel_collect", callbacks)
+
+    def test_cleanup_volume_storage_preserves_active_raw_mov(self):
+        raw_dir = PROJECT_ROOT / "data" / "raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        active_mov = raw_dir / "unit_active_mov.mov"
+        active_mov.write_bytes(b"mov raw circle data" * 200)
+        old_time = time.time() - 3600
+        os.utime(active_mov, (old_time, old_time))
+
+        try:
+            with patch("modules.database.get_db_connection") as mock_conn:
+                mock_db = MagicMock()
+                mock_db.execute.side_effect = [
+                    MagicMock(fetchall=MagicMock(return_value=[])),
+                    MagicMock(fetchall=MagicMock(return_value=[{"raw_path": str(active_mov)}])),
+                ]
+                mock_conn.return_value.__enter__.return_value = mock_db
+
+                cleanup_volume_storage(force=True)
+                self.assertTrue(active_mov.exists(), "Active NEW raw .mov file was deleted by cleanup_volume_storage!")
+        finally:
+            active_mov.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

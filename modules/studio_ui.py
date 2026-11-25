@@ -521,6 +521,17 @@ async def api_save_config(config_data: Dict[str, Any]):
                 config_data["paths"] = cur_cfg["paths"]
             elif not config_data["paths"].get("default_cover") and cur_cfg["paths"].get("default_cover"):
                 config_data["paths"]["default_cover"] = cur_cfg["paths"]["default_cover"]
+        # Preserve server/bot-controlled automation toggles and hidden_assets from concurrent clobbering
+        cur_tg = cur_cfg.get("telegram", {}) if isinstance(cur_cfg.get("telegram"), dict) else {}
+        if "autopilot" in cur_cfg or "autopilot" in cur_tg:
+            cur_ap = bool(cur_cfg.get("autopilot", False) or cur_tg.get("autopilot", False))
+            config_data["autopilot"] = cur_ap
+            config_data.setdefault("telegram", {})["autopilot"] = cur_ap
+        for tg_flag in ("channel_collection_enabled", "channel_collection_manual_off"):
+            if tg_flag in cur_tg:
+                config_data.setdefault("telegram", {})[tg_flag] = cur_tg[tg_flag]
+        if "hidden_assets" in cur_cfg and "hidden_assets" not in config_data:
+            config_data["hidden_assets"] = cur_cfg["hidden_assets"]
 
         active_accs = list(config_data.get("accounts", {}).keys())
         save_config(config_data, get_config_path())
@@ -813,22 +824,53 @@ def api_get_logs(lines: int = 40):
 @app.get("/api/autopilot")
 def api_get_autopilot():
     cfg = load_config(CONFIG_PATH)
-    ap = cfg.get("autopilot", cfg.get("telegram", {}).get("autopilot", False))
-    return {"autopilot": bool(ap)}
+    tg_cfg = cfg.get("telegram", {})
+    ap = bool(cfg.get("autopilot", False) or tg_cfg.get("autopilot", False))
+    col = bool(tg_cfg.get("channel_collection_enabled", False))
+    return {"autopilot": ap, "channel_collection_enabled": col}
 
 
 @app.post("/api/autopilot")
-def api_set_autopilot(data: Dict[str, Any]):
+async def api_set_autopilot(data: Dict[str, Any]):
     val = bool(data.get("autopilot", False))
     cfg = load_config(CONFIG_PATH)
     cfg["autopilot"] = val
-    if "telegram" not in cfg:
-        cfg["telegram"] = {}
-    cfg["telegram"]["autopilot"] = val
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False)
-    logger.info(f"Autopilot toggled to {val}")
-    return {"status": "ok", "autopilot": val}
+    tg_cfg = cfg.setdefault("telegram", {})
+    tg_cfg["autopilot"] = val
+    if val:
+        tg_cfg["channel_collection_enabled"] = True
+        tg_cfg["channel_collection_manual_off"] = False
+    save_config(cfg, CONFIG_PATH)
+    if val:
+        try:
+            from modules.collector import collect_from_all_channels
+            asyncio.create_task(asyncio.to_thread(collect_from_all_channels))
+        except Exception:
+            pass
+    logger.info(f"Autopilot toggled to {val} (channel_collection_enabled={tg_cfg.get('channel_collection_enabled')})")
+    return {
+        "status": "ok",
+        "autopilot": val,
+        "channel_collection_enabled": bool(tg_cfg.get("channel_collection_enabled", False)),
+    }
+
+
+@app.post("/api/collector/toggle")
+async def api_toggle_channel_collection(data: Dict[str, Any]):
+    val = bool(data.get("enabled", False))
+    cfg = load_config(CONFIG_PATH)
+    tg_cfg = cfg.setdefault("telegram", {})
+    tg_cfg["channel_collection_enabled"] = val
+    tg_cfg["channel_collection_manual_off"] = not val
+    save_config(cfg, CONFIG_PATH)
+    if val:
+        try:
+            from modules.collector import collect_from_all_channels
+            asyncio.create_task(asyncio.to_thread(collect_from_all_channels))
+        except Exception:
+            pass
+    logger.info(f"Channel collection toggled to {val}")
+    return {"status": "ok", "channel_collection_enabled": val}
 
 
 # --- API Endpoints: Assets & Media Previews ---
@@ -4032,15 +4074,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       <!-- Quick Action & Autopilot Bar -->
       <div class="farm-actions">
-        <div class="autopilot-box">
-          <label class="switch">
-            <input type="checkbox" id="autopilotToggle" onchange="toggleAutopilot(this.checked)">
-            <span class="slider"></span>
-          </label>
-          <div>
-            <div style="font-size: 14px; font-weight: 600;">⚡ Режим автопилота</div>
-            <div style="font-size: 11px; color: var(--text-muted);">
-              Прошедшие QA ролики сразу идут в график публикации без подтверждения
+        <div style="display: flex; gap: 16px; flex-wrap: wrap; align-items: center;">
+          <div class="autopilot-box">
+            <label class="switch">
+              <input type="checkbox" id="autopilotToggle" onchange="toggleAutopilot(this.checked)">
+              <span class="slider"></span>
+            </label>
+            <div>
+              <div style="font-size: 14px; font-weight: 600;">⚡ Режим автопилота</div>
+              <div style="font-size: 11px; color: var(--text-muted);">
+                Собирает кружки, рендерит и ставит в график публикации без подтверждения
+              </div>
+            </div>
+          </div>
+
+          <div class="autopilot-box">
+            <label class="switch">
+              <input type="checkbox" id="channelCollectToggle" onchange="toggleChannelCollect(this.checked)">
+              <span class="slider"></span>
+            </label>
+            <div>
+              <div style="font-size: 14px; font-weight: 600;">📡 Автосбор из ТГ-каналов</div>
+              <div style="font-size: 11px; color: var(--text-muted);">
+                Раз в 15 мин скачивает свежие кружки при неполной очереди
+              </div>
             </div>
           </div>
         </div>
@@ -4191,7 +4248,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           config.accounts = { acc1: { name: "acc1" } };
         }
         currentAccount = Object.keys(config.accounts)[0];
-        document.getElementById("autopilotToggle").checked = config.autopilot || (config.telegram && config.telegram.autopilot) || false;
+        document.getElementById("autopilotToggle").checked = Boolean(config.autopilot || (config.telegram && config.telegram.autopilot));
+        const colEl = document.getElementById("channelCollectToggle");
+        if (colEl) {
+          colEl.checked = Boolean(config.telegram && config.telegram.channel_collection_enabled);
+        }
       } catch (e) {
         console.error("Failed to load config:", e);
       }
@@ -5784,9 +5845,46 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ autopilot: enabled }),
+          credentials: "same-origin",
         });
+        const data = await readJsonSafe(res);
         if (res.ok) {
-          showToast(`Автопилот ${enabled ? 'ВКЛЮЧЁН ⚡' : 'ОТКЛЮЧЁН 🛡️'}`);
+          if (typeof config !== "undefined" && config) {
+            config.autopilot = enabled;
+            if (!config.telegram) config.telegram = {};
+            config.telegram.autopilot = enabled;
+            if (typeof data.channel_collection_enabled === "boolean") {
+              config.telegram.channel_collection_enabled = data.channel_collection_enabled;
+              const colEl = document.getElementById("channelCollectToggle");
+              if (colEl) colEl.checked = data.channel_collection_enabled;
+            }
+          }
+          showToast(`Автопилот ${enabled ? 'ВКЛЮЧЁН ⚡ (идёт сбор кружков)' : 'ОТКЛЮЧЁН 🛡️'}`);
+        } else {
+          showToast(`Ошибка: ${(data && data.detail) || res.status}`);
+        }
+      } catch (e) {
+        showToast(`Ошибка: ${e}`);
+      }
+    }
+
+    async function toggleChannelCollect(enabled) {
+      try {
+        const res = await fetch("/api/collector/toggle", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled }),
+          credentials: "same-origin",
+        });
+        const data = await readJsonSafe(res);
+        if (res.ok) {
+          if (typeof config !== "undefined" && config) {
+            if (!config.telegram) config.telegram = {};
+            config.telegram.channel_collection_enabled = enabled;
+          }
+          showToast(`Автосбор каналов ${enabled ? 'ВКЛЮЧЁН 📡' : 'ОТКЛЮЧЁН ⏸️'}`);
+        } else {
+          showToast(`Ошибка: ${(data && data.detail) || res.status}`);
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);

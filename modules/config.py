@@ -89,7 +89,8 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
         except Exception:
             continue
 
-        # 1. Delete any banner_alpha.* anywhere on the volume, and accidental *.mov outside uploads/input_local
+        # 1. Delete any banner_alpha.* anywhere on the volume, and accidental *.mov outside uploads/input_local/raw
+        # (raw/*.mov is handled safely in Step 4 after checking active DB records!)
         for p in resolved.rglob("banner_alpha.*"):
             try:
                 if p.is_file():
@@ -101,7 +102,7 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
                 pass
         for p in resolved.rglob("*.mov"):
             try:
-                if any(part in ("uploads", "input_local") for part in p.parts):
+                if any(part in ("uploads", "input_local", "raw") for part in p.parts):
                     continue
                 if p.is_file():
                     sz = p.stat().st_size
@@ -241,20 +242,21 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
                 except Exception:
                     pass
 
-                for f in raw_dir.glob("*.mp4"):
-                    try:
-                        resolved_f = f.resolve()
-                        if resolved_f in active_raw:
-                            continue
-                        if grace_sec > 0 and (now_ts - f.stat().st_mtime) < grace_sec:
-                            continue
+                for pattern in ("*.mp4", "*.mov"):
+                    for f in raw_dir.glob(pattern):
+                        try:
+                            resolved_f = f.resolve()
+                            if resolved_f in active_raw:
+                                continue
+                            if grace_sec > 0 and (now_ts - f.stat().st_mtime) < grace_sec:
+                                continue
 
-                        sz = f.stat().st_size
-                        f.unlink()
-                        freed_bytes += sz
-                        cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
-                    except Exception:
-                        pass
+                            sz = f.stat().st_size
+                            f.unlink()
+                            freed_bytes += sz
+                            cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+                        except Exception:
+                            pass
             except Exception:
                 pass
 

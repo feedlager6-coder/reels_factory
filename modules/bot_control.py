@@ -262,7 +262,7 @@ def get_channels_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
     if cfg is None:
         cfg = load_config()
     channels = get_telegram_channels(cfg)
-    collect_enabled = cfg.get("telegram", {}).get("channel_collection_enabled", True)
+    collect_enabled = bool(cfg.get("telegram", {}).get("channel_collection_enabled", False))
     mode_text = "✅ Автосбор ВКЛЮЧЁН (раз в 15 мин)" if collect_enabled else "⏸️ Автосбор ОТКЛЮЧЁН (только ручная загрузка)"
 
     text = (
@@ -306,8 +306,12 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
     if cfg is None:
         cfg = load_config()
     accounts = sync_and_get_accounts(cfg)
-    autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
+    tg_cfg = cfg.get("telegram", {})
+    autopilot = bool(tg_cfg.get("autopilot", False) or cfg.get("autopilot", False))
+    collect_enabled = bool(tg_cfg.get("channel_collection_enabled", False))
+    channels_count = len(get_telegram_channels(cfg))
     mode_text = "⚡ Автопилот (автопостинг)" if autopilot else "🛡️ Ручная проверка админом"
+    collect_text = f"✅ ВКЛ ({channels_count} кан.)" if collect_enabled else f"⏸️ ОТКЛЮЧЁН ({channels_count} кан.)"
 
     total_posted_today = get_daily_posted_count()
     total_target_today = sum(a["posts_per_day"] for a in accounts)
@@ -325,6 +329,7 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
     msg = (
         f"📊 <b>Статус Reels Factory</b>\n"
         f"Режим: <code>{html.escape(mode_text)}</code>\n"
+        f"Автосбор каналов: <code>{html.escape(collect_text)}</code>\n"
         f"Выложено сегодня: <b>{total_posted_today} из {total_target_today}</b> роликов\n\n"
         f"<b>Очередь видео:</b>\n"
         f"• Новых (NEW): <code>{counts.get('NEW', 0)}</code>\n"
@@ -334,6 +339,8 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         f"• Отклонено: <code>{counts.get('REJECTED', 0)}</code>\n"
         f"• Ошибки: <code>{counts.get('FAILED', 0)}</code>\n\n"
     )
+    if autopilot and not collect_enabled:
+        msg += "⚠️ <i>Автопилот включён, но автосбор из каналов выключен — новые кружки сами не загружаются!</i>\n\n"
 
     if approved_rows:
         msg += "⏰ <b>Ближайшие публикации в очереди:</b>\n"
@@ -375,6 +382,10 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
     if approved_count > 0:
         buttons.append([
             InlineKeyboardButton(text=f"📋 Очередь к выходу ({approved_count})", callback_data="view_approved_queue"),
+        ])
+    if autopilot and not collect_enabled:
+        buttons.append([
+            InlineKeyboardButton(text="▶️ Включить автосбор каналов", callback_data="toggle_channel_collect"),
         ])
     buttons.append([
         InlineKeyboardButton(text="📊 Отчёт дня", callback_data="view_report"),
@@ -751,6 +762,26 @@ async def cmd_settings(target: types.Message | types.CallbackQuery):
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
+def _apply_autopilot_toggle(enabled: bool) -> Dict[str, Any]:
+    """Updates autopilot flags in config, enables channel auto-collection when activated, and triggers immediate fetch."""
+    cfg = load_config()
+    tg_cfg = cfg.setdefault("telegram", {})
+    tg_cfg["autopilot"] = bool(enabled)
+    cfg["autopilot"] = bool(enabled)
+    if enabled:
+        tg_cfg["channel_collection_enabled"] = True
+        tg_cfg["channel_collection_manual_off"] = False
+    save_config(cfg)
+    if enabled:
+        try:
+            from modules.collector import collect_from_all_channels
+            loop = asyncio.get_running_loop()
+            loop.create_task(asyncio.to_thread(collect_from_all_channels))
+        except Exception as e:
+            logger.debug(f"Deferred immediate collect after autopilot ON: {e}")
+    return cfg
+
+
 @dp.callback_query(F.data == "toggle_autopilot_quick")
 async def cb_toggle_autopilot_quick(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -759,10 +790,10 @@ async def cb_toggle_autopilot_quick(callback: types.CallbackQuery):
         cfg = load_config()
         current = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
         new_val = not current
-        cfg.setdefault("telegram", {})["autopilot"] = new_val
-        cfg["autopilot"] = new_val
-        save_config(cfg)
-        await callback.answer(f"Автопилот: {'ВКЛ ✅' if new_val else 'ВЫКЛ 🛡️'}")
+        cfg = _apply_autopilot_toggle(new_val)
+        await callback.answer(
+            "Автопилот и автосбор: ВКЛ ✅" if new_val else "Автопилот: ВЫКЛ 🛡️"
+        )
         text, kb = get_settings_view(cfg)
         try:
             await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -968,14 +999,22 @@ async def cb_toggle_channel_collect(callback: types.CallbackQuery):
     try:
         cfg = load_config()
         tg_cfg = cfg.setdefault("telegram", {})
-        cur = tg_cfg.get("channel_collection_enabled", True)
+        cur = bool(tg_cfg.get("channel_collection_enabled", False))
         new_val = not cur
         tg_cfg["channel_collection_enabled"] = new_val
+        tg_cfg["channel_collection_manual_off"] = not new_val
         save_config(cfg, get_config_path())
         try:
             save_config(cfg, PROJECT_ROOT / "config.yaml")
         except Exception:
             pass
+
+        if new_val:
+            try:
+                from modules.collector import collect_from_all_channels
+                asyncio.create_task(asyncio.to_thread(collect_from_all_channels))
+            except Exception:
+                pass
 
         state_msg = "включён" if new_val else "приостановлен"
         await callback.answer(f"Автосбор {state_msg}")
@@ -1328,11 +1367,17 @@ async def cb_menu_autopilot(callback: types.CallbackQuery):
 async def cb_set_autopilot_on(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
-    cfg = load_config()
-    cfg.setdefault("telegram", {})["autopilot"] = True
-    cfg["autopilot"] = True
-    save_config(cfg)
-    await callback.message.answer("⚡ <b>Автопилот ВКЛЮЧЁН!</b> Ролики будут публиковаться автоматически.", parse_mode="HTML")
+    cfg = _apply_autopilot_toggle(True)
+    channels = get_telegram_channels(cfg)
+    hint = (
+        f"Автосбор из каналов (<code>{len(channels)} шт.</code>) включён, запускаю проверку..."
+        if channels
+        else "Добавьте каналы командой <code>/add_channel &lt;имя&gt;</code>, чтобы ролики собирались сами."
+    )
+    await callback.message.answer(
+        f"⚡ <b>Автопилот ВКЛЮЧЁН!</b> Ролики будут публиковаться автоматически.\n<i>{hint}</i>",
+        parse_mode="HTML",
+    )
     await callback.answer("Автопилот включён")
 
 
@@ -1340,10 +1385,7 @@ async def cb_set_autopilot_on(callback: types.CallbackQuery):
 async def cb_set_autopilot_off(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
-    cfg = load_config()
-    cfg.setdefault("telegram", {})["autopilot"] = False
-    cfg["autopilot"] = False
-    save_config(cfg)
+    _apply_autopilot_toggle(False)
     await callback.message.answer("🛡️ <b>Автопилот ВЫКЛЮЧЕН!</b> Включена ручная проверка роликов админом.", parse_mode="HTML")
     await callback.answer("Автопилот выключен")
 
@@ -1358,11 +1400,8 @@ async def cmd_autopilot(message: types.Message):
         return
 
     val = parts[1].lower() == "on"
-    cfg = load_config()
-    cfg.setdefault("telegram", {})["autopilot"] = val
-    cfg["autopilot"] = val
-    save_config(cfg)
-    status_str = "ВКЛЮЧЁН ⚡" if val else "ВЫКЛЮЧЕН 🛡️"
+    _apply_autopilot_toggle(val)
+    status_str = "ВКЛЮЧЁН ⚡ (+ автосбор каналов)" if val else "ВЫКЛЮЧЕН 🛡️"
     await message.answer(f"⚡ Режим автопилота: <code>{status_str}</code>", parse_mode="HTML")
 
 
@@ -2210,19 +2249,26 @@ async def send_video_for_review(bot: Bot, video_record: dict):
 # --- Bot Polling Lifecycle ---
 
 async def start_bot_polling():
-    bot = get_bot()
-    if not bot:
-        logger.info("ℹ️ Bot token not configured, bot_control is idle.")
-        return
+    while True:
+        bot = get_bot()
+        if not bot:
+            logger.info("ℹ️ Bot token not configured, bot_control is idle.")
+            return
 
-    # Remove blue commands button so only the single convenient keyboard menu is active
-    try:
-        await bot.delete_my_commands()
-    except Exception as e:
-        logger.warning(f"Failed deleting bot commands: {e}")
+        # Remove blue commands button so only the single convenient keyboard menu is active
+        try:
+            await bot.delete_my_commands()
+        except Exception as e:
+            logger.warning(f"Failed deleting bot commands: {e}")
 
-    logger.info("🤖 Telegram Bot Control started polling...")
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await close_bot()
+        logger.info("🤖 Telegram Bot Control started polling...")
+        try:
+            await dp.start_polling(bot)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"⚠️ Telegram polling interrupted ({e}); restarting in 5s...", exc_info=True)
+            await asyncio.sleep(5)
+        finally:
+            await close_bot()

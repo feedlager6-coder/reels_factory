@@ -206,7 +206,7 @@ async def render_worker_loop():
             qa = await asyncio.to_thread(review_video, rendered_file)
             logger.info(f"🔍 Video #{vid_id} QA result: {qa.get('status')} ({qa.get('reason')})")
 
-            autopilot = cfg.get("autopilot", cfg.get("telegram", {}).get("autopilot", False))
+            autopilot = bool(cfg.get("autopilot", False) or cfg.get("telegram", {}).get("autopilot", False))
 
             if qa.get("passed"):
                 # Clean up source raw file immediately after QA pass to protect 500 MB Volume
@@ -381,41 +381,74 @@ async def daily_report_worker_loop():
         await asyncio.sleep(300)
 
 
+async def run_collector_iteration(last_empty_alert_ts: float = 0.0, last_manual_off_alert_ts: float = 0.0):
+    """Executes one collector check cycle; auto-enables channel collection when autopilot is active unless manually disabled."""
+    from modules.config import save_config
+    cfg = load_config()
+    tg_cfg = cfg.setdefault("telegram", {})
+    autopilot = bool(cfg.get("autopilot", False) or tg_cfg.get("autopilot", False))
+    collect_enabled = bool(tg_cfg.get("channel_collection_enabled", False))
+    manual_off = bool(tg_cfg.get("channel_collection_manual_off", False))
+
+    if autopilot and not collect_enabled and not manual_off:
+        tg_cfg["channel_collection_enabled"] = True
+        save_config(cfg)
+        collect_enabled = True
+        logger.info("⚡ [Collector Task] Autopilot is ON — automatically enabling Telegram channel collection.")
+
+    if not collect_enabled:
+        logger.info("⏸️ [Collector Task] Channel collection is disabled in settings. Skipping.")
+        active_q = count_active_queue()
+        if autopilot and active_q == 0:
+            now_ts = time.time()
+            if now_ts - last_manual_off_alert_ts > 21600:
+                last_manual_off_alert_ts = now_ts
+                await send_telegram_alert(
+                    "⚠️ <b>Автопилот включён, но очередь пуста (0 роликов), а автосбор из каналов отключён!</b>\n\n"
+                    "Нажмите <b>«⚙️ Управление → 📢 Каналы-доноры → ▶️ Включить автосбор»</b> "
+                    "(или включите тумблер <b>📡 Автосбор из ТГ-каналов</b> в Studio), чтобы ролики начали собираться автоматически."
+                )
+        return last_empty_alert_ts, last_manual_off_alert_ts
+
+    logger.info("🔍 [Collector Task] Checking Telegram channels for new round videos...")
+    res = await asyncio.to_thread(collect_from_all_channels, return_details=True)
+    if isinstance(res, tuple):
+        count, details_msg = res
+    else:
+        count, details_msg = int(res or 0), ""
+
+    active_q = count_active_queue()
+    if count > 0:
+        logger.info(f"📥 [Collector Task] Successfully collected {count} new round videos. (Queue: {active_q})")
+    elif active_q == 0 and collect_enabled:
+        now_ts = time.time()
+        if now_ts - last_empty_alert_ts > 10800:
+            last_empty_alert_ts = now_ts
+            detail_hint = f"\n\n{details_msg}" if details_msg else ""
+            await send_telegram_alert(
+                "⚠️ <b>Внимание: кружки для публикации не найдены!</b>\n\n"
+                "Очередь видео пуста (0 роликов)."
+                f"{detail_hint}\n\n"
+                "💡 <b>Как возобновить работу:</b>\n"
+                "• Добавьте новые публичные каналы: <code>/add_channel &lt;имя&gt;</code>\n"
+                "• Или перешлите кружок прямо в этот чат с ботом!"
+            )
+            logger.warning("🚨 Alert sent to admin: Queue is empty after collector pass.")
+    return last_empty_alert_ts, last_manual_off_alert_ts
+
+
 # --- Main Application Orchestrator ---
 async def collector_worker_loop():
     """Background collector task running public channel collector every 15 minutes."""
     await asyncio.sleep(10)
     last_empty_alert_ts = 0.0
+    last_manual_off_alert_ts = 0.0
     while True:
         try:
-            cfg = load_config()
-            collect_enabled = cfg.get("telegram", {}).get("channel_collection_enabled", False)
-            if not collect_enabled:
-                logger.info("⏸️ [Collector Task] Channel collection is disabled in settings. Skipping.")
-                await asyncio.sleep(15 * 60)
-                continue
-
-            logger.info("🔍 [Collector Task] Checking Telegram channels for new round videos...")
-            count = await asyncio.to_thread(collect_from_all_channels)
-            active_q = count_active_queue()
-            if count > 0:
-                logger.info(f"📥 [Collector Task] Successfully collected {count} new round videos. (Queue: {active_q})")
-            elif active_q == 0 and collect_enabled:
-                # Active queue is completely empty AND collector found 0 new circles!
-                now_ts = time.time()
-                # Cooldown of 3 hours (10800s) to avoid spamming admin
-                if now_ts - last_empty_alert_ts > 10800:
-                    last_empty_alert_ts = now_ts
-                    from modules.publisher import send_telegram_alert
-
-                    await send_telegram_alert(
-                        "⚠️ <b>Внимание: кружки для публикации закончились!</b>\n\n"
-                        "Очередь видео пуста (0 роликов). Во всех подключённых Telegram-каналах закончились новые кружки или исчерпан архив.\n\n"
-                        "💡 <b>Как возобновить работу:</b>\n"
-                        "• Добавьте новые публичные каналы командой: <code>/add_channel &lt;имя&gt;</code>\n"
-                        "• Или перешлите любой кружок прямо в этот чат с ботом для публикации!"
-                    )
-                    logger.warning("🚨 Alert sent to admin: Queue is empty and no new circles in channels.")
+            last_empty_alert_ts, last_manual_off_alert_ts = await run_collector_iteration(
+                last_empty_alert_ts=last_empty_alert_ts,
+                last_manual_off_alert_ts=last_manual_off_alert_ts,
+            )
         except Exception as e:
             logger.error(f"Error in collector worker loop: {e}", exc_info=True)
         await asyncio.sleep(15 * 60)
