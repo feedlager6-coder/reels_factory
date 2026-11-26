@@ -23,9 +23,12 @@ from aiogram.types import (
 from modules.config import (
     PROJECT_ROOT,
     add_telegram_channel,
+    get_account_platform,
     get_config_path,
+    get_distribution_mode,
     get_ffmpeg_bin,
     get_logger,
+    get_platform_badge,
     get_telegram_channels,
     get_volume_breakdown,
     get_volume_stats,
@@ -38,18 +41,23 @@ from modules.database import (
     DB_WRITE_LOCK,
     add_video,
     clear_history,
+    compute_file_sha256,
     demote_approved_to_review,
+    exists_content_hash,
     exists_source_key,
     get_account_state,
     get_channel_cursor,
     get_daily_posted_count,
     get_daily_scheduled_count,
     get_db_connection,
+    get_video_by_content_hash,
     get_video_by_id,
     get_video_by_source_key,
     get_videos_by_status,
     init_account,
     init_db,
+    mark_source_seen,
+    prepare_video_for_immediate_publish,
     reject_all_pending,
     set_account_paused,
     update_video,
@@ -158,9 +166,12 @@ def sync_and_get_accounts(cfg: Optional[Dict[str, Any]] = None, db_path: Optiona
     result = []
     for acc_name, a_cfg in cfg_accs.items():
         state = db_accs.get(acc_name, {"is_paused": 0})
+        plat = get_account_platform(acc_name, cfg)
         result.append(
             {
                 "name": acc_name,
+                "platform": plat,
+                "badge": get_platform_badge(plat),
                 "is_paused": bool(state.get("is_paused", 0)),
                 "pause_reason": str(state.get("pause_reason", "") or ""),
                 "posts_per_day": int(a_cfg.get("posts_per_day", 3)),
@@ -194,16 +205,24 @@ def get_settings_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
         cfg = load_config()
     autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
     ap_btn_text = "⚡ Автопилот: ВКЛ ✅ (выключить)" if autopilot else "⚡ Автопилот: ВЫКЛ 🛡️ (включить)"
+    dist_mode = get_distribution_mode(cfg)
+    dist_btn_text = (
+        "🔄 Распределение: Кросспост (IG+VK+YT)"
+        if dist_mode == "crosspost_platforms"
+        else "🔄 Распределение: По очереди (1 ролик → 1 аккаунт)"
+    )
 
     text = (
         "⚙️ <b>Панель управления Reels Factory</b>\n\n"
         "Здесь собраны все ключевые настройки системы:\n"
         "• <b>Автопилот</b>: мгновенный постинг без ручной модерации.\n"
+        "• <b>Распределение</b>: по очереди между профилями или кросспост на все площадки (IG + VK + YT).\n"
         "• <b>Каналы</b>: управление донорами и парсингом кружков.\n"
         "• <b>Параметры</b>: лимиты постов и подписи.\n"
     )
     buttons = [
         [InlineKeyboardButton(text=ap_btn_text, callback_data="toggle_autopilot_quick")],
+        [InlineKeyboardButton(text=dist_btn_text, callback_data="toggle_distribution_mode")],
         [InlineKeyboardButton(text="📢 Каналы-доноры (сбор кружков)", callback_data="menu_channels")],
         [
             InlineKeyboardButton(text="⚙️ Постов в день", callback_data="menu_posts"),
@@ -223,8 +242,9 @@ def get_disk_view() -> Tuple[str, InlineKeyboardMarkup]:
     """Generates detailed disk space breakdown and cleanup options."""
     from modules.config import get_volume_breakdown
     vb = get_volume_breakdown()
+    total_mb = vb.get("total_mb", 500)
     text = (
-        "💾 <b>Состояние диска Volume (500 МБ)</b>\n\n"
+        f"💾 <b>Состояние диска Volume ({total_mb:.0f} МБ)</b>\n\n"
         f"• 🎬 Отрендеренные видео: <b>{vb['rendered_mb']} МБ</b>\n"
         f"• 📥 Исходники (raw): <b>{vb['raw_mb']} МБ</b>\n"
         f"• 🎵 Фоны и музыка: <b>{vb['uploads_mb']} МБ</b>\n"
@@ -257,24 +277,29 @@ def get_daily_summary_text(cfg: Optional[Dict[str, Any]] = None) -> str:
         f"<b>По аккаунтам:</b>\n"
     )
 
-    for a in accounts:
+    for a in accounts[:25]:
         acc = a["name"]
+        badge = a.get("badge") or ""
         posted = get_daily_posted_count(account_name=acc, target_date=today_msk)
         target = a["posts_per_day"]
         scheduled = get_daily_scheduled_count(account_name=acc, target_date=today_msk)
         status_icon = "🏆" if posted >= target else ("⏳" if scheduled > 0 else "💤")
         text += (
-            f"• <code>{html.escape(acc)}</code>: {status_icon} <b>{posted} из {target}</b> выложено "
+            f"• {badge} <code>{html.escape(acc)}</code>: {status_icon} <b>{posted} из {target}</b> выложено "
             f"(в очереди на сегодня: {scheduled})\n"
         )
+    if len(accounts) > 25:
+        text += f"\n<i>… показаны первые 25 из {len(accounts)} аккаунтов.</i>\n"
 
-    # Disk usage (accurate 500 MB Railway Volume breakdown)
+    # Disk usage breakdown
     vb = get_volume_breakdown()
     if vb:
         text += f"\n💾 <b>Диск Volume:</b> {vb.get('used_mb', 0)} / {vb.get('total_mb', 500)} MB ({vb.get('used_pct', 0)}%)\n"
 
     autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
     text += f"⚡ Режим: <b>{'АВТОПИЛОТ (автопостинг)' if autopilot else 'РУЧНАЯ ПРОВЕРКА'}</b>\n"
+    if len(text) > 3950:
+        text = text[:3900] + "\n…"
     return text
 
 
@@ -393,12 +418,15 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
 
     msg += f"👥 <b>Подключённые аккаунты ({len(accounts)}):</b>\n"
 
-    for a in accounts:
+    for a in accounts[:25]:
         state_icon = "⏸️ Пауза" if a["is_paused"] else "✅ Активен"
+        badge = a.get("badge") or get_platform_badge(get_account_platform(a["name"], cfg))
         cap_val = a["default_caption"]
         cap_hint = f" | Подпись: «{cap_val[:22]}...»" if cap_val else ""
         posted_acc = get_daily_posted_count(account_name=a["name"])
-        msg += f"- <code>{html.escape(a['name'])}</code>: {state_icon} (сегодня <b>{posted_acc}/{a['posts_per_day']}</b>){html.escape(cap_hint)}\n"
+        msg += f"- {badge} <code>{html.escape(a['name'])}</code>: {state_icon} (сегодня <b>{posted_acc}/{a['posts_per_day']}</b>){html.escape(cap_hint)}\n"
+    if len(accounts) > 25:
+        msg += f"<i>... и ещё {len(accounts) - 25} профилей</i>\n"
 
     try:
         from modules.publisher import PUBLISHER_HEALTH, parse_iso_utc
@@ -589,17 +617,18 @@ async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
             groups[day_header].append(v)
 
         total_count = len(rows)
-        text = f"📋 <b>Очередь к публикации в Instagram ({total_count} шт.):</b>\n\n"
+        text = f"📋 <b>Очередь к публикации ({total_count} шт.):</b>\n\n"
 
         for day_title, vids in groups.items():
             text += f"<b>{day_title}</b> ({len(vids)} шт.):\n"
             for v in vids:
                 vid_id = v["id"]
                 acc = v.get("account_name", "acc1")
+                badge = get_platform_badge(get_account_platform(acc, cfg))
                 t_str = v.get("_time_str", "")
                 cap = (v.get("caption") or "—")[:35].strip()
                 dur = f"({v.get('duration', 0):.0f}с)" if v.get("duration") else ""
-                text += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] ⏰ <b>{t_str}</b> (МСК) {dur}\n  <i>«{html.escape(cap)}»</i>\n"
+                text += f"• <b>#{vid_id}</b> [{badge} <code>{html.escape(str(acc))}</code>] ⏰ <b>{t_str}</b> (МСК) {dur}\n  <i>«{html.escape(cap)}»</i>\n"
             text += "\n"
 
         if len(text) > 3800:
@@ -653,16 +682,19 @@ async def show_posts_menu(target: types.Message | types.CallbackQuery):
         "<code>/set_posts &lt;acc&gt; &lt;число&gt;</code> (без ограничений, например <code>/set_posts acc1 15</code>)\n\n"
     )
     buttons = []
-    for a in accounts:
+    for a in accounts[:20]:
         acc = a["name"]
         ppd = a["posts_per_day"]
-        text += f"• <code>{html.escape(acc)}</code>: <b>{ppd}</b> постов/день\n"
+        badge = a.get("badge") or ""
+        text += f"• {badge} <code>{html.escape(acc)}</code>: <b>{ppd}</b> постов/день\n"
         buttons.append([
             InlineKeyboardButton(text=f"{acc}: -1", callback_data=f"ppd_{acc}_{max(1, ppd - 1)}"),
             InlineKeyboardButton(text=f"{ppd}/день", callback_data="noop"),
             InlineKeyboardButton(text="+1", callback_data=f"ppd_{acc}_{ppd + 1}"),
             InlineKeyboardButton(text="+5", callback_data=f"ppd_{acc}_{ppd + 5}"),
         ])
+    if len(accounts) > 20:
+        text += f"\n<i>Показаны первые 20 из {len(accounts)} профилей (остальные через /set_posts).</i>"
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
     if isinstance(target, types.CallbackQuery):
@@ -670,8 +702,6 @@ async def show_posts_menu(target: types.Message | types.CallbackQuery):
         await target.answer()
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
-
-
 async def show_base_caption_menu(target: types.Message | types.CallbackQuery):
     """Interactive inline menu to view and configure default captions per account."""
     cfg = load_config()
@@ -682,14 +712,20 @@ async def show_base_caption_menu(target: types.Message | types.CallbackQuery):
         "Это описание автоматически подставляется в каждый новый ролик профиля при рендеринге:\n\n"
     )
     buttons = []
-    for a in accounts:
+    for a in accounts[:25]:
         acc = a["name"]
-        cap = a["default_caption"] or "Не задано (используется общий шаблон)"
-        text += f"• <b>{html.escape(acc)}</b>:\n  <i>{html.escape(cap)}</i>\n\n"
+        badge = a.get("badge") or ""
+        raw_cap = a["default_caption"] or "Не задано (используется общий шаблон)"
+        cap = (raw_cap[:60] + "…") if len(raw_cap) > 60 else raw_cap
+        text += f"• {badge} <b>{html.escape(acc)}</b>:\n  <i>{html.escape(cap)}</i>\n\n"
         buttons.append([
-            InlineKeyboardButton(text=f"✏️ Изменить для {acc}", callback_data=f"set_base_cap_{acc}"),
+            InlineKeyboardButton(text=f"✏️ Изменить {acc}", callback_data=f"set_base_cap_{acc}"),
             InlineKeyboardButton(text=f"🗑️ Очистить {acc}", callback_data=f"clear_base_cap_{acc}"),
         ])
+    if len(accounts) > 25:
+        text += f"\n<i>… показаны первые 25 из {len(accounts)} профилей (остальные через /set_default_caption).</i>"
+    if len(text) > 3800:
+        text = text[:3750] + "\n…"
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
     if isinstance(target, types.CallbackQuery):
@@ -697,16 +733,15 @@ async def show_base_caption_menu(target: types.Message | types.CallbackQuery):
         await target.answer()
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
-
-
 async def show_pause_menu(target: types.Message | types.CallbackQuery):
     """Interactive inline menu to toggle account pause state."""
     cfg = load_config()
     accounts = sync_and_get_accounts(cfg)
-    text = "⏸️ <b>Управление публикацией аккаунтов:</b>\n\n"
+    text = f"⏸️ <b>Управление публикацией аккаунтов (всего: {len(accounts)}):</b>\n\n"
     buttons = []
-    for a in accounts:
+    for a in accounts[:25]:
         acc = a["name"]
+        badge = a.get("badge") or get_platform_badge(get_account_platform(acc, cfg))
         is_paused = a["is_paused"]
         reason = a.get("pause_reason", "").strip()
         if is_paused:
@@ -719,8 +754,10 @@ async def show_pause_menu(target: types.Message | types.CallbackQuery):
             if is_paused
             else InlineKeyboardButton(text=f"⏸️ Поставить на паузу {acc}", callback_data=f"pause_acc_{acc}")
         )
-        text += f"• <code>{html.escape(acc)}</code>: {status}\n"
+        text += f"• {badge} <code>{html.escape(acc)}</code>: {status}\n"
         buttons.append([action_btn])
+    if len(accounts) > 25:
+        text += f"\n<i>… показаны первые 25 из {len(accounts)} аккаунтов. Для остальных используйте /pause &lt;имя&gt; или /resume &lt;имя&gt;.</i>\n"
 
     buttons.append([InlineKeyboardButton(text="⚙️ Назад в управление", callback_data="open_settings")])
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -740,8 +777,6 @@ async def show_pause_menu(target: types.Message | types.CallbackQuery):
                 pass
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
-
-
 async def show_autopilot_menu(target: types.Message | types.CallbackQuery):
     """Interactive inline menu for autopilot toggling."""
     cfg = load_config()
@@ -765,12 +800,12 @@ async def show_autopilot_menu(target: types.Message | types.CallbackQuery):
         await target.answer()
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
-
-
 HELP_TEXT = (
-    "👋 <b>Reels Factory Control Bot</b>\n\n"
+    "👋 <b>Reels Factory Control Bot</b>\n"
+    "<i>Мультиплатформенный автопостинг: Instagram Reels • VK Видео/Клипы • YouTube Shorts</i>\n\n"
     "<b>Команды управления:</b>\n"
     "📊 <code>/status</code> — статистика очереди и всех аккаунтов\n"
+    "⚙️ <code>/settings</code> — автопилот, автосбор, режим распределения (по очереди / кросспост IG+VK+YT) и посты/день\n"
     "📋 <code>/queue</code> — очередь одобренных роликов с точным временем публикации (МСК)\n"
     "🚀 <code>/publish_now &lt;ID&gt;</code> — опубликовать ролик немедленно без ожидания расписания\n"
     "📊 <code>/report</code> — подробный ежедневный отчёт по опубликованным роликам\n"
@@ -787,7 +822,7 @@ HELP_TEXT = (
     "📥 <code>/backfill &lt;N&gt;</code> — скачать N кружков из архива каналов\n"
     "⚠️ <code>/errors</code> — посмотреть список и причины последних ошибок\n"
     "🧹 <code>/clear_history</code> — очистить историю тестов (отклонённые, ошибки)\n\n"
-    "💡 <i>Все команды доступны по кнопкам меню внизу экрана. Кнопки можно скрыть в любой момент с помощью стандартной иконки клавиатуры.</i>"
+    "💡 <i>Все команды доступны по кнопкам меню внизу экрана. Пересланные вручную кружки поддерживают выбор конкретного профиля или кросспост сразу на все площадки.</i>"
 )
 
 
@@ -819,6 +854,28 @@ async def cmd_settings(target: types.Message | types.CallbackQuery):
         await target.answer()
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
+
+@dp.callback_query(F.data == "toggle_distribution_mode")
+async def cb_toggle_distribution_mode(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        cfg = load_config()
+        cur = get_distribution_mode(cfg)
+        new_mode = "crosspost_platforms" if cur == "round_robin" else "round_robin"
+        cfg["distribution_mode"] = new_mode
+        cfg.setdefault("telegram", {})["distribution_mode"] = new_mode
+        save_config(cfg)
+        label = "Кросспост (IG + VK + YT)" if new_mode == "crosspost_platforms" else "По очереди (1 ролик -> 1 аккаунт)"
+        await callback.answer(f"Режим: {label}")
+        text, kb = get_settings_view(cfg)
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error toggling distribution mode: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
 
 
 def _build_autopilot_toggle_feedback(enabled: bool, cfg: Dict[str, Any]) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
@@ -1032,13 +1089,14 @@ async def cb_approve_all_pending(callback: types.CallbackQuery):
             approved_items.append((vid_id, acc, human_t))
 
         msg = f"✅ <b>Все ролики ({len(approved_items)} шт.) одобрены и поставлены в очередь!</b>\n\n"
-        msg += "📅 <b>Полный график выхода в Instagram (МСК):</b>\n"
+        msg += "📅 <b>Полный график выхода (МСК):</b>\n"
         for vid_id, acc, human_t in approved_items:
-            msg += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>] ⏰ <b>{human_t}</b>\n"
+            badge = get_platform_badge(get_account_platform(acc, cfg))
+            msg += f"• <b>#{vid_id}</b> [{badge} <code>{html.escape(str(acc))}</code>] ⏰ <b>{human_t}</b>\n"
 
         if len(msg) > 3800:
             msg = msg[:3700] + "\n\n<i>... и остальные ролики (см. раздел «📋 Очередь»)</i>"
-        msg += "\n💡 <i>Ролики распределены по дням с учётом суточных лимитов и правил безопасности Instagram.</i>"
+        msg += "\n💡 <i>Ролики распределены по дням с учётом суточных лимитов площадок.</i>"
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="📋 Посмотреть очередь", callback_data="view_approved_queue")],
@@ -1090,14 +1148,24 @@ async def cmd_publish_now(message: types.Message):
         return
 
     now_past = (datetime.datetime.now(timezone.utc) - datetime.timedelta(seconds=5)).isoformat()
-    update_video(vid_id, status="APPROVED", scheduled_at=now_past)
+    if not prepare_video_for_immediate_publish(vid_id, now_past):
+        cur_status = vid.get("status")
+        await message.answer(
+            f"⚠️ Видео #{vid_id} нельзя запустить сейчас — текущий статус: <code>{html.escape(str(cur_status))}</code>\n"
+            f"(для немедленного постинга доступны только готовые ролики в статусе <code>NEEDS_REVIEW</code> или <code>APPROVED</code>).",
+            parse_mode="HTML",
+        )
+        return
+
+    cfg = load_config()
+    acc_name = vid.get("account_name") or "acc1"
+    plat_badge = get_platform_badge(get_account_platform(acc_name, cfg))
     await message.answer(
-        f"🚀 <b>Видео #{vid_id} запущено на немедленную публикацию!</b>\n"
-        f"Идёт обращение к Instagram Graph API. Ожидайте уведомление об успешной публикации.",
+        f"🚀 <b>Видео #{vid_id} ({plat_badge} <code>{html.escape(acc_name)}</code>) запущено на немедленную публикацию!</b>\n"
+        f"Идёт отправка на площадку. Ожидайте уведомление о результате.",
         parse_mode="HTML"
     )
     from modules.publisher import publish_due_video
-    cfg = load_config()
     updated_vid = get_video_by_id(vid_id)
     if updated_vid:
         asyncio.create_task(publish_due_video(updated_vid, cfg))
@@ -1793,51 +1861,59 @@ async def _handle_forwarded_media(message: types.Message, media_obj: Any, is_vid
     label_kind = "Кружок" if is_video_note else "Видео"
     user_caption = message.caption.strip() if message.caption else None
 
-    if existing:
-        ex_id = existing["id"]
-        ex_status = existing.get("status")
-        ex_acc = existing.get("account_name") or "acc1"
+    async def _reply_for_existing(rec: Dict[str, Any], prefix_hint: str = "") -> bool:
+        ex_id = rec["id"]
+        ex_status = rec.get("status")
+        ex_acc = rec.get("account_name") or "acc1"
         if ex_status in ("NEW", "PROCESSING"):
             st_ru = "ожидает рендера" if ex_status == "NEW" else "рендерится прямо сейчас"
             await message.reply(
-                f"⏳ {label_kind} <b>#{ex_id}</b> уже в работе (<code>{st_ru}</code>, профиль <code>{html.escape(ex_acc)}</code>).\n"
+                f"⏳ {prefix_hint}{label_kind} <b>#{ex_id}</b> уже в работе (<code>{st_ru}</code>, профиль <code>{html.escape(ex_acc)}</code>).\n"
                 f"Подождите ~30–60 сек, бот пришлёт результат.",
-                reply_markup=_existing_forward_actions_kb(existing),
+                reply_markup=_existing_forward_actions_kb(rec),
                 parse_mode="HTML",
             )
-            return
+            return True
         if ex_status == "NEEDS_REVIEW":
             await message.reply(
-                f"📋 {label_kind} <b>#{ex_id}</b> уже отрендерен и ждёт вашей проверки (<code>{html.escape(ex_acc)}</code>):",
-                reply_markup=_existing_forward_actions_kb(existing),
+                f"📋 {prefix_hint}{label_kind} <b>#{ex_id}</b> уже отрендерен и ждёт вашей проверки (<code>{html.escape(ex_acc)}</code>):",
+                reply_markup=_existing_forward_actions_kb(rec),
                 parse_mode="HTML",
             )
-            return
+            return True
         if ex_status == "APPROVED":
-            human_t = format_scheduled_time_human(existing.get("scheduled_at"))
+            human_t = format_scheduled_time_human(rec.get("scheduled_at"))
             await message.reply(
-                f"📅 {label_kind} <b>#{ex_id}</b> уже в очереди на выход: <b>{html.escape(human_t)}</b> (<code>{html.escape(ex_acc)}</code>).",
-                reply_markup=_existing_forward_actions_kb(existing),
+                f"📅 {prefix_hint}{label_kind} <b>#{ex_id}</b> уже в очереди на выход: <b>{html.escape(human_t)}</b> (<code>{html.escape(ex_acc)}</code>).",
+                reply_markup=_existing_forward_actions_kb(rec),
                 parse_mode="HTML",
             )
-            return
+            return True
         if ex_status == "POSTED":
             _cache_pending_reforward(ex_id, media_obj.file_id, is_video_note, dur, user_caption)
             await message.reply(
-                f"✅ Этот ролик уже был опубликован ранее (<b>#{ex_id}</b>, IG ID: <code>{html.escape(str(existing.get('ig_media_id') or '—'))}</code>).\n"
+                f"✅ {prefix_hint}Этот ролик уже был опубликован ранее (<b>#{ex_id}</b>, ID: <code>{html.escape(str(rec.get('ig_media_id') or '—'))}</code>).\n"
                 f"Нажмите кнопку ниже, чтобы отрендерить и выложить его заново:",
-                reply_markup=_existing_forward_actions_kb(existing, allow_repost=True),
+                reply_markup=_existing_forward_actions_kb(rec, allow_repost=True),
                 parse_mode="HTML",
             )
-            return
-        # If existing is FAILED / REJECTED, allow seamless re-submission under a fresh unique key
-        source_key = f"{base_source_key}_{int(datetime.datetime.now().timestamp())}"
-    else:
-        source_key = base_source_key
+            return True
+        return False
+
+    if existing and await _reply_for_existing(existing):
+        return
+
+    source_key = (
+        f"{base_source_key}_{int(datetime.datetime.now().timestamp())}"
+        if existing
+        else base_source_key
+    )
 
     dest = RAW_DIR / f"{source_key}.mp4"
     dest.parent.mkdir(parents=True, exist_ok=True)
     await message.bot.download(media_obj, destination=dest)
+
+    pre_crop_hash = await asyncio.to_thread(compute_file_sha256, dest) if dest.exists() else ""
 
     if not is_video_note:
         try:
@@ -1848,29 +1924,78 @@ async def _handle_forwarded_media(message: types.Message, media_obj: Any, is_vid
         except Exception as e:
             logger.warning(f"Error checking white borders on video: {e}")
 
-    from modules.collector import pick_next_account
-    cfg = load_config()
-    account_name = pick_next_account(cfg)
-    vid_id = add_video(
-        source_key=source_key,
-        account_name=account_name,
-        raw_path=str(dest),
-        caption=user_caption,
-        duration=float(dur),
-    )
-    if not vid_id:
-        dest.unlink(missing_ok=True)
-        await message.reply(f"♻️ Этот ролик уже в очереди.")
-        return
+    content_hash = await asyncio.to_thread(compute_file_sha256, dest) if dest.exists() else ""
+    hashes_to_check = [h for h in (content_hash, pre_crop_hash) if h]
 
+    # Cross-source duplicate check: catches circles already collected from channels / input_local / cleared history
+    if not existing and hashes_to_check:
+        for h in hashes_to_check:
+            hash_match = get_video_by_content_hash(h)
+            if hash_match and hash_match.get("status") in ("NEW", "PROCESSING", "NEEDS_REVIEW", "APPROVED", "POSTED"):
+                dest.unlink(missing_ok=True)
+                if await _reply_for_existing(hash_match, prefix_hint="(Найден дубликат по файлу) "):
+                    return
+
+    from modules.collector import pick_accounts_for_distribution
+    cfg = load_config()
+    dist_mode = get_distribution_mode(cfg)
+    targets = pick_accounts_for_distribution(cfg)
     autopilot = bool(cfg.get("autopilot", False) or cfg.get("telegram", {}).get("autopilot", False))
     mode_hint = (
         "⚡ Режим <b>Автопилот</b>: после рендера встанет в график и придёт уведомление с видео/кнопками."
         if autopilot
         else "🛡️ Режим <b>Ручной проверки</b>: после рендера готовое видео придёт сюда в чат."
     )
+
+    if not existing:
+        mark_source_seen(base_source_key)
+
+    import shutil
+    created_items: List[Tuple[int, str, str]] = []
+    skipped_dups = 0
+    for idx, acc in enumerate(targets):
+        plat = get_account_platform(acc, cfg)
+        hash_scope = plat if dist_mode == "crosspost_platforms" else "all"
+        if not existing and any(exists_content_hash(h, platform=hash_scope) for h in hashes_to_check):
+            skipped_dups += 1
+            continue
+
+        is_last = (idx == len(targets) - 1)
+        row_key = source_key if len(targets) == 1 else f"{source_key}__{acc}"
+        if is_last:
+            row_path = dest
+        else:
+            row_path = dest.parent / f"{dest.stem}__{acc}{dest.suffix}"
+            shutil.copy2(dest, row_path)
+
+        vid_id = add_video(
+            source_key=row_key,
+            account_name=acc,
+            raw_path=str(row_path),
+            caption=user_caption,
+            duration=float(dur),
+            content_hash=content_hash or None,
+            platform=hash_scope,
+        )
+        if vid_id:
+            for eh in hashes_to_check:
+                mark_source_seen(f"hash:{hash_scope}:{eh}")
+                mark_source_seen(f"hash:global:{eh}")
+            created_items.append((vid_id, acc, get_platform_badge(plat)))
+        else:
+            row_path.unlink(missing_ok=True)
+
+    if not created_items:
+        dest.unlink(missing_ok=True)
+        if skipped_dups > 0:
+            await message.reply("♻️ Этот ролик уже загружался ранее на все активные площадки (дубликат по SHA-256 пропущен).")
+        else:
+            await message.reply("♻️ Этот ролик уже в очереди.")
+        return
+
+    targets_str = ", ".join(f"<b>#{vid}</b> [{badge} <code>{html.escape(acc)}</code>]" for vid, acc, badge in created_items)
     await message.reply(
-        f"📥 {label_kind} <b>#{vid_id}</b> принят для <code>{html.escape(account_name)}</code> ({dur}с) — отправлен в рендер.\n{mode_hint}",
+        f"📥 {label_kind} принято ({dur}с) → {targets_str} — отправлено в рендер.\n{mode_hint}",
         parse_mode="HTML",
     )
 
@@ -1912,22 +2037,35 @@ async def cb_repost_forwarded(callback: types.CallbackQuery):
             except Exception:
                 pass
 
-        from modules.collector import pick_next_account
+        from modules.collector import pick_accounts_for_distribution
+        import shutil
         cfg = load_config()
-        account_name = pick_next_account(cfg)
-        vid_id = add_video(
-            source_key=source_key,
-            account_name=account_name,
-            raw_path=str(dest),
-            caption=meta.get("caption"),
-            duration=float(meta.get("duration") or 0),
-        )
-        if not vid_id:
+        targets = pick_accounts_for_distribution(cfg)
+        created = []
+        for idx, acc_name in enumerate(targets):
+            is_last = (idx == len(targets) - 1)
+            row_key = source_key if len(targets) == 1 else f"{source_key}__{acc_name}"
+            row_path = dest if is_last else (dest.parent / f"{dest.stem}__{acc_name}{dest.suffix}")
+            if not is_last:
+                shutil.copy2(dest, row_path)
+            vid_id = add_video(
+                source_key=row_key,
+                account_name=acc_name,
+                raw_path=str(row_path),
+                caption=meta.get("caption"),
+                duration=float(meta.get("duration") or 0),
+            )
+            if vid_id:
+                created.append((vid_id, acc_name, get_platform_badge(get_account_platform(acc_name, cfg))))
+            elif not is_last:
+                row_path.unlink(missing_ok=True)
+        if not created:
             dest.unlink(missing_ok=True)
             await callback.answer("Не удалось добавить видео в очередь.")
             return
+        summary = ", ".join(f"<b>#{v}</b> [{b} <code>{html.escape(a)}</code>]" for v, a, b in created)
         await callback.message.answer(
-            f"📥 Повторный рендер <b>#{vid_id}</b> принят для <code>{html.escape(account_name)}</code>!",
+            f"📥 Повторный рендер принят → {summary}!",
             parse_mode="HTML",
         )
         await callback.answer("Отправлено в рендер!")
@@ -1962,7 +2100,7 @@ async def cb_send_rendered_file(callback: types.CallbackQuery):
         if st == "NEEDS_REVIEW":
             kb_rows.append([
                 InlineKeyboardButton(text="✅ В очередь", callback_data=f"approve_{vid_id}"),
-                InlineKeyboardButton(text="🚀 Выложить в Instagram сейчас", callback_data=f"pubnow_{vid_id}"),
+                InlineKeyboardButton(text="🚀 Выложить сейчас", callback_data=f"pubnow_{vid_id}"),
             ])
             kb_rows.append([
                 InlineKeyboardButton(text="✏️ Подпись", callback_data=f"edit_cap_{vid_id}"),
@@ -1970,7 +2108,7 @@ async def cb_send_rendered_file(callback: types.CallbackQuery):
             ])
         else:
             kb_rows.append([
-                InlineKeyboardButton(text="🚀 Выложить в Instagram сейчас", callback_data=f"pubnow_{vid_id}"),
+                InlineKeyboardButton(text="🚀 Выложить сейчас", callback_data=f"pubnow_{vid_id}"),
                 InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
             ])
         kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
@@ -2205,22 +2343,22 @@ async def cb_publish_now(callback: types.CallbackQuery):
             await callback.answer("Ролик не найден.")
             return
 
-        if vid.get("status") in ("PUBLISHING", "POSTED"):
-            await callback.answer("Ролик уже публикуется или опубликован!")
+        now_past = (datetime.datetime.now(timezone.utc) - datetime.timedelta(seconds=5)).isoformat()
+        if not prepare_video_for_immediate_publish(vid_id, now_past):
+            await callback.answer(f"Ролик #{vid_id} в статусе {vid.get('status')} — нельзя запустить прямо сейчас!")
             return
 
-        now_past = (datetime.datetime.now(timezone.utc) - datetime.timedelta(seconds=5)).isoformat()
-        update_video(vid_id, status="APPROVED", scheduled_at=now_past)
-
+        cfg = load_config()
+        acc_name = vid.get("account_name") or "acc1"
+        plat_badge = get_platform_badge(get_account_platform(acc_name, cfg))
         await callback.answer("🚀 Запуск публикации...")
         await callback.message.answer(
-            f"🚀 <b>Видео #{vid_id} запущено на публикацию в Instagram!</b>\n"
-            f"Идёт загрузка и создание Reel. Бот пришлёт отчёт сразу после завершения.",
+            f"🚀 <b>Видео #{vid_id} ({plat_badge} <code>{html.escape(acc_name)}</code>) запущено на публикацию!</b>\n"
+            f"Идёт загрузка на площадку. Бот пришлёт отчёт сразу после завершения.",
             parse_mode="HTML"
         )
 
         from modules.publisher import publish_due_video
-        cfg = load_config()
         updated_vid = get_video_by_id(vid_id)
         if updated_vid:
             asyncio.create_task(publish_due_video(updated_vid, cfg))
@@ -2582,6 +2720,8 @@ async def send_autopilot_forward_notice(bot: Bot, video_record: dict):
         return
     vid_id = video_record["id"]
     acc = video_record.get("account_name") or "acc1"
+    cfg = load_config()
+    badge = get_platform_badge(get_account_platform(acc, cfg))
     human_t = format_scheduled_time_human(video_record.get("scheduled_at"))
     caption = (video_record.get("caption") or "")[:300]
 
@@ -2600,7 +2740,7 @@ async def send_autopilot_forward_notice(bot: Bot, video_record: dict):
             chat_id=admin_id,
             text=(
                 f"⚡ <b>Ролик #{vid_id} отрендерен и поставлен в очередь!</b>\n"
-                f"Профиль: <code>{html.escape(str(acc))}</code>\n"
+                f"Профиль: {badge} <code>{html.escape(str(acc))}</code>\n"
                 f"⏰ <b>Выйдет:</b> <code>{html.escape(human_t)}</code>\n"
                 f"Подпись: <i>{html.escape(caption)}</i>"
             ),
@@ -2641,12 +2781,13 @@ async def send_video_for_review(bot: Bot, video_record: dict):
 
     from modules.config import get_effective_cover_path
     cfg = load_config()
+    badge = get_platform_badge(get_account_platform(acc, cfg))
     effective_cover = get_effective_cover_path(video_record, acc, cfg)
     cover_line = f"\n🖼️ <b>Обложка:</b> <code>{html.escape(effective_cover.name)}</code>" if (effective_cover and effective_cover.exists()) else ""
 
     caption_text = (
-        f"🎬 <b>Новый Reel готов к проверке</b>\n"
-        f"Профиль: <code>{html.escape(str(acc))}</code> (ID #{vid_id})\n"
+        f"🎬 <b>Новый ролик готов к проверке</b>\n"
+        f"Профиль: {badge} <code>{html.escape(str(acc))}</code> (ID #{vid_id})\n"
         f"Подпись: {html.escape(str(caption))}"
         f"{cover_line}\n\n"
         f"<i>💡 Нажмите «✏️ Подпись» или ответьте текстом на это видео, чтобы изменить описание.</i>"

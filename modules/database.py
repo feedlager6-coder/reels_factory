@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 import threading
 from datetime import datetime, timezone, timedelta
@@ -9,6 +10,15 @@ logger = get_logger("database")
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "state.db"
 MSK_TZ = timezone(timedelta(hours=3), name="MSK")
 DB_WRITE_LOCK = threading.RLock()
+
+
+def compute_file_sha256(file_path: Path) -> str:
+    """Computes full-file SHA-256 hex digest in small chunks without loading file into RAM."""
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def get_db_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
@@ -49,6 +59,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
                     qa_score REAL,
                     duration REAL,
                     cover_path TEXT,
+                    content_hash TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -61,6 +72,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 ("cover_path", "TEXT"),
                 ("scheduled_at", "TEXT"),
                 ("account_name", "TEXT"),
+                ("content_hash", "TEXT"),
             ]:
                 try:
                     conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {col_type};")
@@ -110,6 +122,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_status ON videos (status);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_scheduled ON videos (scheduled_at);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_acc ON videos (account_name);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_content_hash ON videos (content_hash);")
             conn.commit()
 
 
@@ -135,8 +148,10 @@ def add_video(
     qa_score: Optional[float] = None,
     cover_path: Optional[str] = None,
     db_path: Optional[Path] = None,
+    content_hash: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> Optional[int]:
-    """Adds a new video record or ignores if duplicate source_key."""
+    """Adds a new video record or ignores if duplicate source_key. Records seen_sources & optional content_hash."""
     now = datetime.now(timezone.utc).isoformat()
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
@@ -145,6 +160,16 @@ def add_video(
                     "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
                     (source_key, now),
                 )
+                if content_hash:
+                    hash_scope = (platform or "all").strip().lower()
+                    conn.execute(
+                        "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                        (f"hash:{hash_scope}:{content_hash}", now),
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                        (f"hash:global:{content_hash}", now),
+                    )
             except Exception:
                 pass
 
@@ -153,9 +178,9 @@ def add_video(
                     """
                     INSERT INTO videos (
                         source_key, account_name, raw_path, caption, status,
-                        duration, qa_score, cover_path, created_at, updated_at
+                        duration, qa_score, cover_path, content_hash, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         source_key,
@@ -166,6 +191,7 @@ def add_video(
                         duration,
                         qa_score,
                         cover_path,
+                        content_hash,
                         now,
                         now,
                     ),
@@ -202,6 +228,87 @@ def exists_source_key(source_key: str, db_path: Optional[Path] = None) -> bool:
             (source_key, source_key),
         ).fetchone()
         return row is not None
+
+
+def exists_content_hash(
+    content_hash: str,
+    platform: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> bool:
+    """Checks whether raw media content_hash was already queued/seen globally or on the target platform."""
+    if not content_hash:
+        return False
+    scope = (platform or "all").strip().lower()
+    keys_to_check = [f"hash:{scope}:{content_hash}", f"hash:global:{content_hash}"]
+    if scope != "all":
+        keys_to_check.append(f"hash:all:{content_hash}")
+    placeholders = ",".join(["?"] * len(keys_to_check))
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            f"SELECT 1 FROM seen_sources WHERE source_key IN ({placeholders}) LIMIT 1;",
+            keys_to_check,
+        ).fetchone()
+        if row is not None:
+            return True
+        if scope == "all":
+            vrow = conn.execute(
+                "SELECT 1 FROM videos WHERE content_hash = ? LIMIT 1;",
+                (content_hash,),
+            ).fetchone()
+            return vrow is not None
+        return False
+
+
+def get_video_by_content_hash(
+    content_hash: str,
+    db_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Returns the latest video record matching content_hash, if any."""
+    if not content_hash:
+        return None
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM videos WHERE content_hash = ? ORDER BY id DESC LIMIT 1;",
+            (content_hash,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def prepare_video_for_immediate_publish(
+    video_id: int,
+    scheduled_at: str,
+    db_path: Optional[Path] = None,
+) -> bool:
+    """
+    Atomically promotes only NEEDS_REVIEW or APPROVED videos to APPROVED with scheduled_at
+    under DB_WRITE_LOCK, preventing concurrent double-publish of PUBLISHING or POSTED rows.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            cur = conn.execute(
+                """
+                UPDATE videos
+                SET status = 'APPROVED', scheduled_at = ?, updated_at = ?
+                WHERE id = ? AND status IN ('NEEDS_REVIEW', 'APPROVED');
+                """,
+                (scheduled_at, now, video_id),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+
+
+def claim_video_for_publishing(video_id: int, db_path: Optional[Path] = None) -> bool:
+    """Atomically transitions video from APPROVED -> PUBLISHING to prevent double publication races."""
+    now = datetime.now(timezone.utc).isoformat()
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            cur = conn.execute(
+                "UPDATE videos SET status = 'PUBLISHING', updated_at = ? WHERE id = ? AND status = 'APPROVED';",
+                (now, video_id),
+            )
+            conn.commit()
+            return cur.rowcount == 1
 
 
 def count_active_queue(db_path: Optional[Path] = None) -> int:
@@ -514,11 +621,28 @@ def get_daily_posted_count(account_name: Optional[str] = None, target_date: Opti
     """Returns number of videos posted on the given date (default: today MSK YYYY-MM-DD), converting UTC timestamps to MSK."""
     if target_date is None:
         target_date = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
+    try:
+        # Filter in SQL to the target MSK calendar day +- 1 day (in ISO UTC) to avoid scanning old history
+        day_start = datetime.strptime(target_date, "%Y-%m-%d").replace(tzinfo=MSK_TZ) - timedelta(hours=12)
+        min_utc_iso = day_start.astimezone(timezone.utc).isoformat()
+    except Exception:
+        min_utc_iso = ""
+
     with get_db_connection(db_path) as conn:
-        if account_name:
+        if account_name and min_utc_iso:
+            cur = conn.execute(
+                "SELECT updated_at FROM videos WHERE status = 'POSTED' AND account_name = ? AND updated_at >= ?",
+                (account_name, min_utc_iso),
+            )
+        elif account_name:
             cur = conn.execute(
                 "SELECT updated_at FROM videos WHERE status = 'POSTED' AND account_name = ?",
                 (account_name,),
+            )
+        elif min_utc_iso:
+            cur = conn.execute(
+                "SELECT updated_at FROM videos WHERE status = 'POSTED' AND updated_at >= ?",
+                (min_utc_iso,),
             )
         else:
             cur = conn.execute(

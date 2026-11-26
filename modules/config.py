@@ -159,13 +159,20 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
         now_ts = time.time()
         if rendered_dir.exists():
             try:
+                has_active_render = False
                 try:
                     from modules.database import get_db_connection
                     with get_db_connection() as conn:
                         rows = conn.execute(
-                            "SELECT rendered_path FROM videos WHERE status IN ('PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING') AND rendered_path IS NOT NULL"
+                            "SELECT status, rendered_path FROM videos WHERE status IN ('PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')"
                         ).fetchall()
                         for r in rows:
+                            try:
+                                keys = r.keys() if hasattr(r, "keys") else []
+                                if "status" in keys and r["status"] == "PROCESSING":
+                                    has_active_render = True
+                            except Exception:
+                                pass
                             rp = r["rendered_path"]
                             if rp:
                                 p_obj = Path(rp)
@@ -188,6 +195,8 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
                     try:
                         resolved_f = f.resolve()
                         if resolved_f in active_rendered:
+                            continue
+                        if has_active_render and not f.name.startswith("test_reel_"):
                             continue
                         # Protect any rendered file created or touched within grace window
                         if grace_sec > 0 and (now_ts - f.stat().st_mtime) < grace_sec:
@@ -285,7 +294,7 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
         # 6. Safety catch: remove large temporary files (> 25 MB) on volume
         # NEVER delete active rendered videos, raw queue circles, databases, user assets, or fresh files (< 10 min)!
         try:
-            protected_dirs = {"backgrounds", "music", "fonts", "covers", "assets", "uploads"}
+            protected_dirs = {"backgrounds", "music", "fonts", "covers", "assets", "uploads", "input_local"}
             for f in resolved.rglob("*"):
                 if f.is_file():
                     res_path = f.resolve()
@@ -397,12 +406,19 @@ def get_volume_breakdown() -> Dict[str, Any]:
     except Exception:
         phys_total_mb, phys_used_mb, phys_free_mb = 500.0, data_total_mb, max(0.0, 500.0 - data_total_mb)
 
-    # 500 MB volume semantics:
-    # If host disk is large (e.g. dev desktop / unbounded container), cap total at 500 MB and used at data_total_mb
-    if phys_total_mb > 1000.0:
-        total_mb = 500.0
+    # 500 MB volume semantics ONLY when actually on a small/Railway volume or explicitly capped via VOLUME_LIMIT_MB.
+    # On larger dedicated VPS/servers, expose real disk capacity so multi-account scaling is never artificially halted.
+    explicit_limit = os.getenv("VOLUME_LIMIT_MB", "").strip()
+    is_railway = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_VOLUME_MOUNT_PATH"))
+    if explicit_limit and explicit_limit.replace(".", "", 1).isdigit():
+        total_mb = float(explicit_limit)
         used_mb = data_total_mb
         free_mb = max(0.0, round(total_mb - used_mb, 1))
+        used_pct = round((used_mb / total_mb) * 100, 1) if total_mb > 0 else 0.0
+    elif (is_railway and phys_total_mb > 50000.0) or phys_total_mb <= 1000.0:
+        total_mb = 500.0 if phys_total_mb > 1000.0 else phys_total_mb
+        used_mb = data_total_mb if phys_total_mb > 1000.0 else phys_used_mb
+        free_mb = max(0.0, round(total_mb - used_mb, 1)) if phys_total_mb > 1000.0 else phys_free_mb
         used_pct = round((used_mb / total_mb) * 100, 1) if total_mb > 0 else 0.0
     else:
         total_mb = phys_total_mb
@@ -638,16 +654,29 @@ def get_telegram_channels(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
     return []
 
 
+def _canonicalize_channel_entry(raw: str) -> str:
+    """Canonicalizes Telegram channel names: lowercase public handles, preserve +InviteHash case."""
+    import re
+    s = str(raw or "").strip()
+    s = re.sub(r"^https?://(t\.me|telegram\.me)/(s/)?", "", s)
+    if s.startswith("joinchat/"):
+        s = "+" + s[len("joinchat/"):]
+    s = s.lstrip("@").split("/")[0].split("?")[0].strip()
+    if s and not s.startswith("+"):
+        s = s.lower()
+    return s
+
+
 def add_telegram_channel(channel: str) -> bool:
     """Adds a telegram channel to config.yaml (and data/config.yaml) and saves it."""
-    clean = channel.strip().lstrip("@")
+    clean = _canonicalize_channel_entry(channel)
     if not clean:
         return False
     cfg = load_config()
     if "telegram" not in cfg or not isinstance(cfg["telegram"], dict):
         cfg["telegram"] = {}
     channels = list(cfg["telegram"].get("channels", []))
-    cleaned_existing = [str(c).strip().lstrip("@") for c in channels]
+    cleaned_existing = [_canonicalize_channel_entry(c) for c in channels]
     if clean not in cleaned_existing:
         channels.append(clean)
         cfg["telegram"]["channels"] = channels
@@ -660,7 +689,7 @@ def add_telegram_channel(channel: str) -> bool:
                 if "telegram" not in root_data:
                     root_data["telegram"] = {}
                 root_channels = list(root_data["telegram"].get("channels", []))
-                if clean not in [str(c).strip().lstrip("@") for c in root_channels]:
+                if clean not in [_canonicalize_channel_entry(c) for c in root_channels]:
                     root_channels.append(clean)
                     root_data["telegram"]["channels"] = root_channels
                     with open(root_cfg_path, "w", encoding="utf-8") as f:
@@ -673,12 +702,12 @@ def add_telegram_channel(channel: str) -> bool:
 
 def remove_telegram_channel(channel: str) -> bool:
     """Removes a telegram channel from config.yaml and saves it."""
-    clean = channel.strip().lstrip("@")
+    clean = _canonicalize_channel_entry(channel)
     cfg = load_config()
     if "telegram" not in cfg or not isinstance(cfg["telegram"], dict):
         return False
     channels = list(cfg["telegram"].get("channels", []))
-    new_channels = [c for c in channels if str(c).strip().lstrip("@") != clean]
+    new_channels = [c for c in channels if _canonicalize_channel_entry(c) != clean]
     if len(new_channels) != len(channels):
         cfg["telegram"]["channels"] = new_channels
         save_config(cfg)
@@ -689,7 +718,7 @@ def remove_telegram_channel(channel: str) -> bool:
                     root_data = yaml.safe_load(f) or {}
                 if "telegram" in root_data and "channels" in root_data["telegram"]:
                     root_data["telegram"]["channels"] = [
-                        c for c in root_data["telegram"]["channels"] if str(c).strip().lstrip("@") != clean
+                        c for c in root_data["telegram"]["channels"] if _canonicalize_channel_entry(c) != clean
                     ]
                     with open(root_cfg_path, "w", encoding="utf-8") as f:
                         yaml.safe_dump(root_data, f, allow_unicode=True, sort_keys=False)
@@ -799,11 +828,15 @@ def get_available_backgrounds(account_name: str, cfg: Optional[Dict[str, Any]] =
                         candidates.append(p)
 
     if not candidates:
-        # Fallback to any non-hidden background in assets/backgrounds
-        for p in list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mp4")) + list((PROJECT_ROOT / "assets" / "backgrounds").glob("*/*.mov")):
-            if p.name not in seen and not is_asset_hidden("backgrounds", p, cfg):
-                seen.add(p.name)
-                candidates.append(p)
+        # Fallback to any non-hidden background in data/uploads/backgrounds or assets/backgrounds
+        for base_dir in (PROJECT_ROOT / "data" / "uploads" / "backgrounds", PROJECT_ROOT / "assets" / "backgrounds"):
+            if not base_dir.exists():
+                continue
+            for ext in ("*.mp4", "*.mov"):
+                for p in base_dir.glob(f"*/{ext}"):
+                    if p.name not in seen and not is_asset_hidden("backgrounds", p, cfg):
+                        seen.add(p.name)
+                        candidates.append(p)
 
     return candidates
 
@@ -836,28 +869,15 @@ def get_available_music(cfg: Optional[Dict[str, Any]] = None) -> List[Path]:
 
 
 def get_data_dir_stats() -> Dict[str, Any]:
-    """Calculates disk usage of data/ folder against 500 MB limit."""
-    data_dir = PROJECT_ROOT / "data"
-    total_bytes = 0
-    if data_dir.exists():
-        for root, _, files in os.walk(data_dir):
-            for f in files:
-                try:
-                    fp = os.path.join(root, f)
-                    if os.path.isfile(fp):
-                        total_bytes += os.path.getsize(fp)
-                except Exception:
-                    pass
-
-    limit_mb = 500
-    used_mb = round(total_bytes / (1024 * 1024), 2)
-    percent = round((used_mb / limit_mb) * 100, 1) if limit_mb > 0 else 0.0
-
+    """Calculates disk usage statistics delegating to get_volume_breakdown() for full VPS scaling."""
+    vb = get_volume_breakdown()
+    limit_mb = vb.get("total_mb", 500.0)
+    used_mb = vb.get("used_mb", 0.0)
     return {
         "used_mb": used_mb,
         "limit_mb": limit_mb,
-        "free_mb": max(0.0, round(limit_mb - used_mb, 2)),
-        "percent": percent,
+        "free_mb": vb.get("free_mb", 0.0),
+        "percent": vb.get("used_pct", 0.0),
     }
 
 
@@ -1006,3 +1026,42 @@ def get_effective_cover_path(
         return chosen
 
     return None
+
+
+SUPPORTED_PLATFORMS = ("instagram", "vk", "youtube")
+
+
+def get_account_platform(account_name: Optional[str], cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Returns normalized platform for account ('instagram', 'vk', or 'youtube'). Defaults to 'instagram'."""
+    if not account_name:
+        return "instagram"
+    if cfg is None:
+        cfg = load_config()
+    acc_cfg = cfg.get("accounts", {}).get(account_name, {})
+    plat = str(acc_cfg.get("platform", "")).strip().lower()
+    if plat in SUPPORTED_PLATFORMS:
+        return plat
+    low = account_name.strip().lower()
+    if low.startswith("vk"):
+        return "vk"
+    if low.startswith("yt") or low.startswith("youtube"):
+        return "youtube"
+    return "instagram"
+
+
+def get_platform_badge(platform: str) -> str:
+    """Returns human-readable icon + label for platform."""
+    p = (platform or "instagram").strip().lower()
+    if p == "vk":
+        return "💙 VK"
+    if p == "youtube":
+        return "▶️ YouTube"
+    return "📸 IG"
+
+
+def get_distribution_mode(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Returns video distribution mode across configured accounts: 'round_robin' or 'crosspost_platforms'."""
+    if cfg is None:
+        cfg = load_config()
+    mode = str(cfg.get("distribution_mode", cfg.get("telegram", {}).get("distribution_mode", "round_robin"))).strip().lower()
+    return mode if mode in ("round_robin", "crosspost_platforms") else "round_robin"

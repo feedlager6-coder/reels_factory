@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 import requests
 
-from modules.config import PROJECT_ROOT, get_logger, load_config, resolve_project_path
+from modules.config import PROJECT_ROOT, get_account_platform, get_logger, load_config, resolve_project_path
 from modules.database import (
     DB_WRITE_LOCK,
+    claim_video_for_publishing,
     get_account_state,
     get_daily_posted_count,
     get_daily_scheduled_count,
@@ -67,6 +68,10 @@ class InstagramTransientError(Exception):
     pass
 
 
+PublishFatalError = InstagramPublishError
+PublishTransientError = InstagramTransientError
+
+
 def _parse_active_hours(hours_str: str) -> tuple[int, int]:
     """Parses 'HH:MM-HH:MM' into (start_h, end_h), treating '00:00' end as 24."""
     try:
@@ -98,6 +103,7 @@ def prepare_meta_compliant_cover(
     cover_path: Path,
     target_size: Tuple[int, int] = (1080, 1920),
     output_path: Optional[Path] = None,
+    max_bytes: int = 8 * 1024 * 1024,
 ) -> Optional[Path]:
     """
     Ensures cover image matches strict Meta Reels Cover specs before public URL generation:
@@ -126,7 +132,7 @@ def prepare_meta_compliant_cover(
                 and not img.info.get("icc_profile")
                 and not img.info.get("exif")
                 and not img.info.get("adobe")
-                and cover_path.stat().st_size < 8 * 1024 * 1024
+                and cover_path.stat().st_size < max_bytes
             )
             if is_compliant_jpg:
                 return cover_path
@@ -173,7 +179,7 @@ def prepare_meta_compliant_cover(
 
             for q in (88, 75, 60):
                 clean_img.save(norm_path, "JPEG", quality=q, subsampling=2, progressive=False, optimize=True)
-                if norm_path.stat().st_size < 8 * 1024 * 1024:
+                if norm_path.stat().st_size < max_bytes:
                     break
             return norm_path
     except Exception as e:
@@ -319,6 +325,371 @@ def publish_reel(
             _format_meta_error("Publish failed", d3, http_status=getattr(r3, "status_code", None))
         )
     return d3["id"]
+
+
+def _extract_video_title(caption: str, max_len: int = 100, default: str = "Новый ролик") -> str:
+    """Extracts a clean single-line title from caption within platform length limits."""
+    lines = [ln.strip() for ln in (caption or "").splitlines() if ln.strip()]
+    raw = lines[0] if lines else default
+    if len(raw) <= max_len:
+        return raw
+    return raw[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def _check_vk_json_error(payload: Any, step_name: str, http_status: Optional[int] = None) -> None:
+    if isinstance(payload, dict) and ("error" in payload or "error_code" in payload):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            code = err.get("error_code")
+            msg = err.get("error_msg") or str(err)
+        else:
+            code = payload.get("error_code")
+            msg = str(err or payload.get("error_msg") or payload)
+        status_tag = f" [HTTP {http_status}, VK Code {code}]" if code else f" [HTTP {http_status}]"
+        full = f"VK {step_name} failed{status_tag}: {msg}"
+        if code in (1, 6, 9, 10) or (isinstance(http_status, int) and http_status >= 500):
+            raise PublishTransientError(full)
+        raise PublishFatalError(full)
+    if isinstance(http_status, int) and http_status >= 500:
+        raise PublishTransientError(f"VK {step_name} HTTP {http_status}: {str(payload)[:200]}")
+
+
+def publish_vk_video(
+    video_path: Path,
+    caption: str,
+    access_token: str,
+    group_id: Optional[str] = None,
+    upload_mode: str = "video",
+    wallpost: bool = True,
+) -> str:
+    """
+    Uploads and publishes an MP4 video to VK Video (video.save) or VK Clips (shortVideo.create -> publish).
+    Returns canonical identifier 'vk:{owner_id}_{video_id}'.
+    """
+    if not video_path.exists():
+        raise PublishFatalError(f"VK upload file missing: {video_path}")
+    token = (access_token or "").strip()
+    if not token:
+        raise PublishFatalError("VK access_token is empty")
+
+    api_base = "https://api.vk.ru/method"
+    api_ver = "5.199"
+    clean_gid = ""
+    if group_id:
+        digits = "".join(ch for ch in str(group_id).strip().lstrip("-") if ch.isdigit())
+        clean_gid = digits
+
+    mode = (upload_mode or "video").strip().lower()
+    title = _extract_video_title(caption, max_len=128, default="Новый ролик")
+
+    if mode == "clips":
+        # VK Clips flow: shortVideo.create -> upload -> encodeProgress -> shortVideo.edit -> shortVideo.publish
+        file_size = video_path.stat().st_size
+        create_params: Dict[str, Any] = {
+            "access_token": token,
+            "v": api_ver,
+            "file_size": file_size,
+            "wallpost": 1 if wallpost else 0,
+        }
+        if clean_gid:
+            create_params["group_id"] = int(clean_gid)
+        try:
+            r1 = requests.post(f"{api_base}/shortVideo.create", data=create_params, timeout=30)
+            d1 = r1.json()
+        except requests.exceptions.RequestException as e:
+            raise PublishTransientError(f"VK network error in shortVideo.create: {e}")
+        except Exception as e:
+            raise PublishTransientError(f"VK invalid response in shortVideo.create: {e}")
+        _check_vk_json_error(d1, "shortVideo.create", r1.status_code)
+        resp1 = d1.get("response") or {}
+        upload_url = resp1.get("upload_url")
+        video_id = resp1.get("video_id")
+        owner_id = resp1.get("owner_id")
+        if not upload_url or video_id is None or owner_id is None:
+            raise PublishFatalError(f"VK shortVideo.create missing upload_url/ids: {d1}")
+
+        try:
+            with open(video_path, "rb") as vf:
+                r2 = requests.post(upload_url, files={"file": (video_path.name, vf, "video/mp4")}, timeout=300)
+        except requests.exceptions.RequestException as e:
+            raise PublishTransientError(f"VK upload binary network error (clips): {e}")
+        if r2.status_code >= 500:
+            raise PublishTransientError(f"VK clip upload server HTTP {r2.status_code}: {r2.text[:200]}")
+        if not r2.ok:
+            raise PublishFatalError(f"VK clip upload HTTP {r2.status_code}: {r2.text[:200]}")
+        try:
+            d2_clip = r2.json() if getattr(r2, "content", None) else {}
+        except Exception:
+            d2_clip = {}
+        _check_vk_json_error(d2_clip, "shortVideo.upload", r2.status_code)
+
+        for _ in range(6):
+            time.sleep(5)
+            try:
+                rp = requests.post(
+                    f"{api_base}/shortVideo.encodeProgress",
+                    data={"access_token": token, "v": api_ver, "owner_id": owner_id, "video_id": video_id},
+                    timeout=15,
+                )
+                dp = rp.json()
+                resp_p = dp.get("response") or {}
+                st = resp_p.get("status")
+                if st in ("ready", "finished", "published") or resp_p.get("is_ready") in (1, True) or resp_p.get("percents") == 100:
+                    break
+            except Exception:
+                continue
+
+        try:
+            r_edit = requests.post(
+                f"{api_base}/shortVideo.edit",
+                data={
+                    "access_token": token,
+                    "v": api_ver,
+                    "owner_id": owner_id,
+                    "video_id": video_id,
+                    "description": (caption or title)[:4000],
+                    "privacy_view": "all",
+                    "can_make_duet": 1,
+                },
+                timeout=20,
+            )
+            try:
+                d_edit = r_edit.json()
+                if isinstance(d_edit, dict) and "error" in d_edit:
+                    logger.warning(f"VK shortVideo.edit API warning: {d_edit['error']}")
+            except Exception:
+                pass
+        except Exception as edit_err:
+            logger.warning(f"VK shortVideo.edit warning: {edit_err}")
+
+        try:
+            r3 = requests.post(
+                f"{api_base}/shortVideo.publish",
+                data={
+                    "access_token": token,
+                    "v": api_ver,
+                    "owner_id": owner_id,
+                    "video_id": video_id,
+                    "license_agree": 1,
+                    "wallpost": 1 if wallpost else 0,
+                },
+                timeout=30,
+            )
+            d3 = r3.json()
+        except requests.exceptions.RequestException as e:
+            raise PublishTransientError(f"VK network error in shortVideo.publish: {e}")
+        except Exception as e:
+            raise PublishTransientError(f"VK invalid response in shortVideo.publish: {e}")
+        _check_vk_json_error(d3, "shortVideo.publish", r3.status_code)
+        return f"vk:{owner_id}_{video_id}"
+
+    # Default official VK Video API: video.save -> multipart upload_url
+    save_params: Dict[str, Any] = {
+        "access_token": token,
+        "v": api_ver,
+        "name": title,
+        "description": (caption or "")[:5000],
+        "is_private": 0,
+        "wallpost": 1 if wallpost else 0,
+    }
+    if clean_gid:
+        save_params["group_id"] = int(clean_gid)
+
+    try:
+        r1 = requests.post(f"{api_base}/video.save", data=save_params, timeout=30)
+        d1 = r1.json()
+    except requests.exceptions.RequestException as e:
+        raise PublishTransientError(f"VK network error in video.save: {e}")
+    except Exception as e:
+        raise PublishTransientError(f"VK invalid response in video.save: {e}")
+
+    _check_vk_json_error(d1, "video.save", r1.status_code)
+    resp1 = d1.get("response") or {}
+    upload_url = resp1.get("upload_url")
+    video_id = resp1.get("video_id")
+    owner_id = resp1.get("owner_id")
+    if not upload_url or video_id is None or owner_id is None:
+        raise PublishFatalError(f"VK video.save missing upload_url/ids: {d1}")
+
+    try:
+        with open(video_path, "rb") as vf:
+            r2 = requests.post(
+                upload_url,
+                files={"video_file": (video_path.name, vf, "video/mp4")},
+                timeout=300,
+            )
+    except requests.exceptions.RequestException as e:
+        raise PublishTransientError(f"VK upload binary network error: {e}")
+
+    if r2.status_code >= 500:
+        raise PublishTransientError(f"VK upload server HTTP {r2.status_code}: {r2.text[:200]}")
+    if not r2.ok:
+        raise PublishFatalError(f"VK upload binary HTTP {r2.status_code}: {r2.text[:200]}")
+
+    try:
+        d2 = r2.json() if r2.content else {}
+    except Exception:
+        d2 = {}
+    _check_vk_json_error(d2, "video.upload", r2.status_code)
+
+    return f"vk:{owner_id}_{video_id}"
+
+
+def get_youtube_access_token(client_id: str, client_secret: str, refresh_token: str) -> str:
+    """Exchanges Google OAuth2 refresh_token for a fresh YouTube Data API v3 access_token."""
+    if not (client_id and client_secret and refresh_token):
+        raise PublishFatalError("YouTube OAuth2 credentials incomplete (client_id/client_secret/refresh_token)")
+    try:
+        resp = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": client_id.strip(),
+                "client_secret": client_secret.strip(),
+                "refresh_token": refresh_token.strip(),
+                "grant_type": "refresh_token",
+            },
+            timeout=20,
+        )
+    except requests.exceptions.RequestException as e:
+        raise PublishTransientError(f"YouTube OAuth2 network error: {e}")
+
+    try:
+        data = resp.json()
+    except Exception:
+        data = {"raw": resp.text[:200]}
+
+    if resp.status_code >= 500 or resp.status_code == 429:
+        raise PublishTransientError(f"YouTube OAuth2 HTTP {resp.status_code}: {data}")
+    if not resp.ok or "access_token" not in data:
+        err_code = data.get("error", "") if isinstance(data, dict) else ""
+        err_desc = data.get("error_description", "") if isinstance(data, dict) else str(data)
+        raise PublishFatalError(f"YouTube OAuth2 failed ({err_code or resp.status_code}): {err_desc}")
+    return str(data["access_token"])
+
+
+def publish_youtube_short(
+    video_path: Path,
+    caption: str,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    privacy_status: str = "public",
+    category_id: str = "22",
+    cover_path: Optional[Path] = None,
+) -> str:
+    """
+    Uploads a vertical short MP4 to YouTube Data API v3 as a YouTube Short via resumable upload.
+    Returns canonical identifier 'yt:{youtube_video_id}'.
+    """
+    if not video_path.exists():
+        raise PublishFatalError(f"YouTube upload file missing: {video_path}")
+
+    access_token = get_youtube_access_token(client_id, client_secret, refresh_token)
+    file_size = video_path.stat().st_size
+
+    clean_caption = (caption or "").replace("<", "").replace(">", "").strip()
+    title = _extract_video_title(clean_caption, max_len=100, default="New Short #Shorts")
+    if "#shorts" not in (title + " " + clean_caption).lower():
+        if len(title) + 8 <= 100:
+            title = f"{title} #Shorts"
+        else:
+            title = title[:91].rstrip() + " #Shorts"
+    description = clean_caption if "#shorts" in clean_caption.lower() else (f"{clean_caption}\n\n#Shorts" if clean_caption else "#Shorts")
+
+    import re as _re
+    tags = ["Shorts"]
+    for ht in _re.findall(r"#([A-Za-z0-9_А-Яа-яёЁ]+)", clean_caption):
+        if ht.lower() != "shorts" and ht not in tags:
+            tags.append(ht)
+        if len(tags) >= 15:
+            break
+
+    privacy = privacy_status if privacy_status in ("public", "unlisted", "private") else "public"
+    metadata = {
+        "snippet": {
+            "title": title,
+            "description": description[:5000],
+            "tags": tags,
+            "categoryId": str(category_id or "22"),
+        },
+        "status": {
+            "privacyStatus": privacy,
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+
+    init_url = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status"
+    init_headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Length": str(file_size),
+        "X-Upload-Content-Type": "video/mp4",
+    }
+    try:
+        r1 = requests.post(init_url, headers=init_headers, json=metadata, timeout=30)
+    except requests.exceptions.RequestException as e:
+        raise PublishTransientError(f"YouTube resumable init network error: {e}")
+
+    if r1.status_code in (429, 500, 502, 503, 504):
+        raise PublishTransientError(f"YouTube API temporary HTTP {r1.status_code}: {r1.text[:250]}")
+    if r1.status_code not in (200, 201):
+        raise PublishFatalError(f"YouTube resumable init failed [HTTP {r1.status_code}]: {r1.text[:300]}")
+
+    upload_uri = r1.headers.get("Location")
+    if not upload_uri:
+        raise PublishFatalError("YouTube resumable init missing Location header")
+
+    try:
+        with open(video_path, "rb") as vf:
+            r2 = requests.put(
+                upload_uri,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Length": str(file_size),
+                    "Content-Type": "video/mp4",
+                },
+                data=vf,
+                timeout=300,
+            )
+    except requests.exceptions.RequestException as e:
+        raise PublishTransientError(f"YouTube binary upload network error: {e}")
+
+    if r2.status_code in (429, 500, 502, 503, 504):
+        raise PublishTransientError(f"YouTube binary upload temporary HTTP {r2.status_code}")
+    try:
+        d2 = r2.json() if r2.content else {}
+    except Exception:
+        d2 = {"raw": r2.text[:200]}
+
+    if r2.status_code not in (200, 201) or not isinstance(d2, dict) or not d2.get("id"):
+        raise PublishFatalError(f"YouTube upload failed [HTTP {r2.status_code}]: {d2}")
+
+    yt_video_id = str(d2["id"])
+
+    # Best-effort custom thumbnail upload (channels without phone verification return 403; never fail video publish; YouTube limit 2 MB)
+    if cover_path and cover_path.exists():
+        norm_thumb = prepare_meta_compliant_cover(cover_path, (1080, 1920), max_bytes=2 * 1024 * 1024)
+        try:
+            if norm_thumb and norm_thumb.exists():
+                with open(norm_thumb, "rb") as tf:
+                    rt = requests.post(
+                        f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={yt_video_id}&uploadType=media",
+                        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "image/jpeg"},
+                        data=tf,
+                        timeout=30,
+                    )
+                if not rt.ok:
+                    logger.info(f"ℹ️ YouTube custom thumbnail skipped [HTTP {rt.status_code}] (Shorts feed uses frame automatically).")
+        except Exception as thumb_err:
+            logger.info(f"ℹ️ YouTube custom thumbnail optional upload skipped: {thumb_err}")
+        finally:
+            if norm_thumb and norm_thumb != cover_path and norm_thumb.exists():
+                try:
+                    norm_thumb.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    return f"yt:{yt_video_id}"
 
 
 def refresh_long_lived_token(access_token: str) -> dict:
@@ -727,14 +1098,11 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
     rendered_path_str = video_record.get("rendered_path")
     caption = video_record.get("caption", "")
 
-    # Atomic protection against double publication / race conditions
-    cur_rec = get_video_by_id(vid_id, db_path=db_path)
-    if not cur_rec or cur_rec.get("status") in ("PUBLISHING", "POSTED"):
-        logger.info(f"⚠️ Video #{vid_id} is already in state '{cur_rec.get('status') if cur_rec else 'None'}'. Skipping.")
+    # Atomic claim (APPROVED -> PUBLISHING) so concurrent manual & worker ticks never double-publish
+    if not claim_video_for_publishing(vid_id, db_path=db_path):
+        cur_rec = get_video_by_id(vid_id, db_path=db_path)
+        logger.info(f"⚠️ Video #{vid_id} could not be claimed (status='{cur_rec.get('status') if cur_rec else 'None'}'). Skipping.")
         return False
-
-    # Immediately lock video in PUBLISHING state
-    update_video(vid_id, status="PUBLISHING", db_path=db_path)
 
     rendered_path = resolve_project_path(rendered_path_str)
     if not rendered_path or not rendered_path.exists():
@@ -749,31 +1117,201 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
         update_video(vid_id, status="APPROVED", db_path=db_path)
         return False
 
-    # Get credentials for this account (aligned with collector.is_account_configured)
-    def _get_acc_env(key_suffix: str) -> str:
-        val = os.getenv(f"IG_{account_name.upper()}_{key_suffix}", "").strip()
+    # Get credentials helper across platforms
+    sanitized_acc = account_name.upper().replace(".", "_").replace("-", "_")
+
+    def _get_acc_env(prefix: str, key_suffix: str) -> str:
+        val = os.getenv(f"{prefix}_{account_name.upper()}_{key_suffix}", "").strip()
         if not val:
-            sanitized = account_name.upper().replace(".", "_").replace("-", "_")
-            val = os.getenv(f"IG_{sanitized}_{key_suffix}", "").strip()
+            val = os.getenv(f"{prefix}_{sanitized_acc}_{key_suffix}", "").strip()
         return val
 
     all_accounts = cfg.get("accounts", {})
     acc_dict = all_accounts.get(account_name, {})
     creds_dict = acc_dict.get("credentials", {}) if isinstance(acc_dict.get("credentials"), dict) else {}
+    platform = get_account_platform(account_name, cfg)
 
+    from modules.config import get_effective_cover_path, get_platform_badge
+    effective_cover = get_effective_cover_path(video_record, account_name, cfg)
+
+    # Branch cleanly by platform: VK Video/Clips & YouTube Shorts upload binary directly without public R2 URLs!
+    if platform == "vk":
+        vk_accs = [a for a in all_accounts.keys() if get_account_platform(a, cfg) == "vk"]
+        vk_token = (
+            _get_acc_env("VK", "ACCESS_TOKEN")
+            or str(acc_dict.get("vk_access_token", "")).strip()
+            or str(creds_dict.get("vk_access_token", "")).strip()
+            or (os.getenv("VK_ACCESS_TOKEN", "").strip() if len(vk_accs) <= 1 else "")
+        )
+        vk_group_id = (
+            _get_acc_env("VK", "GROUP_ID")
+            or str(acc_dict.get("vk_group_id", "")).strip()
+            or str(creds_dict.get("vk_group_id", "")).strip()
+            or (os.getenv("VK_GROUP_ID", "").strip() if len(vk_accs) <= 1 else "")
+        )
+        vk_mode = str(acc_dict.get("vk_upload_mode", "video")).strip().lower()
+        vk_wallpost = bool(acc_dict.get("vk_wallpost", True))
+
+        if not vk_token:
+            logger.warning(f"⚠️ VK credentials missing for {account_name} (VK_{sanitized_acc}_ACCESS_TOKEN)")
+            update_video(vid_id, status="APPROVED", error_msg=f"VK access_token missing for {account_name}", db_path=db_path)
+            return False
+
+        logger.info(f"📤 [Publisher/VK] Uploading video ID {vid_id} -> {account_name} (mode={vk_mode})...")
+        try:
+            media_id = await asyncio.to_thread(
+                publish_vk_video,
+                video_path=rendered_path,
+                caption=caption,
+                access_token=vk_token,
+                group_id=vk_group_id or None,
+                upload_mode=vk_mode,
+                wallpost=vk_wallpost,
+            )
+            now_str = datetime.datetime.now(timezone.utc).isoformat()
+            update_video(vid_id, status="POSTED", ig_media_id=media_id, db_path=db_path)
+            update_account_state(account_name, last_post_at=now_str, db_path=db_path)
+            rendered_path.unlink(missing_ok=True)
+            rendered_path.with_suffix(".thumb.jpg").unlink(missing_ok=True)
+
+            vk_ref = media_id.removeprefix("vk:")
+            vk_link = f"https://vk.com/{'clip' if vk_mode == 'clips' else 'video'}{vk_ref}"
+            posted_today = get_daily_posted_count(account_name=account_name, db_path=db_path)
+            target_ppd = max(1, int(acc_dict.get("posts_per_day", 3)))
+            await send_telegram_alert(
+                f"💙 <b>Новый ролик #{vid_id} опубликован в VK!</b>\n"
+                f"Профиль: <code>{html.escape(account_name)}</code> ({get_platform_badge(platform)})\n"
+                f"Ссылка: {html.escape(vk_link)}\n\n"
+                f"📊 <b>Выложено сегодня:</b> {posted_today} из {target_ppd} роликов."
+            )
+            return True
+        except PublishTransientError as e:
+            err_msg = str(e)
+            logger.warning(f"⏳ [Publisher/VK] Transient error (video #{vid_id} kept APPROVED): {err_msg}")
+            update_video(vid_id, status="APPROVED", error_msg=err_msg, db_path=db_path)
+            return False
+        except PublishFatalError as e:
+            err_msg = str(e)
+            logger.error(f"❌ [Publisher/VK] Fatal error: {err_msg}")
+            set_account_paused(account_name, True, reason=err_msg, db_path=db_path)
+            update_video(vid_id, status="APPROVED", error_msg=err_msg, db_path=db_path)
+            await send_telegram_alert(
+                f"Аккаунт <code>{html.escape(account_name)}</code> ({get_platform_badge(platform)}) поставлен на паузу:\n"
+                f"<code>{html.escape(err_msg[:500])}</code>"
+            )
+            return False
+        except Exception as e:
+            err_msg = str(e)
+            logger.error(f"❌ [Publisher/VK] Unexpected error: {err_msg}", exc_info=True)
+            update_video(vid_id, status="FAILED", error_msg=err_msg, db_path=db_path)
+            rendered_path.unlink(missing_ok=True)
+            rendered_path.with_suffix(".thumb.jpg").unlink(missing_ok=True)
+            await send_telegram_alert(
+                f"❌ <b>Неожиданная ошибка публикации VK #{vid_id}</b> (<code>{html.escape(account_name)}</code>):\n"
+                f"<code>{html.escape(err_msg[:300])}</code>"
+            )
+            return False
+
+    if platform == "youtube":
+        yt_accs = [a for a in all_accounts.keys() if get_account_platform(a, cfg) == "youtube"]
+        yt_client_id = (
+            _get_acc_env("YT", "CLIENT_ID")
+            or str(acc_dict.get("yt_client_id", "")).strip()
+            or str(creds_dict.get("yt_client_id", "")).strip()
+            or os.getenv("YT_CLIENT_ID", "").strip()
+        )
+        yt_client_secret = (
+            _get_acc_env("YT", "CLIENT_SECRET")
+            or str(acc_dict.get("yt_client_secret", "")).strip()
+            or str(creds_dict.get("yt_client_secret", "")).strip()
+            or os.getenv("YT_CLIENT_SECRET", "").strip()
+        )
+        yt_refresh_token = (
+            _get_acc_env("YT", "REFRESH_TOKEN")
+            or str(acc_dict.get("yt_refresh_token", "")).strip()
+            or str(creds_dict.get("yt_refresh_token", "")).strip()
+            or (os.getenv("YT_REFRESH_TOKEN", "").strip() if len(yt_accs) <= 1 else "")
+        )
+        yt_privacy = str(acc_dict.get("yt_privacy", "public")).strip().lower()
+        yt_category = str(acc_dict.get("yt_category_id", "22")).strip()
+
+        if not (yt_client_id and yt_client_secret and yt_refresh_token):
+            logger.warning(f"⚠️ YouTube OAuth2 credentials missing for {account_name} (YT_{sanitized_acc}_REFRESH_TOKEN)")
+            update_video(vid_id, status="APPROVED", error_msg=f"YouTube OAuth2 credentials missing for {account_name}", db_path=db_path)
+            return False
+
+        logger.info(f"📤 [Publisher/YouTube] Uploading Short #{vid_id} -> {account_name}...")
+        try:
+            media_id = await asyncio.to_thread(
+                publish_youtube_short,
+                video_path=rendered_path,
+                caption=caption,
+                client_id=yt_client_id,
+                client_secret=yt_client_secret,
+                refresh_token=yt_refresh_token,
+                privacy_status=yt_privacy,
+                category_id=yt_category,
+                cover_path=effective_cover,
+            )
+            now_str = datetime.datetime.now(timezone.utc).isoformat()
+            update_video(vid_id, status="POSTED", ig_media_id=media_id, db_path=db_path)
+            update_account_state(account_name, last_post_at=now_str, db_path=db_path)
+            rendered_path.unlink(missing_ok=True)
+            rendered_path.with_suffix(".thumb.jpg").unlink(missing_ok=True)
+
+            yt_id = media_id.removeprefix("yt:")
+            yt_link = f"https://youtube.com/shorts/{yt_id}"
+            posted_today = get_daily_posted_count(account_name=account_name, db_path=db_path)
+            target_ppd = max(1, int(acc_dict.get("posts_per_day", 3)))
+            await send_telegram_alert(
+                f"▶️ <b>Новый Short #{vid_id} опубликован на YouTube!</b>\n"
+                f"Профиль: <code>{html.escape(account_name)}</code> ({get_platform_badge(platform)})\n"
+                f"Ссылка: {html.escape(yt_link)}\n\n"
+                f"📊 <b>Выложено сегодня:</b> {posted_today} из {target_ppd} роликов."
+            )
+            return True
+        except PublishTransientError as e:
+            err_msg = str(e)
+            logger.warning(f"⏳ [Publisher/YouTube] Transient error (video #{vid_id} kept APPROVED): {err_msg}")
+            update_video(vid_id, status="APPROVED", error_msg=err_msg, db_path=db_path)
+            return False
+        except PublishFatalError as e:
+            err_msg = str(e)
+            logger.error(f"❌ [Publisher/YouTube] Fatal error: {err_msg}")
+            set_account_paused(account_name, True, reason=err_msg, db_path=db_path)
+            update_video(vid_id, status="APPROVED", error_msg=err_msg, db_path=db_path)
+            await send_telegram_alert(
+                f"Аккаунт <code>{html.escape(account_name)}</code> ({get_platform_badge(platform)}) поставлен на паузу:\n"
+                f"<code>{html.escape(err_msg[:500])}</code>"
+            )
+            return False
+        except Exception as e:
+            err_msg = str(e)
+            logger.error(f"❌ [Publisher/YouTube] Unexpected error: {err_msg}", exc_info=True)
+            update_video(vid_id, status="FAILED", error_msg=err_msg, db_path=db_path)
+            rendered_path.unlink(missing_ok=True)
+            rendered_path.with_suffix(".thumb.jpg").unlink(missing_ok=True)
+            await send_telegram_alert(
+                f"❌ <b>Неожиданная ошибка публикации YouTube #{vid_id}</b> (<code>{html.escape(account_name)}</code>):\n"
+                f"<code>{html.escape(err_msg[:300])}</code>"
+            )
+            return False
+
+    # Instagram Reels flow (default)
+    ig_accs = [a for a in all_accounts.keys() if get_account_platform(a, cfg) == "instagram"]
     ig_user_id = (
-        _get_acc_env("USER_ID")
+        _get_acc_env("IG", "USER_ID")
         or str(acc_dict.get("instagram_account_id", "")).strip()
         or str(acc_dict.get("ig_user_id", "")).strip()
         or str(creds_dict.get("ig_user_id", "")).strip()
-        or (os.getenv("IG_USER_ID", "").strip() if len(all_accounts) == 1 else "")
+        or (os.getenv("IG_USER_ID", "").strip() if len(ig_accs) <= 1 else "")
     )
     access_token = (
         await asyncio.to_thread(check_and_refresh_token, account_name, db_path)
-        or _get_acc_env("ACCESS_TOKEN")
+        or _get_acc_env("IG", "ACCESS_TOKEN")
         or str(acc_dict.get("access_token", "")).strip()
         or str(creds_dict.get("access_token", "")).strip()
-        or (os.getenv("IG_ACCESS_TOKEN", "").strip() if len(all_accounts) == 1 else "")
+        or (os.getenv("IG_ACCESS_TOKEN", "").strip() if len(ig_accs) <= 1 else "")
     )
 
     if not (ig_user_id and access_token):
@@ -786,9 +1324,7 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
         update_video(vid_id, status="APPROVED", error_msg="Public media serving not configured", db_path=db_path)
         return False
 
-    # Check if a custom cover is available (video-specific -> account-specific -> global default)
-    from modules.config import get_effective_cover_path
-    effective_cover = get_effective_cover_path(video_record, account_name, cfg)
+    # Prepare Meta-compliant cover if available
     meta_cover_path: Optional[Path] = None
     temp_cover_files: List[Path] = []
     if effective_cover and effective_cover.exists():
@@ -1028,12 +1564,14 @@ async def run_publisher_cycle(db_path: Optional[Path] = None, cfg: Optional[Dict
             cfg = load_config()
         accounts = list(cfg.get("accounts", {}).keys())
 
+        pending_jobs = []
         for acc in accounts:
-            # 1. Token refresh check
-            try:
-                await asyncio.to_thread(check_and_refresh_token, acc, db_path)
-            except Exception as e:
-                logger.warning(f"Token refresh check failed for '{acc}': {e}")
+            # 1. Token refresh check (Instagram login tokens expire after 60 days)
+            if get_account_platform(acc, cfg) == "instagram":
+                try:
+                    await asyncio.to_thread(check_and_refresh_token, acc, db_path)
+                except Exception as e:
+                    logger.warning(f"Token refresh check failed for '{acc}': {e}")
 
             # 2. Check paused state
             acc_state = get_account_state(acc, db_path=db_path)
@@ -1093,50 +1631,56 @@ async def run_publisher_cycle(db_path: Optional[Path] = None, cfg: Optional[Dict
                         skipped_list.append({"account": acc, "reason": "anti_burst", "wait_min": wait_min})
                         continue
 
-            # 7. PROPER OVERDUE PUBLISHING (CRITICAL):
-            # Take the earliest video and publish it immediately
-            first_vid = due_videos[0]
-            logger.info(f"🚀 Publishing due video #{first_vid['id']} for account '{acc}'...")
-            published = await publish_due_video(first_vid, cfg, db_path=db_path)
+            pending_jobs.append((acc, due_videos))
 
-            if published:
-                published_list.append({"account": acc, "video_id": first_vid["id"]})
-                logger.info(f"✅ Video #{first_vid['id']} successfully published to Instagram!")
+        # 7. Publish across independent accounts concurrently (bounded semaphore avoids sequential starvation across 20+ accounts)
+        if pending_jobs:
+            sem = asyncio.Semaphore(4)
 
-                # Reschedule remaining overdue videos into future slots with safe intervals
-                if len(due_videos) > 1:
-                    logger.info(f"⏰ Rescheduling {len(due_videos) - 1} remaining overdue videos for '{acc}'...")
-                    rescheduled = reschedule_overdue_videos(acc, cfg, min_overdue_minutes=0, db_path=db_path, exclude_ids=[first_vid["id"]])
-                    if rescheduled:
-                        rescheduled_list.extend(rescheduled)
-                        await send_telegram_alert(
-                            f"⏰ <b>График публикаций для {acc} автоматически обновлён</b>\n\n"
-                            f"Перенесено просроченных роликов: <b>{len(rescheduled)}</b> шт.\n"
-                            f"Ближайший выйдет: <code>{rescheduled[0]['human_time']}</code>",
-                            is_alert=False,
-                        )
-
-                # Check daily completion across all accounts
-                try:
-                    total_target = sum(
-                        max(1, int(cfg.get("accounts", {}).get(a, {}).get("posts_per_day", 3)))
-                        for a in accounts
-                    )
-                    total_posted = get_daily_posted_count(target_date=today_date_str, db_path=db_path)
-                    if total_posted >= total_target and total_target > 0:
-                        if getattr(run_publisher_cycle, "_last_completed_day", None) != today_date_str:
-                            run_publisher_cycle._last_completed_day = today_date_str
-                            await send_telegram_alert(
-                                f"🏆 <b>Все ролики на сегодня успешно опубликованы!</b>\n\n"
-                                f"📊 Выложено за сегодня: <b>{total_posted} из {total_target}</b> роликов.\n"
-                                f"Все подключённые аккаунты выполнили суточную норму! 🎉\n\n"
-                                f"Следующие публикации запланированы на завтра в активные часы (09:00 - 23:00 МСК)."
+            async def _publish_one_account(acc_name: str, due_list: List[Dict[str, Any]]):
+                async with sem:
+                    first_vid = due_list[0]
+                    plat_name = get_account_platform(acc_name, cfg)
+                    logger.info(f"🚀 Publishing due video #{first_vid['id']} for account '{acc_name}' ({plat_name})...")
+                    published = await publish_due_video(first_vid, cfg, db_path=db_path)
+                    if published:
+                        published_list.append({"account": acc_name, "video_id": first_vid["id"]})
+                        logger.info(f"✅ Video #{first_vid['id']} successfully published ({plat_name}: {acc_name})!")
+                        if len(due_list) > 1:
+                            logger.info(f"⏰ Rescheduling {len(due_list) - 1} remaining overdue videos for '{acc_name}'...")
+                            rescheduled = reschedule_overdue_videos(
+                                acc_name, cfg, min_overdue_minutes=0, db_path=db_path, exclude_ids=[first_vid["id"]]
                             )
-                except Exception as e:
-                    logger.warning(f"Error checking daily completion alert: {e}")
+                            if rescheduled:
+                                rescheduled_list.extend(rescheduled)
+                                await send_telegram_alert(
+                                    f"⏰ <b>График публикаций для {acc_name} автоматически обновлён</b>\n\n"
+                                    f"Перенесено просроченных роликов: <b>{len(rescheduled)}</b> шт.\n"
+                                    f"Ближайший выйдет: <code>{rescheduled[0]['human_time']}</code>",
+                                    is_alert=False,
+                                )
 
-            # Strictly at most 1 publication per account per cycle
-            continue
+            await asyncio.gather(*(_publish_one_account(a, d) for a, d in pending_jobs))
+
+            # Check daily completion across all accounts
+            try:
+                today_date_str = get_now_msk().strftime("%Y-%m-%d")
+                total_target = sum(
+                    max(1, int(cfg.get("accounts", {}).get(a, {}).get("posts_per_day", 3)))
+                    for a in accounts
+                )
+                total_posted = get_daily_posted_count(target_date=today_date_str, db_path=db_path)
+                if total_posted >= total_target and total_target > 0 and published_list:
+                    if getattr(run_publisher_cycle, "_last_completed_day", None) != today_date_str:
+                        run_publisher_cycle._last_completed_day = today_date_str
+                        await send_telegram_alert(
+                            f"🏆 <b>Все ролики на сегодня успешно опубликованы!</b>\n\n"
+                            f"📊 Выложено за сегодня: <b>{total_posted} из {total_target}</b> роликов.\n"
+                            f"Все подключённые аккаунты выполнили суточную норму! 🎉\n\n"
+                            f"Следующие публикации запланированы на завтра в активные часы (09:00 - 23:00 МСК)."
+                        )
+            except Exception as e:
+                logger.warning(f"Error checking daily completion alert: {e}")
 
         PUBLISHER_HEALTH["last_error"] = None
         return {

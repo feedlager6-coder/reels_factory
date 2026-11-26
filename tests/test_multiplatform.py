@@ -1,0 +1,433 @@
+import gc
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from starlette.testclient import TestClient
+
+from modules.studio_ui import app
+
+
+class TestMultiplatformAndDedup(unittest.TestCase):
+    def _make_temp_db(self) -> Path:
+        tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tf.close()
+        return Path(tf.name)
+
+    def _cleanup_db(self, db_path: Path) -> None:
+        gc.collect()
+        try:
+            db_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def test_cross_source_sha256_dedup_and_normalize_channel(self):
+        import modules.collector as col
+        from modules.database import (
+            compute_file_sha256,
+            exists_content_hash,
+            get_db_connection as real_conn,
+            init_db,
+        )
+
+        # Public usernames case-folded, invite hashes preserve case
+        self.assertEqual(col.normalize_channel("@Krugodon"), "krugodon")
+        self.assertEqual(col.normalize_channel("https://t.me/s/KRUGODON/123"), "krugodon")
+        self.assertEqual(col.normalize_channel("https://t.me/+AbCdEf99"), "+AbCdEf99")
+
+        temp_db = self._make_temp_db()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            try:
+                init_db(temp_db)
+                payload = b"identical-circle-video-payload-1234567890"
+                raw1 = tmp / "tg_krugodon_1.mp4"
+                raw2 = tmp / "tg_other_55.mp4"
+                raw3 = tmp / "local_drop.mp4"
+                raw4 = tmp / "cross_circle.mp4"
+                raw5 = tmp / "cross_circle_dup.mp4"
+                raw1.write_bytes(payload)
+                raw2.write_bytes(payload)
+                raw3.write_bytes(payload)
+                cross_payload = b"fresh-crosspost-circle-payload-987654321"
+                raw4.write_bytes(cross_payload)
+                raw5.write_bytes(cross_payload)
+
+                cfg = {
+                    "distribution_mode": "round_robin",
+                    "accounts": {
+                        "acc1": {"platform": "instagram", "credentials": {"ig_user_id": "111", "access_token": "EAA1"}},
+                        "vk1": {"platform": "vk"},
+                    },
+                }
+
+                db_mod = __import__("modules.database", fromlist=["add_video", "exists_source_key", "mark_source_seen"])
+                with patch.dict(os.environ, {"VK_VK1_ACCESS_TOKEN": "vk1.tok"}, clear=False), patch.object(
+                    col, "_rr_index", 0
+                ), patch.object(
+                    col, "_platform_rr_indices", {}
+                ), patch(
+                    "modules.collector.add_video",
+                    side_effect=lambda *a, **kw: db_mod.add_video(*a, db_path=temp_db, **kw),
+                ), patch(
+                    "modules.collector.exists_source_key",
+                    side_effect=lambda sk: db_mod.exists_source_key(sk, db_path=temp_db),
+                ), patch(
+                    "modules.collector.mark_source_seen",
+                    side_effect=lambda sk: db_mod.mark_source_seen(sk, db_path=temp_db),
+                ), patch(
+                    "modules.collector.exists_content_hash",
+                    side_effect=lambda ch, platform=None: exists_content_hash(ch, platform=platform, db_path=temp_db),
+                ):
+                    # First insert from channel krugodon succeeds (creates 1 row)
+                    self.assertEqual(col._queue_downloaded_raw(raw1, "tg_krugodon_1", 12, cfg, "Test", "raw1"), 1)
+                    expected_hash = compute_file_sha256(raw1)
+                    self.assertTrue(exists_content_hash(expected_hash, platform="all", db_path=temp_db))
+
+                    # Second insert with SAME bytes from ANOTHER channel must be skipped & cleaned up
+                    self.assertEqual(col._queue_downloaded_raw(raw2, "tg_other_55", 12, cfg, "Test", "raw2"), 0)
+                    self.assertFalse(raw2.exists())
+
+                    # Third insert from input_local with same bytes also skipped
+                    self.assertEqual(col._queue_downloaded_raw(raw3, "local_drop_hash", 12, cfg, "Local", "raw3"), 0)
+                    self.assertFalse(raw3.exists())
+
+                    # Fresh circle in crosspost_platforms creates IG + VK rows
+                    cfg_cross = {
+                        "distribution_mode": "crosspost_platforms",
+                        "accounts": cfg["accounts"],
+                    }
+                    self.assertEqual(col._queue_downloaded_raw(raw4, "tg_krugodon_9", 14, cfg_cross, "Test", "raw4"), 2)
+                    # Duplicate drop of same circle in crosspost mode is rejected for both IG and VK
+                    self.assertEqual(col._queue_downloaded_raw(raw5, "tg_other_99", 14, cfg_cross, "Test", "raw5"), 0)
+                    self.assertFalse(raw5.exists())
+                    with real_conn(temp_db) as conn:
+                        rows = conn.execute("SELECT account_name, source_key FROM videos ORDER BY id").fetchall()
+                    self.assertEqual(len(rows), 3)
+                    self.assertEqual([r["account_name"] for r in rows], ["acc1", "acc1", "vk1"])
+                    self.assertIn("__acc1", rows[1]["source_key"])
+                    self.assertIn("__vk1", rows[2]["source_key"])
+            finally:
+                self._cleanup_db(temp_db)
+
+    def test_atomic_claim_prevents_double_publish(self):
+        from modules.database import add_video, claim_video_for_publishing, get_video_by_id, init_db
+
+        temp_db = self._make_temp_db()
+        try:
+            init_db(temp_db)
+            vid_id = add_video(source_key="claim_test_1", raw_path="r.mp4", account_name="acc1", status="APPROVED", db_path=temp_db)
+            self.assertTrue(claim_video_for_publishing(vid_id, db_path=temp_db))
+            self.assertEqual(get_video_by_id(vid_id, db_path=temp_db)["status"], "PUBLISHING")
+            # Second concurrent claim must return False
+            self.assertFalse(claim_video_for_publishing(vid_id, db_path=temp_db))
+
+            # NEEDS_REVIEW video cannot be claimed
+            vid2 = add_video(source_key="claim_test_2", raw_path="r2.mp4", account_name="acc1", status="NEEDS_REVIEW", db_path=temp_db)
+            self.assertFalse(claim_video_for_publishing(vid2, db_path=temp_db))
+        finally:
+            self._cleanup_db(temp_db)
+
+    def test_publish_vk_video_and_clips_and_errors(self):
+        from modules.publisher import PublishFatalError, PublishTransientError, publish_vk_video
+
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+            tf.write(b"00" * 64)
+            vpath = Path(tf.name)
+
+        try:
+            # 1) Standard VK Video mode (video.save -> multipart upload)
+            calls = []
+
+            def fake_post_video(url, **kwargs):
+                calls.append((url, kwargs))
+                if "video.save" in url:
+                    return SimpleNamespace(
+                        status_code=200,
+                        ok=True,
+                        json=lambda: {"response": {"upload_url": "https://vk-up.example/u1", "video_id": 456, "owner_id": -123}},
+                    )
+                return SimpleNamespace(status_code=200, ok=True, content=b'{"size":128}', text='{"size":128}', json=lambda: {"size": 128})
+
+            with patch("modules.publisher.requests.post", side_effect=fake_post_video):
+                res = publish_vk_video(vpath, "Title line\nBody", access_token="vk1.tok", group_id="-123", upload_mode="video")
+            self.assertEqual(res, "vk:-123_456")
+            self.assertIn("video.save", calls[0][0])
+            self.assertEqual(calls[0][1]["data"]["group_id"], 123)
+            self.assertIn("video_file", calls[1][1]["files"])
+
+            # 2) VK Clips mode (shortVideo.create -> upload -> encodeProgress -> edit -> publish)
+            clip_calls = []
+
+            def fake_post_clips(url, **kwargs):
+                clip_calls.append(url)
+                if "shortVideo.create" in url:
+                    return SimpleNamespace(
+                        status_code=200,
+                        ok=True,
+                        json=lambda: {"response": {"upload_url": "https://vk-up.example/clip1", "video_id": 789, "owner_id": -123}},
+                    )
+                if "shortVideo.encodeProgress" in url:
+                    return SimpleNamespace(status_code=200, ok=True, json=lambda: {"response": {"status": "ready"}})
+                return SimpleNamespace(status_code=200, ok=True, text="1", json=lambda: {"response": 1})
+
+            with patch("modules.publisher.requests.post", side_effect=fake_post_clips), patch("modules.publisher.time.sleep"):
+                res_clip = publish_vk_video(vpath, "Clip desc", access_token="vk1.tok", group_id="123", upload_mode="clips")
+            self.assertEqual(res_clip, "vk:-123_789")
+            self.assertTrue(any("shortVideo.publish" in u for u in clip_calls))
+
+            # 3) Transient VK error (code 6 rate limit) vs Fatal VK error (code 5 auth)
+            with patch(
+                "modules.publisher.requests.post",
+                return_value=SimpleNamespace(status_code=200, ok=True, json=lambda: {"error": {"error_code": 6, "error_msg": "Too many requests"}}),
+            ):
+                with self.assertRaises(PublishTransientError):
+                    publish_vk_video(vpath, "T", access_token="vk1.tok")
+
+            with patch(
+                "modules.publisher.requests.post",
+                return_value=SimpleNamespace(status_code=200, ok=True, json=lambda: {"error": {"error_code": 5, "error_msg": "Invalid access_token"}}),
+            ):
+                with self.assertRaises(PublishFatalError):
+                    publish_vk_video(vpath, "T", access_token="vk1.tok")
+        finally:
+            vpath.unlink(missing_ok=True)
+
+    def test_publish_youtube_short_resumable_and_thumbnail_fallback(self):
+        from modules.publisher import PublishTransientError, publish_youtube_short
+
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf, tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as cf:
+            tf.write(b"mp4bytes" * 32)
+            cf.write(b"jpgbytes" * 16)
+            vpath = Path(tf.name)
+            cpath = Path(cf.name)
+
+        try:
+            init_payloads = []
+
+            def fake_post(url, **kwargs):
+                if "oauth2.googleapis.com/token" in url:
+                    return SimpleNamespace(status_code=200, ok=True, json=lambda: {"access_token": "ya29.test_tok"})
+                if "uploadType=resumable" in url:
+                    init_payloads.append(kwargs.get("json"))
+                    return SimpleNamespace(status_code=200, ok=True, text="", headers={"Location": "https://upload.yt.example/session1"})
+                if "thumbnails/set" in url:
+                    # Unverified channel thumbnail 403 must NOT fail short upload
+                    return SimpleNamespace(status_code=403, ok=False, text="Forbidden")
+                raise AssertionError(f"Unexpected POST url: {url}")
+
+            def fake_put(url, **kwargs):
+                self.assertEqual(url, "https://upload.yt.example/session1")
+                return SimpleNamespace(status_code=200, ok=True, content=b'{"id":"ytShort99"}', json=lambda: {"id": "ytShort99"})
+
+            with patch("modules.publisher.requests.post", side_effect=fake_post), patch(
+                "modules.publisher.requests.put", side_effect=fake_put
+            ), patch("modules.publisher.prepare_meta_compliant_cover", return_value=cpath):
+                res = publish_youtube_short(
+                    vpath,
+                    caption="Крутой момент дня",
+                    client_id="cid",
+                    client_secret="csec",
+                    refresh_token="rtok",
+                    privacy_status="unlisted",
+                    cover_path=cpath,
+                )
+
+            self.assertEqual(res, "yt:ytShort99")
+            self.assertIn("#Shorts", init_payloads[0]["snippet"]["title"])
+            self.assertEqual(init_payloads[0]["status"]["privacyStatus"], "unlisted")
+
+            # Transient 503 during resumable init raises PublishTransientError
+            with patch(
+                "modules.publisher.requests.post",
+                side_effect=[
+                    SimpleNamespace(status_code=200, ok=True, json=lambda: {"access_token": "ya29.tok"}),
+                    SimpleNamespace(status_code=503, ok=False, text="Backend Error"),
+                ],
+            ):
+                with self.assertRaises(PublishTransientError):
+                    publish_youtube_short(vpath, "Hi", "cid", "csec", "rtok")
+        finally:
+            vpath.unlink(missing_ok=True)
+            cpath.unlink(missing_ok=True)
+
+    def test_publish_due_video_dispatches_vk_and_youtube_without_r2(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from modules.database import add_video, get_db_connection as real_conn, get_video_by_id, init_db
+        from modules.publisher import publish_due_video
+
+        temp_db = self._make_temp_db()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            try:
+                init_db(temp_db)
+                vk_mp4 = tmp / "vk_out.mp4"
+                yt_mp4 = tmp / "yt_out.mp4"
+                vk_mp4.write_bytes(b"vkmp4")
+                yt_mp4.write_bytes(b"ytmp4")
+
+                vk_id = add_video(source_key="disp_vk", raw_path="r1.mp4", account_name="vk1", platform="vk", status="APPROVED", db_path=temp_db)
+                yt_id = add_video(source_key="disp_yt", raw_path="r2.mp4", account_name="yt1", platform="youtube", status="APPROVED", db_path=temp_db)
+                with real_conn(temp_db) as conn:
+                    conn.execute("UPDATE videos SET rendered_path=?, caption=? WHERE id=?", (str(vk_mp4), "VK cap", vk_id))
+                    conn.execute("UPDATE videos SET rendered_path=?, caption=? WHERE id=?", (str(yt_mp4), "YT cap", yt_id))
+                    conn.commit()
+
+                cfg = {
+                    "accounts": {
+                        "vk1": {"platform": "vk", "vk_upload_mode": "video"},
+                        "yt1": {"platform": "youtube", "yt_privacy": "public"},
+                    }
+                }
+                vk_rec = get_video_by_id(vk_id, db_path=temp_db)
+                yt_rec = get_video_by_id(yt_id, db_path=temp_db)
+
+                with patch.dict(
+                    os.environ,
+                    {"VK_VK1_ACCESS_TOKEN": "vk.tok", "YT_YT1_CLIENT_ID": "cid", "YT_YT1_CLIENT_SECRET": "csec", "YT_YT1_REFRESH_TOKEN": "rtok"},
+                ), patch("modules.publisher.send_telegram_alert", new=AsyncMock()), patch(
+                    "modules.config.get_effective_cover_path", return_value=None
+                ), patch(
+                    "modules.publisher.publish_vk_video", return_value="vk:-100_200"
+                ) as mock_vk, patch(
+                    "modules.publisher.publish_youtube_short", return_value="yt:short777"
+                ) as mock_yt:
+                    self.assertTrue(asyncio.run(publish_due_video(vk_rec, cfg, db_path=temp_db)))
+                    self.assertTrue(asyncio.run(publish_due_video(yt_rec, cfg, db_path=temp_db)))
+                    # Concurrent/duplicate call on already POSTED video must return False without uploading
+                    self.assertFalse(asyncio.run(publish_due_video(vk_rec, cfg, db_path=temp_db)))
+                    mock_vk.assert_called_once()
+                    mock_yt.assert_called_once()
+
+                self.assertEqual(get_video_by_id(vk_id, db_path=temp_db)["status"], "POSTED")
+                self.assertEqual(get_video_by_id(vk_id, db_path=temp_db)["ig_media_id"], "vk:-100_200")
+                self.assertEqual(get_video_by_id(yt_id, db_path=temp_db)["status"], "POSTED")
+                self.assertEqual(get_video_by_id(yt_id, db_path=temp_db)["ig_media_id"], "yt:short777")
+            finally:
+                self._cleanup_db(temp_db)
+
+    def test_vps_scaling_volume_crosspost_and_fallback_backgrounds(self):
+        import shutil
+        from modules.collector import pick_accounts_for_distribution
+        from modules.config import get_available_backgrounds, get_volume_breakdown
+
+        fake_usage = (100 * 1024**3, 12 * 1024**3, 88 * 1024**3)
+        with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "", "RAILWAY_VOLUME_MOUNT_PATH": "", "VOLUME_LIMIT_MB": ""}), patch.object(
+            shutil, "disk_usage", return_value=fake_usage
+        ):
+            v = get_volume_breakdown()
+            self.assertGreater(v["total_mb"], 90000.0)
+            self.assertGreater(v["free_mb"], 80000.0)
+
+        cfg = {
+            "distribution_mode": "crosspost_platforms",
+            "accounts": {
+                "acc1": {"platform": "instagram", "posts_per_day": 5, "credentials": {"ig_user_id": "1", "access_token": "EAA1"}},
+                "vk1": {"platform": "vk", "posts_per_day": 5},
+                "yt1": {"platform": "youtube", "posts_per_day": 5},
+            },
+        }
+        with patch.dict(
+            os.environ,
+            {"VK_VK1_ACCESS_TOKEN": "vk.tok", "YT_YT1_CLIENT_ID": "cid", "YT_YT1_CLIENT_SECRET": "csec", "YT_YT1_REFRESH_TOKEN": "rtok"},
+        ):
+            picked = pick_accounts_for_distribution(cfg)
+            self.assertEqual(set(picked), {"acc1", "vk1", "yt1"})
+
+        # Backgrounds fallback for brand-new vk1/yt1 profile picks existing backgrounds
+        bgs = get_available_backgrounds("vk_brand_new_test", cfg)
+        self.assertIsInstance(bgs, list)
+        self.assertGreaterEqual(len(bgs), 1)
+
+    def test_studio_vk_youtube_verify_and_env_endpoints(self):
+        client = TestClient(app)
+        with patch.dict(
+            os.environ,
+            {
+                "STUDIO_USER": "",
+                "STUDIO_PASSWORD": "",
+                "VK_VK1_ACCESS_TOKEN": "vk.env.tok",
+                "YT_YT1_REFRESH_TOKEN": "yt.env.rtok",
+            },
+        ):
+            r_env = client.get("/api/env")
+            self.assertEqual(r_env.status_code, 200)
+            env_data = r_env.json().get("env", {})
+            self.assertEqual(env_data.get("VK_VK1_ACCESS_TOKEN"), "vk.env.tok")
+            self.assertEqual(env_data.get("YT_YT1_REFRESH_TOKEN"), "yt.env.rtok")
+
+            with patch(
+                "modules.studio_ui.requests.post",
+                return_value=SimpleNamespace(ok=True, status_code=200, json=lambda: {"response": [{"id": 777, "first_name": "Ivan", "last_name": "Petrov"}]}),
+            ):
+                rvk = client.post("/api/vk/verify-token", json={"account": "vk1", "token": "vk.tok"})
+                self.assertEqual(rvk.status_code, 200)
+                self.assertEqual(rvk.json()["status"], "ok")
+
+            with patch("modules.publisher.get_youtube_access_token", return_value="ya29.ok"), patch(
+                "modules.studio_ui.requests.get",
+                return_value=SimpleNamespace(ok=True, status_code=200, json=lambda: {"items": [{"id": "UC123", "snippet": {"title": "My Shorts"}}]}),
+            ):
+                ryt = client.post("/api/youtube/verify-token", json={"account": "yt1", "client_id": "cid", "client_secret": "csec", "refresh_token": "rtok"})
+                self.assertEqual(ryt.status_code, 200)
+                self.assertEqual(ryt.json()["status"], "ok")
+                self.assertEqual(ryt.json()["channel_title"], "My Shorts")
+
+    def test_audit_regressions_pause_menu_immediate_publish_and_data_stats(self):
+        import asyncio
+        import shutil
+        from unittest.mock import AsyncMock
+        from modules.bot_control import show_pause_menu
+        from modules.config import get_data_dir_stats
+        from modules.database import add_video, init_db, prepare_video_for_immediate_publish
+
+        # 1) show_pause_menu runs without NameError across multi-platform accounts
+        msg = SimpleNamespace(answer=AsyncMock())
+        cfg = {
+            "accounts": {
+                "acc1": {"platform": "instagram"},
+                "vk1": {"platform": "vk"},
+                "yt1": {"platform": "youtube"},
+            }
+        }
+        with patch("modules.bot_control.load_config", return_value=cfg), patch(
+            "modules.bot_control.sync_and_get_accounts",
+            return_value=[
+                {"name": "acc1", "badge": "📸 IG", "is_paused": 0, "pause_reason": ""},
+                {"name": "vk1", "badge": "💙 VK", "is_paused": 1, "pause_reason": "test"},
+                {"name": "yt1", "badge": "▶️ YouTube", "is_paused": 0, "pause_reason": ""},
+            ],
+        ):
+            asyncio.run(show_pause_menu(msg))
+        text_sent = msg.answer.call_args[0][0]
+        self.assertIn("💙 VK", text_sent)
+        self.assertIn("▶️ YouTube", text_sent)
+
+        # 2) prepare_video_for_immediate_publish rejects NEW/POSTED, allows NEEDS_REVIEW
+        temp_db = self._make_temp_db()
+        try:
+            init_db(temp_db)
+            id_new = add_video(source_key="imm_new", raw_path="n.mp4", account_name="acc1", status="NEW", db_path=temp_db)
+            id_posted = add_video(source_key="imm_post", raw_path="p.mp4", account_name="acc1", status="POSTED", db_path=temp_db)
+            id_rev = add_video(source_key="imm_rev", raw_path="r.mp4", account_name="acc1", status="NEEDS_REVIEW", db_path=temp_db)
+            self.assertFalse(prepare_video_for_immediate_publish(id_new, "2026-01-01T00:00:00+00:00", db_path=temp_db))
+            self.assertFalse(prepare_video_for_immediate_publish(id_posted, "2026-01-01T00:00:00+00:00", db_path=temp_db))
+            self.assertTrue(prepare_video_for_immediate_publish(id_rev, "2026-01-01T00:00:00+00:00", db_path=temp_db))
+        finally:
+            self._cleanup_db(temp_db)
+
+        # 3) get_data_dir_stats scales cleanly on VPS disks > 1 GB
+        fake_usage = (50 * 1024**3, 10 * 1024**3, 40 * 1024**3)
+        with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "", "RAILWAY_VOLUME_MOUNT_PATH": "", "VOLUME_LIMIT_MB": ""}), patch.object(
+            shutil, "disk_usage", return_value=fake_usage
+        ):
+            st = get_data_dir_stats()
+            self.assertGreater(st["limit_mb"], 40000.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

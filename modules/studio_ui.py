@@ -532,6 +532,10 @@ async def api_save_config(config_data: Dict[str, Any]):
                 config_data.setdefault("telegram", {})[tg_flag] = cur_tg[tg_flag]
         if "hidden_assets" in cur_cfg and "hidden_assets" not in config_data:
             config_data["hidden_assets"] = cur_cfg["hidden_assets"]
+        if "distribution_mode" not in config_data and "distribution_mode" in cur_cfg:
+            config_data["distribution_mode"] = cur_cfg["distribution_mode"]
+        if "distribution_mode" in cur_tg and "distribution_mode" not in config_data.get("telegram", {}):
+            config_data.setdefault("telegram", {})["distribution_mode"] = cur_tg["distribution_mode"]
 
         active_accs = list(config_data.get("accounts", {}).keys())
         save_config(config_data, get_config_path())
@@ -631,13 +635,15 @@ def api_get_env():
         "IG_ACC1_USER_ID", "IG_ACC1_ACCESS_TOKEN",
         "IG_ACC2_USER_ID", "IG_ACC2_ACCESS_TOKEN",
         "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME", "R2_PUBLIC_BASE_URL",
+        "VK_ACCESS_TOKEN", "VK_GROUP_ID",
+        "YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN",
     ]
     for k in known_keys:
         if (k not in env_vars or not env_vars[k]) and os.getenv(k):
             env_vars[k] = os.getenv(k)
 
     for k, v in os.environ.items():
-        if k.startswith("IG_") and (k not in env_vars or not env_vars[k]):
+        if k.startswith(("IG_", "VK_", "YT_")) and (k not in env_vars or not env_vars[k]):
             env_vars[k] = v
 
     return {"env": env_vars}
@@ -647,7 +653,15 @@ def api_get_env():
 async def api_save_env(data: Dict[str, Any]):
     """Saves updated environment variables to data/.env file and updates os.environ."""
     try:
-        incoming = data.get("env", {})
+        incoming_raw = data.get("env", {})
+        incoming: Dict[str, str] = {}
+        for k, v in incoming_raw.items():
+            key_str = str(k or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_]+", key_str):
+                continue
+            val_str = str(v if v is not None else "").replace("\r", "").replace("\n", "")
+            incoming[key_str] = val_str
+
         existing_lines = []
         source_env = ENV_PATH if ENV_PATH.exists() else (PROJECT_ROOT / ".env")
         if source_env.exists():
@@ -665,7 +679,7 @@ async def api_save_env(data: Dict[str, Any]):
                 if k in incoming:
                     val = incoming[k]
                     new_lines.append(f"{k}={val}\n")
-                    os.environ[k] = str(val)
+                    os.environ[k] = val
                     written_keys.add(k)
                     continue
             new_lines.append(line)
@@ -674,19 +688,19 @@ async def api_save_env(data: Dict[str, Any]):
         for k, v in incoming.items():
             if k not in written_keys:
                 new_lines.append(f"{k}={v}\n")
-                os.environ[k] = str(v)
+                os.environ[k] = v
 
         ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(ENV_PATH, "w", encoding="utf-8") as f:
             f.writelines(new_lines)
 
-        # Also persist Instagram tokens into accounts_state in SQLite on Volume
+        # Persist Instagram tokens into accounts_state (VK/YT accounts are synced cleanly by /api/config)
         for k, v in incoming.items():
             if k.startswith("IG_") and k.endswith("_ACCESS_TOKEN") and v:
                 acc_name = k[3:-13].lower()
                 now_str = datetime.now(timezone.utc).isoformat()
-                init_account(acc_name, access_token=str(v))
-                update_account_state(acc_name, access_token=str(v), token_updated_at=now_str)
+                init_account(acc_name, access_token=v)
+                update_account_state(acc_name, access_token=v, token_updated_at=now_str)
 
         return {"status": "ok", "message": "Секреты успешно сохранены в data/.env и базе данных"}
     except Exception as e:
@@ -1677,6 +1691,116 @@ def api_verify_instagram_token(payload: VerifyTokenRequest):
             }
     except Exception as e:
         return {"status": "error", "message": f"Не удалось подключиться к Meta API: {e}"}
+
+
+@app.post("/api/vk/verify-token")
+def api_verify_vk_token(data: Dict[str, Any]):
+    """Verifies a VK User access token (and optional group_id) against VK API v5.199."""
+    token = str(data.get("token") or "").strip()
+    group_id = str(data.get("group_id") or "").strip()
+    if not token:
+        return {"status": "error", "message": "Введите VK Access Token для проверки."}
+
+    try:
+        resp = requests.post(
+            "https://api.vk.ru/method/users.get",
+            data={"access_token": token, "v": "5.199"},
+            timeout=15,
+        )
+        res = resp.json()
+        if "error" in res:
+            err = res["error"]
+            err_code = err.get("error_code")
+            if err_code == 27:
+                return {
+                    "status": "error",
+                    "message": "Ошибка VK API [27]: передан токен сообщества, но методы VK Видео/Клипов (video.save / shortVideo.create) требуют токен пользователя с правами video, offline, wall, groups.",
+                }
+            return {
+                "status": "error",
+                "message": f"Ошибка VK API [{err_code}]: {err.get('error_msg')}",
+            }
+
+        users = res.get("response") or []
+        owner_label = "Сообщество / токен группы"
+        if users:
+            u = users[0]
+            owner_label = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() + f" (id{u.get('id')})"
+
+        group_label = ""
+        if group_id:
+            gid_clean = group_id.lstrip("-")
+            gresp = requests.post(
+                "https://api.vk.ru/method/groups.getById",
+                data={"group_id": gid_clean, "access_token": token, "v": "5.199"},
+                timeout=15,
+            )
+            gres = gresp.json()
+            if "error" in gres:
+                err = gres["error"]
+                return {
+                    "status": "error",
+                    "message": f"Пользователь проверен ({owner_label}), но ошибка group_id={group_id}: [{err.get('error_code')}] {err.get('error_msg')}",
+                }
+            glist = (gres.get("response") or {}).get("groups") or gres.get("response") or []
+            if glist and isinstance(glist, list):
+                group_label = glist[0].get("name") or f"club{gid_clean}"
+
+        msg = f"VK токен валиден! Профиль: {owner_label}."
+        if group_label:
+            msg += f" Сообщество: {group_label}."
+        return {
+            "status": "ok",
+            "owner": owner_label,
+            "group_name": group_label,
+            "message": msg,
+        }
+    except Exception as e:
+        return {"status": "error", "message": f"Не удалось подключиться к VK API: {e}"}
+
+
+@app.post("/api/youtube/verify-token")
+def api_verify_youtube_token(data: Dict[str, Any]):
+    """Exchanges YouTube OAuth2 refresh_token for access_token and fetches channel info."""
+    client_id = str(data.get("client_id") or "").strip()
+    client_secret = str(data.get("client_secret") or "").strip()
+    refresh_token = str(data.get("refresh_token") or "").strip()
+    if not (client_id and client_secret and refresh_token):
+        return {
+            "status": "error",
+            "message": "Заполните Client ID, Client Secret и Refresh Token (можно получить через scripts/make_yt_token.py).",
+        }
+
+    try:
+        from modules.publisher import get_youtube_access_token
+        access_token = get_youtube_access_token(client_id, client_secret, refresh_token)
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/channels",
+            params={"part": "snippet", "mine": "true"},
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        )
+        res = resp.json()
+        if not resp.ok:
+            err_msg = (res.get("error") or {}).get("message") or str(res)
+            return {"status": "error", "message": f"Ошибка YouTube Data API: {err_msg}"}
+
+        items = res.get("items") or []
+        if not items:
+            return {
+                "status": "error",
+                "message": "Токен обновлён, но на этом Google-аккаунте не найден канал YouTube.",
+            }
+        ch = items[0]
+        title = (ch.get("snippet") or {}).get("title") or ch.get("id")
+        return {
+            "status": "ok",
+            "channel_id": ch.get("id"),
+            "channel_title": title,
+            "message": f"YouTube OAuth валиден! Канал: {title} (ID: {ch.get('id')}).",
+        }
+    except Exception as e:
+        return {"status": "error", "message": f"Ошибка проверки YouTube OAuth: {e}"}
 
 
 @app.get("/api/preview/circle-frame-static")
@@ -3808,17 +3932,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
             <div class="input-group">
               <div class="input-label">Буфер очереди (макс. роликов)</div>
-              <input type="number" id="cfg_tg_max_queue_buffer" class="text-input" min="1" max="50" value="10">
-              <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">Защита 500 МБ Volume (пауза при заполнении)</div>
+              <input type="number" id="cfg_tg_max_queue_buffer" class="text-input" min="1" max="500" value="10" onchange="if(!config.telegram)config.telegram={}; config.telegram.max_queue_buffer = parseInt(this.value)||10;">
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">Лимит очереди до паузы парсинга (до 500 для больших серверов)</div>
             </div>
             <div class="input-group">
               <div class="input-label">Длительность (мин–макс сек)</div>
               <div style="display: flex; gap: 8px;">
-                <input type="number" id="cfg_tg_min_dur" class="text-input" min="3" max="60" value="6" placeholder="Мин: 6">
-                <input type="number" id="cfg_tg_max_dur" class="text-input" min="5" max="120" value="58" placeholder="Макс: 58">
+                <input type="number" id="cfg_tg_min_dur" class="text-input" min="3" max="60" value="6" placeholder="Мин: 6" onchange="if(!config.telegram)config.telegram={}; config.telegram.min_duration = parseInt(this.value)||6;">
+                <input type="number" id="cfg_tg_max_dur" class="text-input" min="5" max="120" value="58" placeholder="Макс: 58" onchange="if(!config.telegram)config.telegram={}; config.telegram.max_duration = parseInt(this.value)||58;">
               </div>
               <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">Фильтрация ДО скачивания видео</div>
             </div>
+          </div>
+
+          <div class="input-group" style="margin-top: 12px;">
+            <div class="input-label">Режим распределения кружков по площадкам</div>
+            <select id="cfg_distribution_mode" class="text-input" onchange="config.distribution_mode = this.value; if (!config.telegram) config.telegram = {}; config.telegram.distribution_mode = this.value; saveConfigSilently();">
+              <option value="round_robin">🔄 По очереди (1 кружок → 1 аккаунт)</option>
+              <option value="crosspost_platforms">🌐 Кросспост (1 кружок → по 1 аккаунту IG + VK + YT)</option>
+            </select>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">В режиме кросспоста каждый новый кружок рендерится отдельно под площадки IG, VK Видео/Клипы и YouTube Shorts.</div>
           </div>
         </div>
 
@@ -3966,11 +4099,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       </div>
 
-      <!-- Section: Instagram Accounts -->
+      <!-- Section: Multi-Platform Accounts -->
       <div class="section-card">
-        <div class="section-title">
-          <span>Instagram Аккаунты (Instagram Login API v24.0)</span>
-          <button class="btn-secondary" onclick="addInstagramAccountUI()">+ Добавить аккаунт</button>
+        <div class="section-title" style="flex-wrap: wrap; gap: 8px;">
+          <span>Аккаунты публикаций (Instagram • VK Видео/Клипы • YouTube Shorts)</span>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn-secondary" onclick="addInstagramAccountUI('instagram')">+ Instagram</button>
+            <button class="btn-secondary" onclick="addInstagramAccountUI('vk')">+ VK Видео / Клипы</button>
+            <button class="btn-secondary" onclick="addInstagramAccountUI('youtube')">+ YouTube Shorts</button>
+          </div>
         </div>
 
         <div id="igAccountsContainer"></div>
@@ -4284,6 +4421,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const defCapsEl = document.getElementById("cfg_default_captions");
       if (defCapsEl) {
         defCapsEl.value = (config.default_captions || []).join('\n');
+      }
+      const distEl = document.getElementById("cfg_distribution_mode");
+      if (distEl) {
+        distEl.value = config.distribution_mode || (config.telegram && config.telegram.distribution_mode) || "round_robin";
       }
       renderTelegramChannelsUI();
       renderInstagramAccountsConfig();
@@ -4600,17 +4741,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function createProfile() {
-      const name = prompt("Введите имя нового профиля (например: acc3):");
-      if (!name) return;
+      const rawName = prompt("Введите имя нового профиля (например: acc3):");
+      if (!rawName) return;
+      const name = rawName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+      if (!name) {
+        alert("Допустимы только латинские буквы, цифры, _ и -");
+        return;
+      }
       if (config.accounts[name]) {
         alert("Профиль с таким именем уже существует!");
         return;
       }
-      config.accounts[name] = JSON.parse(JSON.stringify(config.accounts[currentAccount]));
-      config.accounts[name].name = name;
-      config.accounts[name].bg_dir = `assets/backgrounds/${name}`;
+      const cloned = JSON.parse(JSON.stringify(config.accounts[currentAccount] || {}));
+      delete cloned.platform;
+      delete cloned.instagram_account_id;
+      delete cloned.ig_user_id;
+      delete cloned.vk_group_id;
+      delete cloned.vk_upload_mode;
+      delete cloned.yt_privacy;
+      delete cloned.credentials;
+      cloned.name = name;
+      cloned.bg_dir = `assets/backgrounds/${name}`;
+      config.accounts[name] = cloned;
       currentAccount = name;
       renderAccountTabs();
+      renderInstagramAccountsConfig();
       loadAccount(name);
       loadBackgrounds();
       showToast(`Профиль ${name} создан`);
@@ -5336,8 +5491,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (el) newEnv[k] = el.value.trim();
       });
 
-      // Save telegram channels and limits
+      // Sync any edited per-account secrets directly from DOM inputs
+      const accEntries = Object.entries(config.accounts || {});
+      const vkCount = accEntries.filter(([k, a]) => _inferAccountPlatform(k, a) === "vk").length;
+      const ytCount = accEntries.filter(([k, a]) => _inferAccountPlatform(k, a) === "youtube").length;
+      document.querySelectorAll("#igAccountsContainer [data-env-key]").forEach(el => {
+        const k = el.getAttribute("data-env-key");
+        if (k) {
+          const val = el.value.trim();
+          newEnv[k] = val;
+          if (!val && vkCount <= 1 && k.startsWith("VK_") && k.endsWith("_ACCESS_TOKEN")) newEnv["VK_ACCESS_TOKEN"] = "";
+          if (!val && vkCount <= 1 && k.startsWith("VK_") && k.endsWith("_GROUP_ID")) newEnv["VK_GROUP_ID"] = "";
+          if (!val && ytCount <= 1 && k.startsWith("YT_") && k.endsWith("_REFRESH_TOKEN")) newEnv["YT_REFRESH_TOKEN"] = "";
+        }
+      });
+
+      // Save telegram channels, distribution mode and limits
       if (!config.telegram) config.telegram = {};
+      const distSel = document.getElementById("cfg_distribution_mode");
+      if (distSel) {
+        config.distribution_mode = distSel.value;
+        config.telegram.distribution_mode = distSel.value;
+      }
       const bufInput = document.getElementById("cfg_tg_max_queue_buffer");
       if (bufInput) config.telegram.max_queue_buffer = parseInt(bufInput.value) || 10;
       const minDurInput = document.getElementById("cfg_tg_min_dur");
@@ -5358,18 +5533,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       try {
-        const [rEnv, rCfg] = await Promise.all([
-          fetch("/api/env", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ env: newEnv }),
-          }),
-          fetch("/api/config", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(config),
-          }),
-        ]);
+        // Save config before env sequentially to keep SQLite accounts_state consistent
+        const rCfg = await fetch("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(config),
+        });
+        const rEnv = await fetch("/api/env", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ env: newEnv }),
+        });
 
         if (rEnv.ok && rCfg.ok) {
           envVars = newEnv;
@@ -5429,7 +5603,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           row.style.gap = "8px";
           row.style.alignItems = "center";
           row.innerHTML = `
-            <input type="text" class="text-input" style="flex: 1;" value="${ch}" placeholder="@channel" onchange="updateTelegramChannel(${idx}, this.value)">
+            <input type="text" class="text-input" style="flex: 1;" value="${escapeHtml(ch)}" placeholder="@channel" onchange="updateTelegramChannel(${idx}, this.value)">
             <button type="button" class="btn-secondary" style="color: var(--danger); padding: 6px 12px;" onclick="removeTelegramChannel(${idx})">✕</button>
           `;
           container.appendChild(row);
@@ -5470,21 +5644,224 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return String(accKey || "").toUpperCase().replace(/[.-]/g, "_");
     }
 
-    // --- Instagram Accounts UI in Config Tab ---
+    function _inferAccountPlatform(accKey, acc) {
+      const explicit = String((acc && acc.platform) || "").trim().toLowerCase();
+      if (explicit === "instagram" || explicit === "vk" || explicit === "youtube") return explicit;
+      const low = String(accKey || "").toLowerCase();
+      if (low.startsWith("vk")) return "vk";
+      if (low.startsWith("yt") || low.startsWith("youtube")) return "youtube";
+      return "instagram";
+    }
+
+    // --- Multi-Platform Accounts UI in Config Tab ---
     function renderInstagramAccountsConfig() {
       const container = document.getElementById("igAccountsContainer");
       if (!container) return;
       container.innerHTML = "";
 
-      Object.entries(config.accounts || {}).forEach(([accKey, acc]) => {
+      const accEntries = Object.entries(config.accounts || {});
+      const vkCount = accEntries.filter(([k, a]) => _inferAccountPlatform(k, a) === "vk").length;
+      const ytCount = accEntries.filter(([k, a]) => _inferAccountPlatform(k, a) === "youtube").length;
+
+      accEntries.forEach(([accKey, acc]) => {
         const sanAcc = _sanitizeEnvAccName(accKey);
+        const platform = _inferAccountPlatform(accKey, acc);
+        const safeAccHtml = escapeHtml(accKey);
+        const card = document.createElement("div");
+        card.className = "ig-acc-card";
+
+        if (platform === "vk") {
+          const vkTokKey = `VK_${sanAcc}_ACCESS_TOKEN`;
+          const vkGidKey = `VK_${sanAcc}_GROUP_ID`;
+          const currentVkToken = envVars[vkTokKey] || (vkCount <= 1 ? (envVars["VK_ACCESS_TOKEN"] || "") : "");
+          const currentVkGid = acc.vk_group_id || acc.group_id || envVars[vkGidKey] || (vkCount <= 1 ? (envVars["VK_GROUP_ID"] || "") : "");
+          const vkMode = (acc.vk_upload_mode || "video").toLowerCase();
+
+          card.innerHTML = `
+            <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="font-weight: 700; font-size: 15px;">Профиль: <code>${safeAccHtml}</code></span>
+                <span class="section-badge" style="background: rgba(0, 119, 255, 0.18); color: #4da3ff; padding: 2px 8px; border-radius: 6px; font-size: 11px;">VK Видео / Клипы (API v5.199)</span>
+              </div>
+              <button class="btn-secondary js-del-acc" style="color: var(--danger); font-size: 11px; padding: 4px 8px;">✕ Удалить профиль</button>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="input-group">
+                <div class="input-label">Режим VK</div>
+                <select class="text-input js-vk-mode-select">
+                  <option value="video" ${vkMode === "video" ? "selected" : ""}>VK Видео (video.save)</option>
+                  <option value="clips" ${vkMode === "clips" ? "selected" : ""}>VK Клипы (shortVideo)</option>
+                </select>
+              </div>
+              <div class="input-group">
+                <div class="input-label">ID сообщества VK (опционально)</div>
+                <input type="text" id="vk_gid_${safeAccHtml}" class="text-input js-vk-gid-input" data-env-key="${escapeHtml(vkGidKey)}" placeholder="Например: 123456789">
+              </div>
+              <div class="input-group">
+                <div class="input-label">Постов в день (суточная норма)</div>
+                <input type="number" class="text-input js-ppd-input" min="1" max="100" value="${acc.posts_per_day || 3}">
+              </div>
+            </div>
+
+            <div class="input-group" style="margin-bottom: 12px;">
+              <div class="input-label">VK Access Token (права: video, offline, wall, groups)</div>
+              <div class="text-input-wrap">
+                <input type="password" id="vk_token_${safeAccHtml}" class="text-input js-vk-tok-input" data-env-key="${escapeHtml(vkTokKey)}" placeholder="vk1.a...">
+                <button type="button" class="btn-toggle-eye js-eye-btn">👁️</button>
+              </div>
+            </div>
+
+            <div class="input-group" style="margin-bottom: 12px;">
+              <div class="input-label">Базовое описание (подпись по умолчанию для ${safeAccHtml})</div>
+              <textarea class="text-input js-defcap-input" rows="2" style="resize: vertical; font-family: inherit;" placeholder="Например: Подписывайся! 🔥"></textarea>
+            </div>
+
+            <div style="display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap;">
+              <button type="button" class="btn-secondary js-verify-vk-btn" id="btn_verify_vk_${safeAccHtml}" style="font-weight: 600;">
+                <span>🧪 Проверить VK токен</span>
+              </button>
+              <div id="vk_verify_status_${safeAccHtml}" style="font-size: 12px;"></div>
+            </div>
+          `;
+          const modeEl = card.querySelector(".js-vk-mode-select");
+          modeEl.onchange = () => {
+            config.accounts[accKey].platform = "vk";
+            config.accounts[accKey].vk_upload_mode = modeEl.value;
+            saveConfigSilently();
+          };
+          const gidEl = card.querySelector(".js-vk-gid-input");
+          gidEl.value = currentVkGid;
+          gidEl.onchange = () => {
+            config.accounts[accKey].platform = "vk";
+            config.accounts[accKey].vk_group_id = gidEl.value.trim();
+            envVars[vkGidKey] = gidEl.value.trim();
+          };
+          const ppdEl = card.querySelector(".js-ppd-input");
+          ppdEl.onchange = () => {
+            config.accounts[accKey].posts_per_day = parseInt(ppdEl.value) || 3;
+            saveConfigSilently();
+          };
+          const tokEl = card.querySelector(".js-vk-tok-input");
+          tokEl.value = currentVkToken;
+          tokEl.onchange = () => {
+            envVars[vkTokKey] = tokEl.value.trim();
+          };
+          card.querySelector(".js-eye-btn").onclick = () => toggleSecret(tokEl.id);
+          const capEl = card.querySelector(".js-defcap-input");
+          capEl.value = acc.default_caption || "";
+          capEl.onchange = () => {
+            config.accounts[accKey].default_caption = capEl.value;
+          };
+          card.querySelector(".js-del-acc").onclick = () => deleteInstagramAccountUI(accKey);
+          card.querySelector(".js-verify-vk-btn").onclick = () => verifyVkToken(accKey);
+          container.appendChild(card);
+          return;
+        }
+
+        if (platform === "youtube") {
+          const ytCidKey = `YT_${sanAcc}_CLIENT_ID`;
+          const ytCsecKey = `YT_${sanAcc}_CLIENT_SECRET`;
+          const ytRtokKey = `YT_${sanAcc}_REFRESH_TOKEN`;
+          const curCid = envVars[ytCidKey] || envVars["YT_CLIENT_ID"] || "";
+          const curCsec = envVars[ytCsecKey] || envVars["YT_CLIENT_SECRET"] || "";
+          const curRtok = envVars[ytRtokKey] || (ytCount <= 1 ? (envVars["YT_REFRESH_TOKEN"] || "") : "");
+          const ytPriv = (acc.yt_privacy || "public").toLowerCase();
+
+          card.innerHTML = `
+            <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="font-weight: 700; font-size: 15px;">Профиль: <code>${safeAccHtml}</code></span>
+                <span class="section-badge" style="background: rgba(255, 59, 48, 0.16); color: #ff6961; padding: 2px 8px; border-radius: 6px; font-size: 11px;">YouTube Shorts (Data API v3)</span>
+              </div>
+              <button class="btn-secondary js-del-acc" style="color: var(--danger); font-size: 11px; padding: 4px 8px;">✕ Удалить профиль</button>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="input-group">
+                <div class="input-label">Видимость Shorts</div>
+                <select class="text-input js-yt-priv-select">
+                  <option value="public" ${ytPriv === "public" ? "selected" : ""}>public (Открытый доступ)</option>
+                  <option value="unlisted" ${ytPriv === "unlisted" ? "selected" : ""}>unlisted (Доступ по ссылке)</option>
+                  <option value="private" ${ytPriv === "private" ? "selected" : ""}>private (Приватный)</option>
+                </select>
+              </div>
+              <div class="input-group">
+                <div class="input-label">Постов в день (суточная норма)</div>
+                <input type="number" class="text-input js-ppd-input" min="1" max="100" value="${acc.posts_per_day || 3}">
+              </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="input-group">
+                <div class="input-label">OAuth2 Client ID</div>
+                <input type="text" id="yt_cid_${safeAccHtml}" class="text-input js-yt-cid-input" data-env-key="${escapeHtml(ytCidKey)}" placeholder="123456-abc.apps.googleusercontent.com">
+              </div>
+              <div class="input-group">
+                <div class="input-label">OAuth2 Client Secret</div>
+                <div class="text-input-wrap">
+                  <input type="password" id="yt_csec_${safeAccHtml}" class="text-input js-yt-csec-input" data-env-key="${escapeHtml(ytCsecKey)}" placeholder="GOCSPX-...">
+                  <button type="button" class="btn-toggle-eye js-yt-csec-eye">👁️</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="input-group" style="margin-bottom: 12px;">
+              <div class="input-label">OAuth2 Refresh Token (скрипт scripts/make_yt_token.py)</div>
+              <div class="text-input-wrap">
+                <input type="password" id="yt_rtok_${safeAccHtml}" class="text-input js-yt-rtok-input" data-env-key="${escapeHtml(ytRtokKey)}" placeholder="1//0g...">
+                <button type="button" class="btn-toggle-eye js-yt-rtok-eye">👁️</button>
+              </div>
+            </div>
+
+            <div class="input-group" style="margin-bottom: 12px;">
+              <div class="input-label">Базовое описание (первая строка — заголовок, #Shorts добавится автоматически)</div>
+              <textarea class="text-input js-defcap-input" rows="2" style="resize: vertical; font-family: inherit;" placeholder="Заголовок ролика 🔥"></textarea>
+            </div>
+
+            <div style="display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap;">
+              <button type="button" class="btn-secondary js-verify-yt-btn" id="btn_verify_yt_${safeAccHtml}" style="font-weight: 600;">
+                <span>🧪 Проверить YouTube OAuth</span>
+              </button>
+              <div id="yt_verify_status_${safeAccHtml}" style="font-size: 12px;"></div>
+            </div>
+          `;
+          const privEl = card.querySelector(".js-yt-priv-select");
+          privEl.onchange = () => {
+            config.accounts[accKey].platform = "youtube";
+            config.accounts[accKey].yt_privacy = privEl.value;
+            saveConfigSilently();
+          };
+          const ppdEl = card.querySelector(".js-ppd-input");
+          ppdEl.onchange = () => {
+            config.accounts[accKey].posts_per_day = parseInt(ppdEl.value) || 3;
+            saveConfigSilently();
+          };
+          const cidEl = card.querySelector(".js-yt-cid-input");
+          cidEl.value = curCid;
+          cidEl.onchange = () => { envVars[ytCidKey] = cidEl.value.trim(); };
+          const csecEl = card.querySelector(".js-yt-csec-input");
+          csecEl.value = curCsec;
+          csecEl.onchange = () => { envVars[ytCsecKey] = csecEl.value.trim(); };
+          const rtokEl = card.querySelector(".js-yt-rtok-input");
+          rtokEl.value = curRtok;
+          rtokEl.onchange = () => { envVars[ytRtokKey] = rtokEl.value.trim(); };
+          card.querySelector(".js-yt-csec-eye").onclick = () => toggleSecret(csecEl.id);
+          card.querySelector(".js-yt-rtok-eye").onclick = () => toggleSecret(rtokEl.id);
+          const capEl = card.querySelector(".js-defcap-input");
+          capEl.value = acc.default_caption || "";
+          capEl.onchange = () => { config.accounts[accKey].default_caption = capEl.value; };
+          card.querySelector(".js-del-acc").onclick = () => deleteInstagramAccountUI(accKey);
+          card.querySelector(".js-verify-yt-btn").onclick = () => verifyYoutubeToken(accKey);
+          container.appendChild(card);
+          return;
+        }
+
+        // Default: Instagram Reels
         const tokenKey = 'IG_' + sanAcc + '_ACCESS_TOKEN';
         const uidKey = 'IG_' + sanAcc + '_USER_ID';
         const currentToken = envVars[tokenKey] || envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || '';
         const currentUid = acc.instagram_account_id || acc.ig_user_id || envVars[uidKey] || envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || '';
-        const safeAccHtml = escapeHtml(accKey);
-        const card = document.createElement("div");
-        card.className = "ig-acc-card";
         card.innerHTML = `
           <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
             <div style="display: flex; align-items: center; gap: 8px;">
@@ -5497,7 +5874,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
             <div class="input-group">
               <div class="input-label">Instagram User ID (числовой)</div>
-              <input type="text" id="ig_userid_${safeAccHtml}" class="text-input js-uid-input" placeholder="Заполнится автоматически при проверке">
+              <input type="text" id="ig_userid_${safeAccHtml}" class="text-input js-uid-input" data-env-key="${escapeHtml(uidKey)}" placeholder="Заполнится автоматически при проверке">
             </div>
             <div class="input-group">
               <div class="input-label">Постов в день (суточная норма)</div>
@@ -5508,7 +5885,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="input-group" style="margin-bottom: 12px;">
             <div class="input-label">Long-lived Access Token (Meta Graph API)</div>
             <div class="text-input-wrap">
-              <input type="password" id="ig_token_${safeAccHtml}" class="text-input js-tok-input" placeholder="EAAB...">
+              <input type="password" id="ig_token_${safeAccHtml}" class="text-input js-tok-input" data-env-key="${escapeHtml(tokenKey)}" placeholder="EAAB...">
               <button type="button" class="btn-toggle-eye js-eye-btn">👁️</button>
             </div>
           </div>
@@ -5551,6 +5928,76 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         card.querySelector(".js-verify-btn").onclick = () => verifyInstagramToken(accKey);
         container.appendChild(card);
       });
+    }
+
+    async function verifyVkToken(accKey) {
+      const sanAcc = _sanitizeEnvAccName(accKey);
+      const statusEl = document.getElementById(`vk_verify_status_${accKey}`);
+      const btn = document.getElementById(`btn_verify_vk_${accKey}`);
+      const tokenEl = document.getElementById(`vk_token_${accKey}`);
+      const gidEl = document.getElementById(`vk_gid_${accKey}`);
+      const tokenVal = tokenEl ? tokenEl.value.trim() : (envVars[`VK_${sanAcc}_ACCESS_TOKEN`] || envVars["VK_ACCESS_TOKEN"] || "");
+      const gidVal = gidEl ? gidEl.value.trim() : (envVars[`VK_${sanAcc}_GROUP_ID`] || envVars["VK_GROUP_ID"] || "");
+      if (!tokenVal) {
+        if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">⚠️ Введите VK Access Token!</span>`;
+        return;
+      }
+      if (statusEl) statusEl.innerHTML = `<span style="color: var(--text-muted);">⏳ Проверка токена в VK API...</span>`;
+      if (btn) btn.disabled = true;
+      try {
+        const resp = await fetch("/api/vk/verify-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account: accKey, token: tokenVal, group_id: gidVal }),
+        });
+        const res = await resp.json();
+        if (res.status === "ok") {
+          statusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">✅ ${escapeHtml(res.message)}</span>`;
+          showToast(`VK токен ${accKey} подтверждён`);
+        } else {
+          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml(res.message)}</span>`;
+        }
+      } catch (e) {
+        if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${escapeHtml(e)}</span>`;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function verifyYoutubeToken(accKey) {
+      const sanAcc = _sanitizeEnvAccName(accKey);
+      const statusEl = document.getElementById(`yt_verify_status_${accKey}`);
+      const btn = document.getElementById(`btn_verify_yt_${accKey}`);
+      const cidEl = document.getElementById(`yt_cid_${accKey}`);
+      const csecEl = document.getElementById(`yt_csec_${accKey}`);
+      const rtokEl = document.getElementById(`yt_rtok_${accKey}`);
+      const clientId = cidEl ? cidEl.value.trim() : (envVars[`YT_${sanAcc}_CLIENT_ID`] || envVars["YT_CLIENT_ID"] || "");
+      const clientSecret = csecEl ? csecEl.value.trim() : (envVars[`YT_${sanAcc}_CLIENT_SECRET`] || envVars["YT_CLIENT_SECRET"] || "");
+      const refreshToken = rtokEl ? rtokEl.value.trim() : (envVars[`YT_${sanAcc}_REFRESH_TOKEN`] || envVars["YT_REFRESH_TOKEN"] || "");
+      if (!clientId || !clientSecret || !refreshToken) {
+        if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">⚠️ Заполните Client ID, Client Secret и Refresh Token!</span>`;
+        return;
+      }
+      if (statusEl) statusEl.innerHTML = `<span style="color: var(--text-muted);">⏳ Проверка OAuth2 в YouTube Data API v3...</span>`;
+      if (btn) btn.disabled = true;
+      try {
+        const resp = await fetch("/api/youtube/verify-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account: accKey, client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken }),
+        });
+        const res = await resp.json();
+        if (res.status === "ok") {
+          statusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">✅ ${escapeHtml(res.message)}</span>`;
+          showToast(`YouTube канал ${res.channel_title || accKey} подтверждён`);
+        } else {
+          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml(res.message)}</span>`;
+        }
+      } catch (e) {
+        if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${escapeHtml(e)}</span>`;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     async function verifyInstagramToken(accKey) {
@@ -5609,24 +6056,38 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
-    function addInstagramAccountUI() {
-      const name = prompt("Имя нового аккаунта (например: acc3):");
-      if (!name) return;
+    function addInstagramAccountUI(platform = "instagram") {
+      const plat = String(platform || "instagram").toLowerCase();
+      const example = plat === "vk" ? "vk1" : (plat === "youtube" ? "yt1" : "acc3");
+      const rawName = prompt(`Имя нового профиля (${plat.toUpperCase()}, например: ${example}):`);
+      if (!rawName) return;
+      const name = rawName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+      if (!name) {
+        alert("Допустимы только латинские буквы, цифры, _ и -");
+        return;
+      }
       if (!config.accounts) config.accounts = {};
       if (config.accounts[name]) {
         alert("Такой аккаунт уже есть!");
         return;
       }
-      config.accounts[name] = {
+      const newAcc = {
         name: name,
+        platform: plat,
         posts_per_day: 3,
         active_hours: "09:00-23:00",
         jitter_minutes: 25,
         bg_dir: `assets/backgrounds/${name}`,
       };
+      if (plat === "vk") {
+        newAcc.vk_upload_mode = "video";
+      } else if (plat === "youtube") {
+        newAcc.yt_privacy = "public";
+      }
+      config.accounts[name] = newAcc;
       renderInstagramAccountsConfig();
       renderAccountTabs();
-      showToast(`Аккаунт ${name} добавлен`);
+      showToast(`Аккаунт ${name} (${plat.toUpperCase()}) добавлен`);
       saveConfigSilently();
     }
 

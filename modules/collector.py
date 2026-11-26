@@ -19,14 +19,22 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from modules.config import get_logger, load_config
+from modules.config import (
+    get_account_platform,
+    get_distribution_mode,
+    get_logger,
+    load_config,
+)
 from modules.database import (
     add_video,
+    compute_file_sha256,
     count_active_queue,
+    exists_content_hash,
     exists_source_key,
     get_account_state,
     get_channel_cursor,
     init_db,
+    mark_source_seen,
     update_channel_cursor,
 )
 from modules.renderer import crop_white_borders_if_needed
@@ -46,55 +54,125 @@ HEADERS = {
 
 _rr_index = 0
 _channel_rr_index = 0
+_platform_rr_indices: Dict[str, int] = {}
 _COLLECTOR_LOCK = threading.RLock()
 
 
 def is_account_configured(account_name: str, cfg: Dict[str, Any]) -> bool:
-    """Checks whether the account is not paused and has valid Instagram credentials."""
+    """Checks whether the account is not paused and has valid credentials for its platform (IG / VK / YouTube)."""
     acc_state = get_account_state(account_name)
     if acc_state and acc_state.get("is_paused"):
         return False
 
     sanitized = account_name.upper().replace(".", "_").replace("-", "_")
-    acc_dict = cfg.get("accounts", {}).get(account_name, {})
+    all_accounts = cfg.get("accounts", {})
+    acc_dict = all_accounts.get(account_name, {})
+    creds = acc_dict.get("credentials", {}) if isinstance(acc_dict.get("credentials"), dict) else {}
+    platform = get_account_platform(account_name, cfg)
 
+    if platform == "vk":
+        vk_accs = [a for a in all_accounts.keys() if get_account_platform(a, cfg) == "vk"]
+        vk_token = (
+            os.getenv(f"VK_{account_name.upper()}_ACCESS_TOKEN")
+            or os.getenv(f"VK_{sanitized}_ACCESS_TOKEN")
+            or (acc_state.get("access_token") if acc_state else "")
+            or str(acc_dict.get("vk_access_token", "")).strip()
+            or str(creds.get("vk_access_token", "")).strip()
+            or (os.getenv("VK_ACCESS_TOKEN", "").strip() if len(vk_accs) <= 1 else "")
+        )
+        return bool(vk_token)
+
+    if platform == "youtube":
+        yt_accs = [a for a in all_accounts.keys() if get_account_platform(a, cfg) == "youtube"]
+        client_id = (
+            os.getenv(f"YT_{account_name.upper()}_CLIENT_ID")
+            or os.getenv(f"YT_{sanitized}_CLIENT_ID")
+            or str(acc_dict.get("yt_client_id", "")).strip()
+            or str(creds.get("yt_client_id", "")).strip()
+            or os.getenv("YT_CLIENT_ID", "").strip()
+        )
+        client_secret = (
+            os.getenv(f"YT_{account_name.upper()}_CLIENT_SECRET")
+            or os.getenv(f"YT_{sanitized}_CLIENT_SECRET")
+            or str(acc_dict.get("yt_client_secret", "")).strip()
+            or str(creds.get("yt_client_secret", "")).strip()
+            or os.getenv("YT_CLIENT_SECRET", "").strip()
+        )
+        refresh_token = (
+            os.getenv(f"YT_{account_name.upper()}_REFRESH_TOKEN")
+            or os.getenv(f"YT_{sanitized}_REFRESH_TOKEN")
+            or (acc_state.get("access_token") if acc_state else "")
+            or str(acc_dict.get("yt_refresh_token", "")).strip()
+            or str(creds.get("yt_refresh_token", "")).strip()
+            or (os.getenv("YT_REFRESH_TOKEN", "").strip() if len(yt_accs) <= 1 else "")
+        )
+        return bool(client_id and client_secret and refresh_token)
+
+    # Instagram default
+    ig_accs = [a for a in all_accounts.keys() if get_account_platform(a, cfg) == "instagram"]
     ig_user_id = (
         os.getenv(f"IG_{account_name.upper()}_USER_ID")
         or os.getenv(f"IG_{sanitized}_USER_ID")
         or str(acc_dict.get("instagram_account_id", "")).strip()
         or str(acc_dict.get("ig_user_id", "")).strip()
-        or (str(acc_dict.get("credentials", {}).get("ig_user_id", "")).strip() if isinstance(acc_dict.get("credentials"), dict) else "")
-        or (os.getenv("IG_USER_ID", "").strip() if len(cfg.get("accounts", {})) == 1 else "")
+        or str(creds.get("ig_user_id", "")).strip()
+        or (os.getenv("IG_USER_ID", "").strip() if len(ig_accs) <= 1 else "")
     )
     access_token = (
         (acc_state.get("access_token") if acc_state else "")
         or os.getenv(f"IG_{account_name.upper()}_ACCESS_TOKEN")
         or os.getenv(f"IG_{sanitized}_ACCESS_TOKEN")
         or str(acc_dict.get("access_token", "")).strip()
-        or (str(acc_dict.get("credentials", {}).get("access_token", "")).strip() if isinstance(acc_dict.get("credentials"), dict) else "")
-        or (os.getenv("IG_ACCESS_TOKEN", "").strip() if len(cfg.get("accounts", {})) == 1 else "")
+        or str(creds.get("access_token", "")).strip()
+        or (os.getenv("IG_ACCESS_TOKEN", "").strip() if len(ig_accs) <= 1 else "")
     )
     return bool(ig_user_id and access_token)
 
 
 def pick_next_account(cfg: Optional[Dict[str, Any]] = None) -> str:
     """
-    Returns next ready account name in round-robin order.
-    Strictly filters out accounts that are paused or missing Instagram credentials.
+    Returns next ready account name in round-robin order across all platforms.
+    Strictly filters out accounts that are paused or missing credentials.
     If no accounts are ready yet, falls back to the primary account.
     """
     global _rr_index
     if cfg is None:
         cfg = load_config()
     all_accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
-
-    # Filter only accounts that are configured with credentials and not on pause
     ready_accounts = [acc for acc in all_accounts if is_account_configured(acc, cfg)]
-
     target_pool = ready_accounts if ready_accounts else all_accounts
     acc = target_pool[_rr_index % len(target_pool)]
     _rr_index += 1
     return acc
+
+
+def pick_accounts_for_distribution(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """
+    Returns target accounts for an incoming video according to distribution_mode:
+    - 'round_robin': [single next ready account]
+    - 'crosspost_platforms': [1 ready account per active platform (IG + VK + YT)]
+    """
+    if cfg is None:
+        cfg = load_config()
+    mode = get_distribution_mode(cfg)
+    if mode != "crosspost_platforms":
+        return [pick_next_account(cfg)]
+
+    all_accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
+    ready_accounts = [acc for acc in all_accounts if is_account_configured(acc, cfg)]
+    pool = ready_accounts if ready_accounts else all_accounts
+
+    by_platform: Dict[str, List[str]] = {}
+    for acc in pool:
+        plat = get_account_platform(acc, cfg)
+        by_platform.setdefault(plat, []).append(acc)
+
+    chosen: List[str] = []
+    for plat, accs in by_platform.items():
+        idx = _platform_rr_indices.get(plat, 0)
+        chosen.append(accs[idx % len(accs)])
+        _platform_rr_indices[plat] = idx + 1
+    return chosen or [pick_next_account(cfg)]
 
 
 def normalize_channel(raw: str) -> str:
@@ -103,8 +181,11 @@ def normalize_channel(raw: str) -> str:
     s = re.sub(r"^https?://(t\.me|telegram\.me)/(s/)?", "", s)
     if s.startswith("joinchat/"):
         s = "+" + s.removeprefix("joinchat/")
-    s = s.lstrip("@").split("/")[0].split("?")[0]
-    return s.strip()
+    s = s.lstrip("@").split("/")[0].split("?")[0].strip()
+    # Keep case sensitivity for private +invite hashes; lowercase public usernames to avoid dupes
+    if s and not s.startswith("+"):
+        s = s.lower()
+    return s
 
 
 def is_telethon_configured() -> bool:
@@ -227,28 +308,121 @@ def download_mp4(url: str, dest: Path, max_size_mb: int = 25) -> Path:
         raise
 
 
+def _queue_downloaded_raw(
+    dest: Path,
+    base_source_key: str,
+    duration: Optional[float],
+    cfg: Dict[str, Any],
+    tag: str,
+    label: str,
+    caption: Optional[str] = None,
+    extra_hashes: Optional[List[str]] = None,
+) -> int:
+    """
+    Shared deduplicated ingestion pipeline for public scraper, Telethon, and local folder scanner.
+    Enforces cross-channel/cross-source content SHA-256 deduplication and distribution_mode.
+    Returns count of DB video rows created (and deletes unused raw file if all targets were duplicates).
+    """
+    if not dest.exists() or dest.stat().st_size == 0:
+        dest.unlink(missing_ok=True)
+        return 0
+
+    content_hash = compute_file_sha256(dest)
+    hashes_to_check = [content_hash] + [h for h in (extra_hashes or []) if h and h != content_hash]
+    mode = get_distribution_mode(cfg)
+    targets = pick_accounts_for_distribution(cfg)
+    mark_source_seen(base_source_key)
+
+    if mode != "crosspost_platforms" or len(targets) <= 1:
+        acc = targets[0]
+        plat = get_account_platform(acc, cfg) if mode == "crosspost_platforms" else "all"
+        if any(exists_content_hash(h, platform=plat) for h in hashes_to_check):
+            logger.info(f"♻️ [{tag}] Пропущен дубликат по SHA-256 ({content_hash[:10]}): {label}")
+            dest.unlink(missing_ok=True)
+            return 0
+        vid_id = add_video(
+            source_key=base_source_key,
+            raw_path=str(dest),
+            account_name=acc,
+            caption=caption,
+            status="NEW",
+            duration=duration,
+            content_hash=content_hash,
+            platform=plat,
+        )
+        if vid_id:
+            for eh in hashes_to_check[1:]:
+                mark_source_seen(f"hash:{plat}:{eh}")
+                mark_source_seen(f"hash:global:{eh}")
+            logger.info(f"📥 [{tag}] {label} ({duration}с) -> ID #{vid_id} [{acc}]")
+            return 1
+        dest.unlink(missing_ok=True)
+        return 0
+
+    # Crosspost across platforms: check per-platform content_hash and give each row its own raw_path
+    pending_targets: List[tuple[str, str]] = []
+    for acc in targets:
+        plat = get_account_platform(acc, cfg)
+        if any(exists_content_hash(h, platform=plat) for h in hashes_to_check):
+            continue
+        pending_targets.append((acc, plat))
+
+    if not pending_targets:
+        logger.info(f"♻️ [{tag}] Пропущен кросс-пост дубликат по SHA-256 ({content_hash[:10]}): {label}")
+        dest.unlink(missing_ok=True)
+        return 0
+
+    created = 0
+    for idx, (acc, plat) in enumerate(pending_targets):
+        is_last = (idx == len(pending_targets) - 1)
+        row_key = base_source_key if len(pending_targets) == 1 else f"{base_source_key}__{acc}"
+        if is_last:
+            row_path = dest
+        else:
+            row_path = dest.parent / f"{dest.stem}__{acc}{dest.suffix}"
+            shutil.copy2(dest, row_path)
+
+        vid_id = add_video(
+            source_key=row_key,
+            raw_path=str(row_path),
+            account_name=acc,
+            caption=caption,
+            status="NEW",
+            duration=duration,
+            content_hash=content_hash,
+            platform=plat,
+        )
+        if vid_id:
+            created += 1
+            for eh in hashes_to_check[1:]:
+                mark_source_seen(f"hash:{plat}:{eh}")
+                mark_source_seen(f"hash:global:{eh}")
+            logger.info(f"📥 [{tag}/Crosspost] {label} -> ID #{vid_id} [{acc}:{plat}]")
+        elif not is_last:
+            row_path.unlink(missing_ok=True)
+        else:
+            dest.unlink(missing_ok=True)
+
+    return created
+
+
 def _try_download_and_queue(item: Dict[str, Any], channel: str, cfg: Dict[str, Any], tag: str = "Collector") -> bool:
-    """Downloads a round video item and queues it in DB, removing file if already duplicate."""
+    """Downloads a round video item and queues it via deduplicated ingestion pipeline."""
     dest = RAW_DIR / f"{item['source_key']}.mp4"
     dur = item.get("duration")
     try:
         download_mp4(item["video_url"], dest)
-        acc = pick_next_account(cfg)
-        vid_id = add_video(
-            source_key=item["source_key"],
-            raw_path=str(dest),
-            account_name=acc,
-            status="NEW",
+        return _queue_downloaded_raw(
+            dest=dest,
+            base_source_key=item["source_key"],
             duration=float(dur) if dur is not None else None,
+            cfg=cfg,
+            tag=tag,
+            label=f"@{channel} #{item['msg_id']}",
         )
-        if vid_id:
-            logger.info(f"📥 [{tag}] @{channel} #{item['msg_id']} ({dur}с) -> ID #{vid_id} [{acc}]")
-            return True
-        dest.unlink(missing_ok=True)
-        return False
     except Exception as e:
         logger.warning(f"Не удалось скачать кружок {item['source_key']}: {e}")
-        return False
+        return 0
 
 
 def _run_coro_sync(coro_fn):
@@ -402,19 +576,16 @@ def _collect_via_telethon(ch: str, cfg: Dict[str, Any], max_needed: int) -> int:
                         if not dest.exists() or dest.stat().st_size == 0 or dest.stat().st_size > max_bytes:
                             dest.unlink(missing_ok=True)
                             continue
-                        acc = pick_next_account(cfg)
-                        vid_id = add_video(
-                            source_key=source_key,
-                            raw_path=str(dest),
-                            account_name=acc,
-                            status="NEW",
+                        queued = _queue_downloaded_raw(
+                            dest=dest,
+                            base_source_key=source_key,
                             duration=float(dur) if dur is not None else None,
+                            cfg=cfg,
+                            tag="Telethon",
+                            label=f"{ch} #{msg_id}",
                         )
-                        if vid_id:
-                            downloaded_count += 1
-                            logger.info(f"📥 [Telethon] {ch} #{msg_id} ({dur}с) -> ID #{vid_id} [{acc}]")
-                        else:
-                            dest.unlink(missing_ok=True)
+                        if queued > 0:
+                            downloaded_count += queued
                     except Exception as dl_err:
                         dest.unlink(missing_ok=True)
                         logger.warning(f"Не удалось скачать кружок Telethon {source_key}: {dl_err}")
@@ -509,8 +680,9 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
             continue
         if exists_source_key(item["source_key"]):
             continue
-        if _try_download_and_queue(item, ch, cfg, tag="Collector"):
-            downloaded_count += 1
+        added = int(_try_download_and_queue(item, ch, cfg, tag="Collector") or 0)
+        if added > 0:
+            downloaded_count += added
 
     # 2. If we still need more circles, walk back in history (?before={oldest_id})
     cursor = get_channel_cursor(ch)
@@ -549,8 +721,9 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
                 continue
             if exists_source_key(item["source_key"]):
                 continue
-            if _try_download_and_queue(item, ch, cfg, tag="Collector Backfill"):
-                downloaded_count += 1
+            added_hist = int(_try_download_and_queue(item, ch, cfg, tag="Collector Backfill") or 0)
+            if added_hist > 0:
+                downloaded_count += added_hist
 
     return downloaded_count
 
@@ -572,14 +745,17 @@ def _collect_from_all_channels_locked(limit_batch: Optional[int] = None, return_
     cfg = load_config()
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Disk space check: prevent filling 500 MB Volume
+    # Disk space check: respects 500 MB Railway limit AND real multi-GB capacity on dedicated servers
     from modules.config import get_volume_breakdown
     vbreak = get_volume_breakdown()
-    used_mb = vbreak.get("used_mb", 0)
-    free_mb = vbreak.get("free_mb", 500)
-    if used_mb >= 400 or free_mb < 70:
-        msg = f"⚠️ <b>Диск Volume почти полон ({used_mb:.0f} / 500 МБ).</b>\nУдалите лишние ролики или фоны перед продолжением сбора."
-        logger.warning(f"Disk protection triggered: used={used_mb}MB, free={free_mb}MB. Stopping collect.")
+    total_mb = float(vbreak.get("total_mb", 500))
+    used_mb = float(vbreak.get("used_mb", 0))
+    free_mb = float(vbreak.get("free_mb", 500))
+    used_pct = float(vbreak.get("used_pct", 0))
+    disk_critical = (used_mb >= 400 or free_mb < 70) if total_mb <= 1000.0 else (free_mb < 200 or used_pct >= 90.0)
+    if disk_critical:
+        msg = f"⚠️ <b>Диск почти полон ({used_mb:.0f} / {total_mb:.0f} МБ).</b>\nУдалите лишние ролики или фоны перед продолжением сбора."
+        logger.warning(f"Disk protection triggered: used={used_mb}MB/{total_mb}MB, free={free_mb}MB. Stopping collect.")
         return (0, msg) if return_details else 0
 
     tg_cfg = cfg.get("telegram", {})
@@ -587,8 +763,9 @@ def _collect_from_all_channels_locked(limit_batch: Optional[int] = None, return_
     configured_buffer = int(tg_cfg.get("max_queue_buffer", 5))
     accounts = cfg.get("accounts", {})
     total_ppd = sum(int(a.get("posts_per_day", 3)) for a in accounts.values()) if accounts else 3
-    # Dynamic buffer: at least configured_buffer (default 5), ceiling at 8 to keep disk strictly under limits
-    max_queue_buffer = max(configured_buffer, min(8, total_ppd))
+    # Adaptive queue buffer: safe ceiling (12) on 500 MB Railway Volume, high ceiling (100) on full servers
+    buffer_ceiling = 12 if total_mb <= 1000.0 else 100
+    max_queue_buffer = max(configured_buffer, min(buffer_ceiling, total_ppd))
     min_dur = int(tg_cfg.get("min_duration", 6))
     max_dur = int(tg_cfg.get("max_duration", 58))
 
@@ -666,53 +843,51 @@ def scan_input_local() -> int:
     Scans data/input_local/ for manual circle videos.
     Crops white borders if 9:16 and inserts into DB with status 'NEW'.
     """
-    init_db()
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
-    INPUT_LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+    with _COLLECTOR_LOCK:
+        init_db()
+        RAW_DIR.mkdir(parents=True, exist_ok=True)
+        INPUT_LOCAL_DIR.mkdir(parents=True, exist_ok=True)
 
-    cfg = load_config()
-    count = 0
-    for ext in ("*.mp4", "*.mov"):
-        for filepath in INPUT_LOCAL_DIR.glob(ext):
-            fname = filepath.name.lower()
-            # Do NOT send test_circle.mp4 or test_* files to the real Instagram queue
-            if fname == "test_circle.mp4" or fname.startswith("test_"):
-                continue
-
-            try:
-                # Compute hash for unique key
-                with open(filepath, "rb") as f:
-                    file_hash = hashlib.sha256(f.read(65536)).hexdigest()[:16]
-
-                source_key = f"local_{file_hash}"
-                if exists_source_key(source_key):
+        cfg = load_config()
+        count = 0
+        for ext in ("*.mp4", "*.mov"):
+            for filepath in INPUT_LOCAL_DIR.glob(ext):
+                fname = filepath.name.lower()
+                # Do NOT send test_circle.mp4 or test_* files to the real queue
+                if fname == "test_circle.mp4" or fname.startswith("test_"):
                     continue
 
-                # Preprocess: crop white borders if needed
-                processed_path = crop_white_borders_if_needed(filepath, temp_dir=RAW_DIR)
-                target_raw = RAW_DIR / f"{source_key}_{filepath.name}"
+                try:
+                    # Compute full-file SHA-256 before border crop to deduplicate across channels/forwards
+                    full_pre_hash = compute_file_sha256(filepath)
+                    file_hash = full_pre_hash[:16]
+                    source_key = f"local_{file_hash}"
+                    if exists_source_key(source_key):
+                        continue
 
-                if processed_path != filepath and processed_path.exists():
-                    processed_path.replace(target_raw)
-                else:
-                    shutil.copy2(filepath, target_raw)
+                    # Preprocess: crop white borders if needed
+                    processed_path = crop_white_borders_if_needed(filepath, temp_dir=RAW_DIR)
+                    target_raw = RAW_DIR / f"{source_key}_{filepath.name}"
 
-                assigned_acc = pick_next_account(cfg)
-                vid_id = add_video(
-                    source_key=source_key,
-                    raw_path=str(target_raw),
-                    account_name=assigned_acc,
-                    status="NEW",
-                )
-                if vid_id:
-                    logger.info(f"📥 [Input Local] Добавлено видео {filepath.name} -> ID #{vid_id} [{assigned_acc}]")
-                    count += 1
-                else:
-                    target_raw.unlink(missing_ok=True)
-            except Exception as e:
-                logger.warning(f"Ошибка обработки {filepath}: {e}")
+                    if processed_path != filepath and processed_path.exists():
+                        processed_path.replace(target_raw)
+                    else:
+                        shutil.copy2(filepath, target_raw)
 
-    return count
+                    if _queue_downloaded_raw(
+                        dest=target_raw,
+                        base_source_key=source_key,
+                        duration=None,
+                        cfg=cfg,
+                        tag="Input Local",
+                        label=filepath.name,
+                        extra_hashes=[full_pre_hash],
+                    ) > 0:
+                        count += 1
+                except Exception as e:
+                    logger.warning(f"Ошибка обработки {filepath}: {e}")
+
+        return count
 
 
 def main():
