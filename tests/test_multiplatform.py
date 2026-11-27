@@ -1,6 +1,7 @@
 import gc
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -530,6 +531,186 @@ class TestMultiplatformAndDedup(unittest.TestCase):
                 "YT_YT1_CLIENT_SECRET": "sec456",
                 "YT_YT1_REFRESH_TOKEN": "1//web_rtok_xyz",
             })
+
+    def test_trial_reels_api_fallback_mirror_circle_and_bot_cycle(self):
+        import asyncio
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock
+        from modules.bot_control import cb_toggle_ig_trial_mode
+        from modules.database import add_video, get_db_connection as real_conn, get_video_by_id, init_db
+        from modules.publisher import InstagramPublishError, publish_due_video, publish_reel
+        from modules.renderer import render_reel
+
+        # 1) publish_reel with trial_params sends JSON body with graduation_strategy & share_to_feed=False
+        req_calls = []
+
+        def fake_post(url, **kwargs):
+            req_calls.append((url, kwargs))
+            if url.endswith("/media"):
+                return SimpleNamespace(ok=True, status_code=200, json=lambda: {"id": "cont_tr_1"})
+            return SimpleNamespace(ok=True, status_code=200, json=lambda: {"id": "media_tr_1"})
+
+        with patch("modules.publisher.requests.post", side_effect=fake_post), patch(
+            "modules.publisher.requests.get",
+            return_value=SimpleNamespace(ok=True, status_code=200, json=lambda: {"status_code": "FINISHED"}),
+        ), patch("modules.publisher.time.sleep"):
+            mid = publish_reel(
+                ig_user_id="12345",
+                access_token="EAAtest",
+                video_public_url="https://cdn.example/v.mp4",
+                caption="SEO keywords here",
+                trial_params={"graduation_strategy": "SS_PERFORMANCE"},
+            )
+        self.assertEqual(mid, "media_tr_1")
+        media_call_kw = req_calls[0][1]
+        self.assertEqual(media_call_kw["json"]["trial_params"], {"graduation_strategy": "SS_PERFORMANCE"})
+        self.assertFalse(media_call_kw["json"]["share_to_feed"])
+
+        # 2) publish_due_video falls back cleanly from Trial Reel rejection (2207075) to regular Reel
+        temp_db = self._make_temp_db()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            try:
+                init_db(temp_db)
+                vfile = tmp / "ig_trial.mp4"
+                vfile.write_bytes(b"mp4")
+                vid_id = add_video(source_key="tr_fb_1", raw_path="r.mp4", account_name="acc1", status="APPROVED", db_path=temp_db)
+                with real_conn(temp_db) as conn:
+                    conn.execute("UPDATE videos SET rendered_path=?, caption=? WHERE id=?", (str(vfile), "Cap", vid_id))
+                    conn.commit()
+                rec = get_video_by_id(vid_id, db_path=temp_db)
+                cfg = {
+                    "accounts": {
+                        "acc1": {
+                            "platform": "instagram",
+                            "ig_reel_mode": "trial_auto",
+                            "credentials": {"ig_user_id": "111", "access_token": "EAA1"},
+                        }
+                    }
+                }
+
+                @asynccontextmanager
+                async def fake_pub_url(_p):
+                    yield "https://cdn.example/ig_trial.mp4"
+
+                with patch("modules.publisher.is_r2_configured", return_value=True), patch(
+                    "modules.publisher.async_temp_public_video_url", side_effect=fake_pub_url
+                ), patch("modules.config.get_effective_cover_path", return_value=None), patch(
+                    "modules.publisher.send_telegram_alert", new=AsyncMock()
+                ), patch(
+                    "modules.publisher.publish_reel",
+                    side_effect=[InstagramPublishError("Trial error subcode 2207075"), "ig_regular_ok_999"],
+                ) as mock_pr:
+                    ok = asyncio.run(publish_due_video(rec, cfg, db_path=temp_db))
+                self.assertTrue(ok)
+                self.assertEqual(mock_pr.call_count, 2)
+                self.assertEqual(get_video_by_id(vid_id, db_path=temp_db)["status"], "POSTED")
+                self.assertEqual(get_video_by_id(vid_id, db_path=temp_db)["ig_media_id"], "ig_regular_ok_999")
+            finally:
+                self._cleanup_db(temp_db)
+
+        # 3) render_reel(mirror_circle=True) adds hflip ONLY on [1:v] and preserves low-RAM FFmpeg flags
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            c, b, ban, out, m = tmp / "c.mp4", tmp / "b.mp4", tmp / "ban.mov", tmp / "o.mp4", tmp / "m.png"
+            for f in (c, b, ban):
+                f.write_bytes(b"0")
+            captured_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with patch("modules.renderer.get_duration", return_value=10.0), patch(
+                "modules.renderer.has_audio_stream", return_value=True
+            ), patch("modules.renderer.ensure_mask"), patch("modules.renderer.ensure_circle_shadow"), patch(
+                "modules.renderer.ensure_circle_border"
+            ), patch("modules.renderer.subprocess.run", side_effect=fake_run):
+                render_reel(c, b, ban, output_path=out, mask_path=m, mirror_circle=True, uniquify_enabled=False)
+
+            cmd = captured_cmds[0]
+            fc = cmd[cmd.index("-filter_complex") + 1]
+            self.assertIn("[1:v]setsar=1,hflip,crop=", fc)
+            self.assertNotIn("[3:v]hflip", fc)
+            self.assertIn("-threads", cmd)
+            self.assertIn("ultrafast", cmd)
+            self.assertIn("25", cmd)
+            self.assertIn("4000k", cmd)
+
+        # 4) Bot Trial mode toggle cycles regular -> trial_auto -> trial_manual -> regular
+        state_cfg = {"accounts": {"acc1": {"platform": "instagram", "ig_reel_mode": "regular"}}}
+        cb = SimpleNamespace(
+            from_user=SimpleNamespace(id=1),
+            data="ig_mode_acc1",
+            answer=AsyncMock(),
+            message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock()),
+        )
+        with patch("modules.bot_control.is_admin", return_value=True), patch(
+            "modules.bot_control.load_config", return_value=state_cfg
+        ), patch("modules.bot_control.save_config"), patch(
+            "modules.bot_control.get_platforms_view", return_value=("txt", None)
+        ):
+            asyncio.run(cb_toggle_ig_trial_mode(cb))
+            self.assertEqual(state_cfg["accounts"]["acc1"]["ig_reel_mode"], "trial_auto")
+            asyncio.run(cb_toggle_ig_trial_mode(cb))
+            self.assertEqual(state_cfg["accounts"]["acc1"]["ig_reel_mode"], "trial_manual")
+            asyncio.run(cb_toggle_ig_trial_mode(cb))
+            self.assertEqual(state_cfg["accounts"]["acc1"]["ig_reel_mode"], "regular")
+
+    def test_final_audit_fixes_reviewer_caption_limit_and_oauth_security(self):
+        import main
+        from modules.reviewer import review_video
+        from modules.studio_ui import _YT_OAUTH_STATES
+
+        # 1) No local shadowing of send_telegram_alert inside render_worker_loop
+        self.assertNotIn("send_telegram_alert", main.render_worker_loop.__code__.co_varnames)
+
+        # 2) _resolve_render_caption appends default footer + clamps cleanly at 2200 chars
+        long_ai = "A" * 2500
+        cap = main._resolve_render_caption(
+            {},
+            {"default_caption": "Follow @brand"},
+            {},
+            {"caption": long_ai, "ai_used": True},
+        )
+        self.assertLessEqual(len(cap), 2200)
+        self.assertTrue(cap.endswith("Follow @brand"))
+
+        # 3) review_video preserves ai_used=True from run_ai_review
+        with patch("modules.reviewer.check_technical_quality", return_value=(True, "ok")), patch(
+            "modules.reviewer.run_ai_review",
+            return_value={"passed": True, "is_ad": False, "reason": "ok", "caption": "SEO line #test", "ai_used": True},
+        ):
+            res = review_video(Path("dummy.mp4"))
+        self.assertTrue(res["ai_used"])
+        self.assertEqual(res["caption"], "SEO line #test")
+
+        # 4) OAuth callback enforces 900s TTL & redacts live access_token on missing refresh_token
+        client = TestClient(app)
+        _YT_OAUTH_STATES["expired_st"] = {
+            "account": "yt1",
+            "client_id": "cid",
+            "client_secret": "sec",
+            "redirect_uri": "https://ex/cb",
+            "ts": time.time() - 1000,
+        }
+        r_exp = client.get("/api/youtube/oauth/callback?code=c1&state=expired_st")
+        self.assertEqual(r_exp.status_code, 400)
+
+        _YT_OAUTH_STATES["leak_st"] = {
+            "account": "yt1",
+            "client_id": "cid",
+            "client_secret": "sec",
+            "redirect_uri": "https://ex/cb",
+            "ts": time.time(),
+        }
+        with patch(
+            "modules.studio_ui.requests.post",
+            return_value=SimpleNamespace(ok=True, status_code=200, json=lambda: {"access_token": "ya29.SECRET_LEAK_TOKEN"}),
+        ):
+            r_no_ref = client.get("/api/youtube/oauth/callback?code=c2&state=leak_st")
+        self.assertEqual(r_no_ref.status_code, 400)
+        self.assertNotIn("ya29.SECRET_LEAK_TOKEN", r_no_ref.text)
 
 
 if __name__ == "__main__":

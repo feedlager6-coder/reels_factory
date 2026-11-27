@@ -6,6 +6,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Dict
 
 import uvicorn
 
@@ -23,9 +24,11 @@ from modules.config import (
     get_ffmpeg_bin,
     get_ffprobe_bin,
     get_logger,
+    get_volume_breakdown,
     get_volume_stats,
     load_config,
     resolve_project_path,
+    save_config,
 )
 from modules.database import (
     count_active_queue,
@@ -63,6 +66,28 @@ def compute_banner_hash() -> str:
 
 
 # --- Background Worker 1: Video Rendering (Strictly 1 at a time) ---
+def _resolve_render_caption(vid: Dict[str, Any], acc_cfg: Dict[str, Any], cfg: Dict[str, Any], qa: Dict[str, Any]) -> str:
+    """Chooses caption prioritizing manual user caption, then AI SEO keywords (+ profile footer), capped at 2200 chars."""
+    import random as _rnd
+    max_len = 2200
+    existing_caption = str(vid.get("caption") or "").strip()
+    if existing_caption:
+        return existing_caption[:max_len]
+    acc_default_caption = str(acc_cfg.get("default_caption") or "").strip()
+    raw_ai_cap = qa.get("caption")
+    ai_cap = raw_ai_cap.strip() if isinstance(raw_ai_cap, str) else ""
+    if qa.get("ai_used") and ai_cap and acc_default_caption and acc_cfg.get("ai_seo_append", True):
+        footer = acc_default_caption[:800]
+        sep = "\n\n"
+        budget = max(0, max_len - len(footer) - len(sep))
+        return f"{ai_cap[:budget].rstrip()}{sep}{footer}"[:max_len]
+    if qa.get("ai_used") and ai_cap:
+        return ai_cap[:max_len]
+    cfg_captions = cfg.get("default_captions") or ["Новый Reel! 🔥"]
+    fallback_caption = str(_rnd.choice(cfg_captions) or "Новый Reel! 🔥").strip()
+    return (acc_default_caption or ai_cap or fallback_caption)[:max_len]
+
+
 async def render_worker_loop():
     """
     Picks 'NEW' video circles from the database and renders them through FFmpeg.
@@ -143,7 +168,6 @@ async def render_worker_loop():
             mask_path = masks_dir / f"mask_{acc_cfg.get('shape', 'circle')}_{acc_cfg.get('circle_size', 800)}_{acc_cfg.get('corner_radius', 120)}.png"
 
             # Check free disk space before running FFmpeg to prevent crash / disk I/O error
-            from modules.config import get_volume_breakdown, cleanup_volume_storage
             vbreak = get_volume_breakdown()
             if vbreak.get("free_mb", 500) < 60:
                 logger.warning(f"⚠️ Low disk space before render ({vbreak.get('free_mb')} MB free). Triggering cleanup...")
@@ -154,7 +178,6 @@ async def render_worker_loop():
                 now_ts = time.time()
                 if now_ts - last_disk_full_alert_ts > 3600:
                     last_disk_full_alert_ts = now_ts
-                    from modules.publisher import send_telegram_alert
                     await send_telegram_alert(
                         f"🚨 <b>Авария: Диск Volume переполнен!</b>\n\n"
                         f"Свободно всего <b>{vbreak.get('free_mb'):.1f} МБ</b> (занято {vbreak.get('used_mb'):.1f} / 500 МБ).\n"
@@ -197,6 +220,7 @@ async def render_worker_loop():
                     end_fade_video=float(acc_cfg.get("end_fade_video", 0.4)),
                     end_fade_audio=float(acc_cfg.get("end_fade_audio", 0.4)),
                     uniquify_enabled=bool(acc_cfg.get("uniquify_enabled", True)),
+                    mirror_circle=bool(acc_cfg.get("mirror_circle", False)),
                 )
             render_elapsed = time.time() - t0
             logger.info(f"✨ Video #{vid_id} rendered in {render_elapsed:.1f}s -> {rendered_file.name}")
@@ -221,13 +245,7 @@ async def render_worker_loop():
                     except Exception as e:
                         logger.warning(f"Could not delete raw file {raw_path}: {e}")
 
-                existing_caption = vid.get("caption")
-                acc_default_caption = acc_cfg.get("default_caption")
-                cfg_captions = cfg.get("default_captions", [])
-                fallback_caption = (
-                    random.choice(cfg_captions) if cfg_captions else "Новый Reel! 🔥"
-                )
-                caption = existing_caption or acc_default_caption or qa.get("caption") or fallback_caption
+                caption = _resolve_render_caption(vid, acc_cfg, cfg, qa)
                 if autopilot:
                     scheduled_at = schedule_video_time(acc_name, cfg)
                     update_video(
@@ -260,15 +278,10 @@ async def render_worker_loop():
                         bot = get_bot()
                         if bot:
                             updated_rec = get_video_by_id(vid_id)
-                            asyncio.create_task(send_video_for_review(bot, updated_rec))
+                            if updated_rec:
+                                asyncio.create_task(send_video_for_review(bot, updated_rec))
             elif qa.get("status") == "NEEDS_REVIEW":
-                existing_caption = vid.get("caption")
-                acc_default_caption = acc_cfg.get("default_caption")
-                cfg_captions = cfg.get("default_captions", [])
-                fallback_caption = (
-                    random.choice(cfg_captions) if cfg_captions else "Новый Reel! 🔥"
-                )
-                caption = existing_caption or acc_default_caption or qa.get("caption") or fallback_caption
+                caption = _resolve_render_caption(vid, acc_cfg, cfg, qa)
                 update_video(
                     vid_id,
                     status="NEEDS_REVIEW",
@@ -282,7 +295,8 @@ async def render_worker_loop():
                     bot = get_bot()
                     if bot:
                         updated_rec = get_video_by_id(vid_id)
-                        asyncio.create_task(send_video_for_review(bot, updated_rec))
+                        if updated_rec:
+                            asyncio.create_task(send_video_for_review(bot, updated_rec))
             else:
                 fail_reason = qa.get("reason") or "QA failed"
                 update_video(
@@ -399,7 +413,6 @@ async def daily_report_worker_loop():
             # Send once per day at 23:00 MSK (end of active publication window)
             if now_msk.hour == 23 and last_sent_date != today_str:
                 from modules.bot_control import get_daily_summary_text
-                from modules.publisher import send_telegram_alert
 
                 report = get_daily_summary_text()
                 await send_telegram_alert(f"🏁 <b>Итоги дня (23:00 МСК):</b>\n\n{report}")

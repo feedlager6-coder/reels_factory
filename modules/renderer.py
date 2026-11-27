@@ -352,6 +352,7 @@ def render_reel(
     end_fade_video: float = 0.0,
     end_fade_audio: float = 0.4,
     uniquify_enabled: bool = True,
+    mirror_circle: bool = False,
 ) -> Path:
     """
     Renders a finished Reel video using FFmpeg optimized for low-RAM cloud containers (512 MB+).
@@ -482,8 +483,9 @@ def render_reel(
     )
 
     # 2. Circle video with alpha mask in yuva420p with strict SAR=1 and PTS zero-alignment
+    hflip_filter = "hflip," if mirror_circle else ""
     c_vid_chain = (
-        f"[1:v]setsar=1,crop='min(iw,ih)':'min(iw,ih)',scale={circle_size}:{circle_size}:flags=lanczos,"
+        f"[1:v]setsar=1,{hflip_filter}crop='min(iw,ih)':'min(iw,ih)',scale={circle_size}:{circle_size}:flags=lanczos,"
         f"setpts={pts_mult:.5f}*(PTS-STARTPTS),fps=30,format=yuva420p,setsar=1[c_vid];"
         f"[2:v]format=gray[mask];"
         f"[c_vid][mask]alphamerge[c_raw];"

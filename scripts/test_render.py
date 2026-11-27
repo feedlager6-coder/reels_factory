@@ -118,6 +118,7 @@ def run_test_render(account_name: str = "acc1"):
     end_fade_video = float(acc_cfg.get("end_fade_video", 0.0))
     end_fade_audio = float(acc_cfg.get("end_fade_audio", 0.4))
     uniquify_enabled = bool(acc_cfg.get("uniquify_enabled", True))
+    mirror_circle = bool(acc_cfg.get("mirror_circle", False))
 
     print(f"\n🚀 Starting FFmpeg Reel Render for profile [{account_name}]...")
     print(f"   Banner: y={banner_y}, scale={banner_scale}, offset_x={banner_x_offset}")
@@ -155,6 +156,7 @@ def run_test_render(account_name: str = "acc1"):
         end_fade_video=end_fade_video,
         end_fade_audio=end_fade_audio,
         uniquify_enabled=uniquify_enabled,
+        mirror_circle=mirror_circle,
     )
     t_dur = time.time() - t0
     cleanup_old_test_renders(rendered_dir, keep_count=3)

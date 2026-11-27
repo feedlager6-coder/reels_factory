@@ -83,6 +83,19 @@ _PENDING_REFORWARD: Dict[int, Dict[str, Any]] = {}  # old_video_id -> {file_id, 
 _bot_instance: Optional[Bot] = None
 
 
+def _cb_fits(cb_data: str) -> bool:
+    """Telegram strictly limits InlineKeyboardButton.callback_data to <= 64 UTF-8 bytes."""
+    return len(cb_data.encode("utf-8")) <= 64
+
+
+def _clear_waiting_inputs(user_id: int) -> None:
+    """Clears all active interactive text prompt states for user_id to prevent stale input hijacking."""
+    user_waiting_caption.pop(user_id, None)
+    user_waiting_base_caption.pop(user_id, None)
+    user_waiting_channel.pop(user_id, None)
+    user_waiting_vk_token.pop(user_id, None)
+
+
 def is_admin(user_id: int) -> bool:
     admin_id_str = os.getenv("ADMIN_CHAT_ID", "").strip()
     if not admin_id_str or not admin_id_str.isdigit():
@@ -321,9 +334,17 @@ def get_platforms_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inlin
         elif plat == "youtube":
             priv = str(cfg.get("accounts", {}).get(acc, {}).get("yt_privacy", "public")).lower()
             extra = f" ({priv})"
+        else:
+            ig_mode = str(cfg.get("accounts", {}).get(acc, {}).get("ig_reel_mode", "regular")).lower()
+            if ig_mode == "trial_auto":
+                extra = " (🧪 Trial Авто)"
+            elif ig_mode == "trial_manual":
+                extra = " (🧪 Trial Ручной)"
         text += f"• {badge} <code>{html.escape(acc)}</code>{extra}: {key_st}{pause_st} · {a['posts_per_day']}/д\n"
-        if plat == "vk" and len(acc) <= 45:
+        if plat == "vk" and _cb_fits(f"set_vk_tok_{acc}"):
             buttons.append([InlineKeyboardButton(text=f"🔑 Ввести/обновить токен VK ({acc})", callback_data=f"set_vk_tok_{acc}")])
+        elif plat == "instagram" and _cb_fits(f"ig_mode_{acc}"):
+            buttons.append([InlineKeyboardButton(text=f"🧪 Пробный режим IG ({acc})", callback_data=f"ig_mode_{acc}")])
 
     if len(accounts) > 18:
         text += f"\n<i>… показаны первые 18 из {len(accounts)} профилей.</i>\n"
@@ -383,6 +404,7 @@ def get_daily_summary_text(cfg: Optional[Dict[str, Any]] = None) -> str:
         f"<b>По аккаунтам:</b>\n"
     )
 
+    shown_accs = 0
     for a in accounts[:25]:
         acc = a["name"]
         badge = a.get("badge") or ""
@@ -390,12 +412,16 @@ def get_daily_summary_text(cfg: Optional[Dict[str, Any]] = None) -> str:
         target = a["posts_per_day"]
         scheduled = get_daily_scheduled_count(account_name=acc, target_date=today_msk)
         status_icon = "🏆" if posted >= target else ("⏳" if scheduled > 0 else "💤")
-        text += (
+        entry = (
             f"• {badge} <code>{html.escape(acc)}</code>: {status_icon} <b>{posted} из {target}</b> выложено "
             f"(в очереди на сегодня: {scheduled})\n"
         )
-    if len(accounts) > 25:
-        text += f"\n<i>… показаны первые 25 из {len(accounts)} аккаунтов.</i>\n"
+        if len(text) + len(entry) > 3500:
+            break
+        text += entry
+        shown_accs += 1
+    if len(accounts) > shown_accs:
+        text += f"\n<i>… показаны первые {shown_accs} из {len(accounts)} аккаунтов.</i>\n"
 
     # Disk usage breakdown
     vb = get_volume_breakdown()
@@ -404,8 +430,6 @@ def get_daily_summary_text(cfg: Optional[Dict[str, Any]] = None) -> str:
 
     autopilot = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
     text += f"⚡ Режим: <b>{'АВТОПИЛОТ (автопостинг)' if autopilot else 'РУЧНАЯ ПРОВЕРКА'}</b>\n"
-    if len(text) > 3950:
-        text = text[:3900] + "\n…"
     return text
 
 
@@ -445,10 +469,12 @@ def get_channels_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
     buttons = [
         [InlineKeyboardButton(text="➕ Добавить канал", callback_data="add_channel_prompt")],
     ]
-    for ch in channels:
-        buttons.append([
-            InlineKeyboardButton(text=f"🗑️ Удалить @{ch}", callback_data=f"delch_{ch}"),
-        ])
+    for ch in channels[:25]:
+        del_cb = f"delch_{ch}"
+        if _cb_fits(del_cb):
+            buttons.append([
+                InlineKeyboardButton(text=f"🗑️ Удалить @{ch[:32]}", callback_data=del_cb),
+            ])
     toggle_text = "⏸️ Отключить автосбор" if collect_enabled else "▶️ Включить автосбор"
     buttons.append([
         InlineKeyboardButton(text=toggle_text, callback_data="toggle_channel_collect"),
@@ -527,6 +553,7 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
     msg += f"👥 <b>Подключённые площадки и аккаунты ({len(accounts)}):</b>\n"
 
     plats_present = set()
+    shown_status_accs = 0
     for a in accounts[:25]:
         state_icon = "⏸️ Пауза" if a["is_paused"] else "✅ Активен"
         plat = a.get("platform") or get_account_platform(a["name"], cfg)
@@ -536,9 +563,13 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         cap_val = a["default_caption"]
         cap_hint = f" | Подпись: «{cap_val[:22]}...»" if cap_val else ""
         posted_acc = get_daily_posted_count(account_name=a["name"])
-        msg += f"- {badge} <code>{html.escape(a['name'])}</code>: {state_icon}{ready_mark} (сегодня <b>{posted_acc}/{a['posts_per_day']}</b>){html.escape(cap_hint)}\n"
-    if len(accounts) > 25:
-        msg += f"<i>... и ещё {len(accounts) - 25} профилей</i>\n"
+        acc_line = f"- {badge} <code>{html.escape(a['name'])}</code>: {state_icon}{ready_mark} (сегодня <b>{posted_acc}/{a['posts_per_day']}</b>){html.escape(cap_hint)}\n"
+        if len(msg) + len(acc_line) > 3650:
+            break
+        msg += acc_line
+        shown_status_accs += 1
+    if len(accounts) > shown_status_accs:
+        msg += f"<i>... и ещё {len(accounts) - shown_status_accs} профилей</i>\n"
     if "vk" not in plats_present or "youtube" not in plats_present:
         msg += "\n💡 <i>VK Видео и YouTube Shorts можно добавить в «🌐 Площадки» (/platforms) или на сайте во вкладке «🌐 Площадки и API».</i>\n"
 
@@ -737,8 +768,13 @@ async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
         total_count = len(rows)
         text = f"📋 <b>Очередь к публикации ({total_count} шт.):</b>\n\n"
 
+        queue_truncated = False
         for day_title, vids in groups.items():
-            text += f"<b>{day_title}</b> ({len(vids)} шт.):\n"
+            day_hdr = f"<b>{day_title}</b> ({len(vids)} шт.):\n"
+            if len(text) + len(day_hdr) > 3700:
+                queue_truncated = True
+                break
+            text += day_hdr
             for v in vids:
                 vid_id = v["id"]
                 acc = v.get("account_name", "acc1")
@@ -746,11 +782,17 @@ async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
                 t_str = v.get("_time_str", "")
                 cap = (v.get("caption") or "—")[:35].strip()
                 dur = f"({v.get('duration', 0):.0f}с)" if v.get("duration") else ""
-                text += f"• <b>#{vid_id}</b> [{badge} <code>{html.escape(str(acc))}</code>] ⏰ <b>{t_str}</b> (МСК) {dur}\n  <i>«{html.escape(cap)}»</i>\n"
+                entry = f"• <b>#{vid_id}</b> [{badge} <code>{html.escape(str(acc))}</code>] ⏰ <b>{t_str}</b> (МСК) {dur}\n  <i>«{html.escape(cap)}»</i>\n"
+                if len(text) + len(entry) > 3750:
+                    queue_truncated = True
+                    break
+                text += entry
+            if queue_truncated:
+                break
             text += "\n"
 
-        if len(text) > 3800:
-            text = text[:3700] + "\n\n<i>... часть очереди скрыта (используйте /queue)</i>"
+        if queue_truncated:
+            text += "\n<i>... часть очереди скрыта (лимит сообщения)</i>"
 
         buttons = []
         # Instant publish for the earliest video
@@ -805,12 +847,13 @@ async def show_posts_menu(target: types.Message | types.CallbackQuery):
         ppd = a["posts_per_day"]
         badge = a.get("badge") or ""
         text += f"• {badge} <code>{html.escape(acc)}</code>: <b>{ppd}</b> постов/день\n"
-        buttons.append([
-            InlineKeyboardButton(text=f"{acc}: -1", callback_data=f"ppd_{acc}_{max(1, ppd - 1)}"),
-            InlineKeyboardButton(text=f"{ppd}/день", callback_data="noop"),
-            InlineKeyboardButton(text="+1", callback_data=f"ppd_{acc}_{ppd + 1}"),
-            InlineKeyboardButton(text="+5", callback_data=f"ppd_{acc}_{ppd + 5}"),
-        ])
+        if _cb_fits(f"ppd_{acc}_{ppd + 5}") and _cb_fits(f"ppd_{acc}_{max(1, ppd - 1)}"):
+            buttons.append([
+                InlineKeyboardButton(text=f"{acc[:20]}: -1", callback_data=f"ppd_{acc}_{max(1, ppd - 1)}"),
+                InlineKeyboardButton(text=f"{ppd}/день", callback_data="noop"),
+                InlineKeyboardButton(text="+1", callback_data=f"ppd_{acc}_{ppd + 1}"),
+                InlineKeyboardButton(text="+5", callback_data=f"ppd_{acc}_{ppd + 5}"),
+            ])
     if len(accounts) > 20:
         text += f"\n<i>Показаны первые 20 из {len(accounts)} профилей (остальные через /set_posts).</i>"
 
@@ -830,20 +873,24 @@ async def show_base_caption_menu(target: types.Message | types.CallbackQuery):
         "Это описание автоматически подставляется в каждый новый ролик профиля при рендеринге:\n\n"
     )
     buttons = []
+    shown_cap = 0
     for a in accounts[:25]:
         acc = a["name"]
         badge = a.get("badge") or ""
         raw_cap = a["default_caption"] or "Не задано (используется общий шаблон)"
         cap = (raw_cap[:60] + "…") if len(raw_cap) > 60 else raw_cap
-        text += f"• {badge} <b>{html.escape(acc)}</b>:\n  <i>{html.escape(cap)}</i>\n\n"
-        buttons.append([
-            InlineKeyboardButton(text=f"✏️ Изменить {acc}", callback_data=f"set_base_cap_{acc}"),
-            InlineKeyboardButton(text=f"🗑️ Очистить {acc}", callback_data=f"clear_base_cap_{acc}"),
-        ])
-    if len(accounts) > 25:
-        text += f"\n<i>… показаны первые 25 из {len(accounts)} профилей (остальные через /set_default_caption).</i>"
-    if len(text) > 3800:
-        text = text[:3750] + "\n…"
+        entry = f"• {badge} <b>{html.escape(acc)}</b>:\n  <i>{html.escape(cap)}</i>\n\n"
+        if len(text) + len(entry) > 3750:
+            break
+        text += entry
+        shown_cap += 1
+        if _cb_fits(f"clear_base_cap_{acc}") and _cb_fits(f"set_base_cap_{acc}"):
+            buttons.append([
+                InlineKeyboardButton(text=f"✏️ Изменить {acc[:20]}", callback_data=f"set_base_cap_{acc}"),
+                InlineKeyboardButton(text=f"🗑️ Очистить {acc[:20]}", callback_data=f"clear_base_cap_{acc}"),
+            ])
+    if len(accounts) > shown_cap:
+        text += f"\n<i>… показаны первые {shown_cap} из {len(accounts)} профилей (остальные через /set_default_caption).</i>"
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
     if isinstance(target, types.CallbackQuery):
@@ -857,25 +904,33 @@ async def show_pause_menu(target: types.Message | types.CallbackQuery):
     accounts = sync_and_get_accounts(cfg)
     text = f"⏸️ <b>Управление публикацией аккаунтов (всего: {len(accounts)}):</b>\n\n"
     buttons = []
+    shown_pause = 0
     for a in accounts[:25]:
         acc = a["name"]
         badge = a.get("badge") or get_platform_badge(get_account_platform(acc, cfg))
         is_paused = a["is_paused"]
-        reason = a.get("pause_reason", "").strip()
+        raw_reason = a.get("pause_reason", "").strip()
+        reason = (raw_reason[:75] + "…") if len(raw_reason) > 75 else raw_reason
         if is_paused:
             status = f"⏸️ На паузе (<i>{html.escape(reason)}</i>)" if reason else "⏸️ На паузе"
         else:
             status = "✅ Активен"
 
-        action_btn = (
-            InlineKeyboardButton(text=f"▶️ Возобновить {acc}", callback_data=f"resume_acc_{acc}")
-            if is_paused
-            else InlineKeyboardButton(text=f"⏸️ Поставить на паузу {acc}", callback_data=f"pause_acc_{acc}")
-        )
-        text += f"• {badge} <code>{html.escape(acc)}</code>: {status}\n"
-        buttons.append([action_btn])
-    if len(accounts) > 25:
-        text += f"\n<i>… показаны первые 25 из {len(accounts)} аккаунтов. Для остальных используйте /pause &lt;имя&gt; или /resume &lt;имя&gt;.</i>\n"
+        entry = f"• {badge} <code>{html.escape(acc)}</code>: {status}\n"
+        if len(text) + len(entry) > 3750:
+            break
+        text += entry
+        shown_pause += 1
+        cb_p = f"resume_acc_{acc}" if is_paused else f"pause_acc_{acc}"
+        if _cb_fits(cb_p):
+            action_btn = (
+                InlineKeyboardButton(text=f"▶️ Возобновить {acc[:24]}", callback_data=cb_p)
+                if is_paused
+                else InlineKeyboardButton(text=f"⏸️ Поставить на паузу {acc[:24]}", callback_data=cb_p)
+            )
+            buttons.append([action_btn])
+    if len(accounts) > shown_pause:
+        text += f"\n<i>… показаны первые {shown_pause} из {len(accounts)} аккаунтов. Для остальных используйте /pause &lt;имя&gt; или /resume &lt;имя&gt;.</i>\n"
 
     buttons.append([InlineKeyboardButton(text="⚙️ Назад в управление", callback_data="open_settings")])
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -1209,12 +1264,17 @@ async def cb_approve_all_pending(callback: types.CallbackQuery):
 
         msg = f"✅ <b>Все ролики ({len(approved_items)} шт.) одобрены и поставлены в очередь!</b>\n\n"
         msg += "📅 <b>Полный график выхода (МСК):</b>\n"
+        app_truncated = False
         for vid_id, acc, human_t in approved_items:
             badge = get_platform_badge(get_account_platform(acc, cfg))
-            msg += f"• <b>#{vid_id}</b> [{badge} <code>{html.escape(str(acc))}</code>] ⏰ <b>{human_t}</b>\n"
+            line = f"• <b>#{vid_id}</b> [{badge} <code>{html.escape(str(acc))}</code>] ⏰ <b>{human_t}</b>\n"
+            if len(msg) + len(line) > 3750:
+                app_truncated = True
+                break
+            msg += line
 
-        if len(msg) > 3800:
-            msg = msg[:3700] + "\n\n<i>... и остальные ролики (см. раздел «📋 Очередь»)</i>"
+        if app_truncated:
+            msg += "\n<i>... и остальные ролики (см. раздел «📋 Очередь»)</i>"
         msg += "\n💡 <i>Ролики распределены по дням с учётом суточных лимитов площадок.</i>"
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -1582,6 +1642,7 @@ async def cb_set_base_cap_prompt(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
     acc = callback.data.removeprefix("set_base_cap_")
+    _clear_waiting_inputs(callback.from_user.id)
     user_waiting_base_caption[callback.from_user.id] = acc
     cancel_kb = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_base_cap")]]
@@ -1984,6 +2045,37 @@ async def cb_cancel_vk_input(callback: types.CallbackQuery):
     await callback.answer("Отменено")
     text, kb = get_platforms_view()
     await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("ig_mode_"))
+async def cb_toggle_ig_trial_mode(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        acc = callback.data.split("ig_mode_", 1)[1]
+        cfg = load_config()
+        acc_cfg = cfg.get("accounts", {}).get(acc)
+        if not acc_cfg:
+            await callback.answer("Профиль не найден")
+            return
+        cur = str(acc_cfg.get("ig_reel_mode", "regular")).lower()
+        nxt = "trial_auto" if cur == "regular" else ("trial_manual" if cur == "trial_auto" else "regular")
+        acc_cfg["ig_reel_mode"] = nxt
+        save_config(cfg)
+        labels = {
+            "regular": "Обычный Reel",
+            "trial_auto": "🧪 Пробный (автовыход SS_PERFORMANCE)",
+            "trial_manual": "🧪 Пробный (ручной MANUAL)",
+        }
+        await callback.answer(f"{acc}: {labels[nxt]}")
+        text, kb = get_platforms_view(cfg)
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error toggling ig_reel_mode: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
 
 
 @dp.message(Command("add_channel"))
@@ -2728,6 +2820,7 @@ async def cb_edit_caption(callback: types.CallbackQuery):
 
     try:
         vid_id = int(callback.data.split("_")[2])
+        _clear_waiting_inputs(callback.from_user.id)
         user_waiting_caption[callback.from_user.id] = vid_id
         cancel_kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -2792,8 +2885,7 @@ async def cb_add_channel_prompt(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
     uid = callback.from_user.id
-    user_waiting_caption.pop(uid, None)
-    user_waiting_base_caption.pop(uid, None)
+    _clear_waiting_inputs(uid)
     user_waiting_channel[uid] = True
 
     from modules.collector import is_telethon_configured

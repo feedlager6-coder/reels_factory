@@ -282,8 +282,11 @@ class BasicAuthMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
 
-        # Allow open access strictly to healthcheck, crawler robots.txt, and public media for Meta crawler (GET and HEAD)
-        if path in ("/health", "/ping", "/robots.txt", "/favicon.ico") or path.startswith("/public_media/"):
+        # Allow open access strictly to healthcheck, crawler robots.txt, public media, and single-use OAuth state callback
+        if (
+            path in ("/health", "/ping", "/robots.txt", "/favicon.ico", "/api/youtube/oauth/callback")
+            or path.startswith("/public_media/")
+        ):
             return await call_next(request)
 
         # Allow generic HEAD requests without auth (used by load balancers)
@@ -1816,7 +1819,7 @@ def _sanitize_env_prefix(acc_name: str) -> str:
 @app.post("/api/youtube/oauth/start")
 def api_youtube_oauth_start(data: Dict[str, Any], request: Request):
     """Generates a Google OAuth2 authorization URL directly usable from Studio Web UI."""
-    from urllib.parse import urlencode
+    from urllib.parse import urlencode, urlparse
     acc = str(data.get("account") or "yt1").strip()
     client_id = str(data.get("client_id") or "").strip()
     client_secret = str(data.get("client_secret") or "").strip()
@@ -1824,7 +1827,14 @@ def api_youtube_oauth_start(data: Dict[str, Any], request: Request):
         return {"status": "error", "message": "Сначала введите OAuth2 Client ID и Client Secret."}
 
     base_url = str(data.get("origin") or "").strip().rstrip("/")
-    if not base_url:
+    parsed_origin = urlparse(base_url) if base_url else None
+    req_host = (urlparse(str(request.base_url)).netloc or "").lower()
+    if (
+        not base_url
+        or not parsed_origin
+        or parsed_origin.scheme not in ("http", "https")
+        or (req_host and parsed_origin.netloc.lower() != req_host)
+    ):
         base_url = str(request.base_url).rstrip("/")
     redirect_uri = f"{base_url}/api/youtube/oauth/callback"
 
@@ -1878,7 +1888,7 @@ def api_youtube_oauth_callback(
             status_code=400,
         )
     st_data = _YT_OAUTH_STATES.pop(state or "", None)
-    if not code or not st_data:
+    if not code or not st_data or (time.time() - st_data.get("ts", 0) > 900):
         return HTMLResponse(
             "<h2>❌ Сессия OAuth устарела или неверна.</h2>"
             "<p>Откройте вкладку «Площадки и API» и запустите вход через Google заново.</p>"
@@ -1901,9 +1911,10 @@ def api_youtube_oauth_callback(
         tok_data = resp.json()
         refresh_token = tok_data.get("refresh_token")
         if not resp.ok or not refresh_token:
+            safe_err = tok_data.get("error_description") or tok_data.get("error") or f"HTTP {resp.status_code} (refresh_token missing)"
             return HTMLResponse(
-                f"<h2>❌ Не удалось получить Refresh Token</h2><pre>{_html.escape(str(tok_data))}</pre>"
-                f"<p>Убедитесь, что в OAuth Consent Screen ваш аккаунт добавлен в Test users.</p>"
+                f"<h2>❌ Не удалось получить Refresh Token</h2><p><code>{_html.escape(str(safe_err))}</code></p>"
+                f"<p>Убедитесь, что в OAuth Consent Screen ваш аккаунт добавлен в Test users и выбран доступ offline.</p>"
                 f"<p><a href='/?tab=config'>Вернуться в Studio</a></p>",
                 status_code=400,
             )
@@ -1940,7 +1951,11 @@ def api_youtube_oauth_exchange(data: Dict[str, Any]):
     raw_code = str(data.get("code") or "").strip()
     if "code=" in raw_code:
         parsed = urlparse(raw_code)
-        raw_code = (parse_qs(parsed.query).get("code") or [""])[0].strip()
+        extracted = (parse_qs(parsed.query).get("code") or [""])[0].strip()
+        if not extracted:
+            m_code = re.search(r"(?:^|[?&])code=([^&\s]+)", raw_code)
+            extracted = m_code.group(1).strip() if m_code else ""
+        raw_code = extracted
     if not (client_id and client_secret and raw_code):
         return {"status": "error", "message": "Укажите Client ID, Client Secret и код авторизации (code)."}
 
@@ -1959,14 +1974,15 @@ def api_youtube_oauth_exchange(data: Dict[str, Any]):
         tok_data = resp.json()
         rtok = tok_data.get("refresh_token")
         if not resp.ok or not rtok:
-            return {"status": "error", "message": f"Ошибка Google OAuth: {tok_data.get('error_description') or tok_data}"}
+            safe_err = tok_data.get("error_description") or tok_data.get("error") or f"HTTP {resp.status_code}"
+            return {"status": "error", "message": f"Ошибка Google OAuth: {safe_err}"}
         san = _sanitize_env_prefix(acc)
         _persist_env_updates({
             f"YT_{san}_CLIENT_ID": client_id,
             f"YT_{san}_CLIENT_SECRET": client_secret,
             f"YT_{san}_REFRESH_TOKEN": str(rtok),
         })
-        return {"status": "ok", "refresh_token": str(rtok), "message": f"Refresh Token получен и сохранён для {acc}!"}
+        return {"status": "ok", "message": f"Refresh Token получен и сохранён для {acc}!"}
     except Exception as e:
         return {"status": "error", "message": f"Ошибка обмена code: {e}"}
 
@@ -4068,6 +4084,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <span class="slider"></span>
             </label>
           </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label">Отзеркалить кружок по горизонтали (hflip)</div>
+              <div class="form-desc">Осторожно: надписи внутри кружка станут зеркальными (баннер остаётся читаемым)</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="mirror_circle" onchange="updateParam('mirror_circle', this.checked);">
+              <span class="slider"></span>
+            </label>
+          </div>
         </div>
 
       </div>
@@ -4510,6 +4537,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     // --- Tab Switching (Synchronized between Desktop Header & Mobile Bottom Bar) ---
     function switchMainTab(tabId, clickedEl) {
+      if (!["studio", "config", "farm"].includes(tabId)) {
+        tabId = "studio";
+      }
       activeTab = tabId;
 
       // Sync Desktop tabs
@@ -4981,6 +5011,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("circle_shadow").checked = p.circle_shadow ?? true;
       document.getElementById("trim_start_silence").checked = p.trim_start_silence ?? false;
       document.getElementById("uniquify_enabled").checked = p.uniquify_enabled ?? true;
+      const mirrorEl = document.getElementById("mirror_circle");
+      if (mirrorEl) mirrorEl.checked = p.mirror_circle ?? false;
 
       const shape = p.shape || "circle";
       document.querySelectorAll("#shapeSelector .seg-item").forEach(b => {
@@ -5097,6 +5129,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const borderPx = p.circle_border_px ?? 3;
       circleEl.style.borderRadius = shape === "circle" ? "50%" : `${radius}px`;
       circleEl.style.border = borderPx > 0 ? `${borderPx}px solid rgba(255, 255, 255, 0.85)` : "none";
+      const circleImg = document.getElementById("prevCircleImg");
+      if (circleImg) {
+        circleImg.style.transform = p.mirror_circle ? "scaleX(-1)" : "";
+      }
 
       // Shadow
       const shadowEl = document.getElementById("prevShadow");
@@ -6085,6 +6121,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const uidKey = 'IG_' + sanAcc + '_USER_ID';
         const currentToken = envVars[tokenKey] || envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || '';
         const currentUid = acc.instagram_account_id || acc.ig_user_id || envVars[uidKey] || envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || '';
+        const igMode = (acc.ig_reel_mode || "regular").toLowerCase();
         card.innerHTML = `
           <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
             <div style="display: flex; align-items: center; gap: 8px;">
@@ -6094,10 +6131,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button class="btn-secondary js-del-acc" style="color: var(--danger); font-size: 11px; padding: 4px 8px;">✕ Удалить профиль</button>
           </div>
 
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
             <div class="input-group">
               <div class="input-label">Instagram User ID (числовой)</div>
               <input type="text" id="ig_userid_${safeAccHtml}" class="text-input js-uid-input" data-env-key="${escapeHtml(uidKey)}" placeholder="Заполнится автоматически при проверке">
+            </div>
+            <div class="input-group">
+              <div class="input-label">Режим Reels (Пробный / Обычный)</div>
+              <select class="text-input js-ig-mode-select">
+                <option value="regular" ${igMode === "regular" ? "selected" : ""}>Обычный Reel (сразу всем)</option>
+                <option value="trial_auto" ${igMode === "trial_auto" ? "selected" : ""}>🧪 Пробный → Автовыход (SS_PERFORMANCE)</option>
+                <option value="trial_manual" ${igMode === "trial_manual" ? "selected" : ""}>🧪 Пробный (MANUAL — только новым)</option>
+              </select>
             </div>
             <div class="input-group">
               <div class="input-label">Постов в день (суточная норма)</div>
@@ -6125,6 +6170,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div id="ig_verify_status_${safeAccHtml}" style="font-size: 12px;"></div>
           </div>
         `;
+        const igModeEl = card.querySelector(".js-ig-mode-select");
+        if (igModeEl) {
+          igModeEl.onchange = () => {
+            config.accounts[accKey].ig_reel_mode = igModeEl.value;
+            saveConfigSilently();
+          };
+        }
         const uidEl = card.querySelector(".js-uid-input");
         uidEl.value = currentUid;
         uidEl.onchange = () => {

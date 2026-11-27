@@ -235,9 +235,10 @@ def publish_reel(
     video_public_url: str,
     caption: str,
     cover_public_url: Optional[str] = None,
+    trial_params: Optional[Dict[str, str]] = None,
 ) -> str:
     """
-    Official 3-step Reels publishing.
+    Official 3-step Reels publishing (including optional Trial Reels via trial_params).
     Supports both Instagram Login tokens (graph.instagram.com)
     and Meta Unified Login / System User tokens (graph.facebook.com).
     Optionally accepts cover_public_url for custom Reel cover thumbnail.
@@ -245,13 +246,21 @@ def publish_reel(
     base_url = get_graph_base_url(access_token)
 
     # Step 1: Create media container
-    payload = {
+    payload: Dict[str, Any] = {
         "media_type": "REELS",
         "video_url": video_public_url,
         "caption": caption,
-        "share_to_feed": "true",
         "access_token": access_token,
     }
+    if trial_params:
+        payload["share_to_feed"] = False
+        payload["trial_params"] = trial_params
+        logger.info(
+            f"   🧪 [publish_reel] Trial Reel mode enabled (strategy={trial_params.get('graduation_strategy')})"
+        )
+    else:
+        payload["share_to_feed"] = "true"
+
     if cover_public_url:
         payload["cover_url"] = cover_public_url
         logger.info(f"   📦 [publish_reel] Creating Reel container with cover_url: {cover_public_url}")
@@ -259,11 +268,20 @@ def publish_reel(
         logger.info(f"   📦 [publish_reel] Creating Reel container without custom cover")
 
     try:
-        r1 = requests.post(
-            f"{base_url}/{ig_user_id}/media",
-            data=payload,
-            timeout=30,
-        )
+        if trial_params:
+            json_body = {k: v for k, v in payload.items() if k != "access_token"}
+            r1 = requests.post(
+                f"{base_url}/{ig_user_id}/media",
+                params={"access_token": access_token},
+                json=json_body,
+                timeout=30,
+            )
+        else:
+            r1 = requests.post(
+                f"{base_url}/{ig_user_id}/media",
+                data=payload,
+                timeout=30,
+            )
     except requests.exceptions.RequestException as e:
         raise InstagramTransientError(f"Network error creating container: {e}")
 
@@ -1335,10 +1353,22 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
                 temp_cover_files.append(norm_cover)
 
     logger.info(f"📤 [Publisher] Starting publish flow for video ID {vid_id} -> {account_name}...")
+    ig_reel_mode = str(acc_dict.get("ig_reel_mode", "regular")).strip().lower()
+    trial_params: Optional[Dict[str, str]] = None
+    if ig_reel_mode == "trial_auto":
+        trial_params = {"graduation_strategy": "SS_PERFORMANCE"}
+    elif ig_reel_mode == "trial_manual":
+        trial_params = {"graduation_strategy": "MANUAL"}
+
     cover_rejected_fallback = False
+    trial_rejected_fallback = False
     cover_aspect_used = "9:16"
     last_cover_err = ""
     cover_hits_total = 0
+
+    def _is_trial_rejection(err_str: str) -> bool:
+        el = err_str.lower()
+        return any(m in el for m in ("trial", "graduation", "2207075"))
 
     def _is_cover_rejection(err_str: str) -> bool:
         err_lower = err_str.lower()
@@ -1370,88 +1400,111 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
         # Context manager guarantees cleanup in finally block without blocking event loop on R2 transfers
         async with async_temp_public_video_url(rendered_path) as public_url:
             logger.info(f"   Public Video URL: {public_url}")
-            media_id: Optional[str] = None
-            if meta_cover_path and meta_cover_path.exists():
-                logger.info(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name} ({meta_cover_path})")
-                should_try_4_5 = False
-                async with async_temp_public_cover_url(meta_cover_path) as public_cover_url:
-                    logger.info(f"   Public Cover URL: {public_cover_url}")
-                    try:
-                        media_id = await asyncio.to_thread(
+
+            async def _run_ig_upload_cascade(active_trial: Optional[Dict[str, str]]) -> str:
+                nonlocal cover_rejected_fallback, cover_aspect_used, last_cover_err, cover_hits_total
+                m_id: Optional[str] = None
+                kw_trial = {"trial_params": active_trial} if active_trial else {}
+                if meta_cover_path and meta_cover_path.exists():
+                    logger.info(f"   🖼️ [Publisher] Using custom Reel cover: {effective_cover.name} ({meta_cover_path})")
+                    should_try_4_5 = False
+                    async with async_temp_public_cover_url(meta_cover_path) as public_cover_url:
+                        logger.info(f"   Public Cover URL: {public_cover_url}")
+                        try:
+                            m_id = await asyncio.to_thread(
+                                publish_reel,
+                                ig_user_id=ig_user_id,
+                                access_token=access_token,
+                                video_public_url=public_url,
+                                caption=caption,
+                                cover_public_url=public_cover_url,
+                                **kw_trial,
+                            )
+                        except InstagramPublishError as cov_err:
+                            err_str = str(cov_err)
+                            if not _is_cover_rejection(err_str):
+                                raise
+                            last_cover_err = err_str
+                            hits_1 = _count_hits_for_url(public_cover_url)
+                            cover_hits_total += hits_1
+                            logger.warning(
+                                f"⚠️ [Publisher] Meta rejected 9:16 cover (public_media hits={hits_1}): {err_str}"
+                            )
+                            should_try_4_5 = (
+                                is_r2_configured()
+                                or hits_1 > 0
+                                or ("2207009" in err_str)
+                                or ("36003" in err_str)
+                                or ("aspect ratio" in err_str.lower())
+                            )
+
+                    if m_id is None and should_try_4_5 and effective_cover and effective_cover.exists():
+                        cover_4_5 = await asyncio.to_thread(prepare_meta_compliant_cover, effective_cover, (1080, 1350))
+                        if cover_4_5 and cover_4_5.exists():
+                            if cover_4_5 != effective_cover:
+                                temp_cover_files.append(cover_4_5)
+                            logger.info(f"   🔄 [Publisher] Retrying cover with 4:5 (1080x1350) crop for Meta validator: {cover_4_5}")
+                            async with async_temp_public_cover_url(cover_4_5) as public_cover_45_url:
+                                try:
+                                    m_id = await asyncio.to_thread(
+                                        publish_reel,
+                                        ig_user_id=ig_user_id,
+                                        access_token=access_token,
+                                        video_public_url=public_url,
+                                        caption=caption,
+                                        cover_public_url=public_cover_45_url,
+                                        **kw_trial,
+                                    )
+                                    cover_aspect_used = "4:5"
+                                except InstagramPublishError as cov_err_45:
+                                    err_str_45 = str(cov_err_45)
+                                    if not _is_cover_rejection(err_str_45):
+                                        raise
+                                    last_cover_err = err_str_45
+                                    cover_hits_total += _count_hits_for_url(public_cover_45_url)
+                                    logger.warning(f"⚠️ [Publisher] Meta rejected 4:5 cover too: {err_str_45}")
+
+                    if m_id is None:
+                        logger.warning(
+                            f"⚠️ [Publisher] Cover upload rejected by Meta ({last_cover_err}). "
+                            f"Retrying publication WITHOUT cover thumbnail..."
+                        )
+                        cover_rejected_fallback = True
+                        m_id = await asyncio.to_thread(
                             publish_reel,
                             ig_user_id=ig_user_id,
                             access_token=access_token,
                             video_public_url=public_url,
                             caption=caption,
-                            cover_public_url=public_cover_url,
+                            cover_public_url=None,
+                            **kw_trial,
                         )
-                    except InstagramPublishError as cov_err:
-                        err_str = str(cov_err)
-                        if not _is_cover_rejection(err_str):
-                            raise
-                        last_cover_err = err_str
-                        hits_1 = _count_hits_for_url(public_cover_url)
-                        cover_hits_total += hits_1
-                        logger.warning(
-                            f"⚠️ [Publisher] Meta rejected 9:16 cover (public_media hits={hits_1}): {err_str}"
-                        )
-                        should_try_4_5 = (
-                            is_r2_configured()
-                            or hits_1 > 0
-                            or ("2207009" in err_str)
-                            or ("36003" in err_str)
-                            or ("aspect ratio" in err_str.lower())
-                        )
-
-                if media_id is None and should_try_4_5 and effective_cover and effective_cover.exists():
-                    cover_4_5 = await asyncio.to_thread(prepare_meta_compliant_cover, effective_cover, (1080, 1350))
-                    if cover_4_5 and cover_4_5.exists():
-                        if cover_4_5 != effective_cover:
-                            temp_cover_files.append(cover_4_5)
-                        logger.info(f"   🔄 [Publisher] Retrying cover with 4:5 (1080x1350) crop for Meta validator: {cover_4_5}")
-                        async with async_temp_public_cover_url(cover_4_5) as public_cover_45_url:
-                            try:
-                                media_id = await asyncio.to_thread(
-                                    publish_reel,
-                                    ig_user_id=ig_user_id,
-                                    access_token=access_token,
-                                    video_public_url=public_url,
-                                    caption=caption,
-                                    cover_public_url=public_cover_45_url,
-                                )
-                                cover_aspect_used = "4:5"
-                            except InstagramPublishError as cov_err_45:
-                                err_str_45 = str(cov_err_45)
-                                if not _is_cover_rejection(err_str_45):
-                                    raise
-                                last_cover_err = err_str_45
-                                cover_hits_total += _count_hits_for_url(public_cover_45_url)
-                                logger.warning(f"⚠️ [Publisher] Meta rejected 4:5 cover too: {err_str_45}")
-
-                if media_id is None:
-                    logger.warning(
-                        f"⚠️ [Publisher] Cover upload rejected by Meta ({last_cover_err}). "
-                        f"Retrying publication WITHOUT cover thumbnail..."
-                    )
-                    cover_rejected_fallback = True
-                    media_id = await asyncio.to_thread(
+                else:
+                    logger.info(f"   ℹ️ [Publisher] No custom cover image found for Reel #{vid_id} (account: {account_name}). Publishing with first video frame.")
+                    m_id = await asyncio.to_thread(
                         publish_reel,
                         ig_user_id=ig_user_id,
                         access_token=access_token,
                         video_public_url=public_url,
                         caption=caption,
                         cover_public_url=None,
+                        **kw_trial,
                     )
-            else:
-                logger.info(f"   ℹ️ [Publisher] No custom cover image found for Reel #{vid_id} (account: {account_name}). Publishing with first video frame.")
-                media_id = await asyncio.to_thread(
-                    publish_reel,
-                    ig_user_id=ig_user_id,
-                    access_token=access_token,
-                    video_public_url=public_url,
-                    caption=caption,
-                    cover_public_url=None,
-                )
+                return m_id
+
+            try:
+                media_id = await _run_ig_upload_cascade(trial_params)
+            except InstagramPublishError as tr_err:
+                if trial_params and _is_trial_rejection(str(tr_err)):
+                    logger.warning(
+                        f"⚠️ [Publisher] Meta rejected Trial Reel for '{account_name}' ({tr_err}). Falling back to regular Reel..."
+                    )
+                    trial_rejected_fallback = True
+                    trial_params = None
+                    cover_rejected_fallback = False
+                    media_id = await _run_ig_upload_cascade(None)
+                else:
+                    raise
 
         now_str = datetime.datetime.now(timezone.utc).isoformat()
         update_video(vid_id, status="POSTED", ig_media_id=media_id, db_path=db_path)
@@ -1484,10 +1537,17 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
             else:
                 cover_info = ""
 
+            trial_info = ""
+            if trial_params:
+                strat_ru = "автовыход по охватам" if trial_params.get("graduation_strategy") == "SS_PERFORMANCE" else "ручной"
+                trial_info = f"\n🧪 Режим: <b>Пробный (Trial — {strat_ru})</b>"
+            elif trial_rejected_fallback:
+                trial_info = "\nℹ️ <i>Пробный режим недоступен на аккаунте — выложен как обычный Reel.</i>"
+
             alert_text = (
                 f"🎬 <b>Новый Reel #{vid_id} опубликован!</b>\n"
                 f"Профиль: <code>{html.escape(account_name)}</code>\n"
-                f"IG Media ID: <code>{html.escape(str(media_id))}</code>{cover_info}\n\n"
+                f"IG Media ID: <code>{html.escape(str(media_id))}</code>{trial_info}{cover_info}\n\n"
                 f"📊 <b>Выложено сегодня:</b> {posted_today} из {target_ppd} роликов."
             )
             if posted_today >= target_ppd:

@@ -75,7 +75,6 @@ def is_account_configured(account_name: str, cfg: Dict[str, Any]) -> bool:
         vk_token = (
             os.getenv(f"VK_{account_name.upper()}_ACCESS_TOKEN")
             or os.getenv(f"VK_{sanitized}_ACCESS_TOKEN")
-            or (acc_state.get("access_token") if acc_state else "")
             or str(acc_dict.get("vk_access_token", "")).strip()
             or str(creds.get("vk_access_token", "")).strip()
             or (os.getenv("VK_ACCESS_TOKEN", "").strip() if len(vk_accs) <= 1 else "")
@@ -101,7 +100,6 @@ def is_account_configured(account_name: str, cfg: Dict[str, Any]) -> bool:
         refresh_token = (
             os.getenv(f"YT_{account_name.upper()}_REFRESH_TOKEN")
             or os.getenv(f"YT_{sanitized}_REFRESH_TOKEN")
-            or (acc_state.get("access_token") if acc_state else "")
             or str(acc_dict.get("yt_refresh_token", "")).strip()
             or str(creds.get("yt_refresh_token", "")).strip()
             or (os.getenv("YT_REFRESH_TOKEN", "").strip() if len(yt_accs) <= 1 else "")

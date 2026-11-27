@@ -93,44 +93,39 @@ def check_technical_quality(video_path: Path) -> Tuple[bool, str]:
 
 def generate_frame_grid_2x2(video_path: Path, output_image_path: Path) -> Path:
     """Extracts 4 frames (at 20%, 40%, 60%, 80%) and combines them into a 2x2 grid."""
+    import tempfile
     ffmpeg_bin = get_ffmpeg_bin()
     dur = get_duration(video_path)
     timestamps = [dur * 0.20, dur * 0.40, dur * 0.60, dur * 0.80]
 
     output_image_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_frames = []
+    with tempfile.TemporaryDirectory() as tmp_frames_dir:
+        temp_frames = []
+        for i, ts in enumerate(timestamps):
+            tmp_frame = Path(tmp_frames_dir) / f"frame_{i}.jpg"
+            cmd = [
+                ffmpeg_bin, "-y",
+                "-ss", f"{ts:.2f}",
+                "-i", str(video_path),
+                "-vframes", "1",
+                "-q:v", "2",
+                str(tmp_frame),
+            ]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            temp_frames.append(tmp_frame)
 
-    for i, ts in enumerate(timestamps):
-        tmp_frame = output_image_path.parent / f"tmp_frame_{i}.jpg"
-        cmd = [
-            ffmpeg_bin, "-y",
-            "-ss", f"{ts:.2f}",
-            "-i", str(video_path),
-            "-vframes", "1",
-            "-q:v", "2",
-            str(tmp_frame),
-        ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        temp_frames.append(tmp_frame)
+        w_half, h_half = 540, 960
+        imgs_resized = []
+        for f in temp_frames:
+            with Image.open(f) as im:
+                imgs_resized.append(im.resize((w_half, h_half), Image.Resampling.LANCZOS))
 
-    # Combine into 2x2 grid
-    w_half, h_half = 540, 960
-    imgs_resized = []
-    for f in temp_frames:
-        with Image.open(f) as im:
-            imgs_resized.append(im.resize((w_half, h_half), Image.Resampling.LANCZOS))
-
-    grid = Image.new("RGB", (1080, 1920))
-    grid.paste(imgs_resized[0], (0, 0))
-    grid.paste(imgs_resized[1], (w_half, 0))
-    grid.paste(imgs_resized[2], (0, h_half))
-    grid.paste(imgs_resized[3], (w_half, h_half))
-    grid.save(output_image_path, "JPEG", quality=85)
-
-    # Clean up temp frames
-    for f in temp_frames:
-        if f.exists():
-            f.unlink()
+        grid = Image.new("RGB", (1080, 1920))
+        grid.paste(imgs_resized[0], (0, 0))
+        grid.paste(imgs_resized[1], (w_half, 0))
+        grid.paste(imgs_resized[2], (0, h_half))
+        grid.paste(imgs_resized[3], (w_half, h_half))
+        grid.save(output_image_path, "JPEG", quality=85)
 
     return output_image_path
 
@@ -152,30 +147,32 @@ def run_ai_review(
 
     if not enabled or not api_key:
         # Fallback to random default caption
-        captions = cfg.get("default_captions", ["Новое видео! 🔥"])
+        captions = cfg.get("default_captions") or ["Новое видео! 🔥"]
         selected_caption = random.choice(captions)
         return {
             "passed": True,
             "is_ad": False,
             "reason": "AI reviewer disabled or no API key, using default caption",
             "caption": selected_caption,
+            "ai_used": False,
         }
 
     from google import genai
     from google.genai import types
 
     grid_path = video_path.parent / f"qa_grid_{video_path.stem}.jpg"
-    generate_frame_grid_2x2(video_path, grid_path)
-
-    client = genai.Client(api_key=api_key)
-    model_name = ai_cfg.get("model", "gemini-2.5-flash")
+    audio_sample_path = video_path.parent / f"qa_audio_{video_path.stem}.mp3"
 
     prompt = (
-        "Ты проверяешь качество смонтированного ролика Instagram Reels (сетка 2x2 из 4 кадров ролика).\n"
+        "Ты проверяешь качество смонтированного вертикального ролика (Instagram Reels / VK / YouTube Shorts) "
+        "по сетке 2x2 из 4 кадров и аудиодорожке речи (если приложена).\n"
         "Оцени ролик по критериям:\n"
         "1. Чёткость и визуальная привлекательность, отсутствие явных артефактов.\n"
-        "2. Является ли контент рекламой другого продукта/спамом (is_ad: true/false).\n"
-        "3. Придумай цепляющую подпись (caption) на русском языке с эмодзи и парой хештегов.\n"
+        "2. Является ли контент прямой сторонней рекламой/спамом (is_ad: true/false).\n"
+        "3. Напиши SEO-оптимизированное описание (caption) на русском языке:\n"
+        "   - Первые 1-2 строки: естественное описание темы ролика с точными ключевыми словами (чтобы алгоритм поиска Reels/Shorts понял тему), без воды.\n"
+        "   - Короткий вопрос или призыв поделиться с другом / сохранить (для вовлечения в DM и комментарии).\n"
+        "   - 3-4 точных нишевых хештега в конце (НЕ больше 5).\n"
         "Верни результат строго в формате JSON:\n"
         "{\n"
         '  "passed": true,\n'
@@ -186,15 +183,42 @@ def run_ai_review(
     )
 
     try:
+        generate_frame_grid_2x2(video_path, grid_path)
+
+        # Extract lightweight compressed voice snippet (<=45s, 32k mono ~150KB) so Gemini hears topic keywords
+        has_audio_clip = False
+        try:
+            cmd_aud = [
+                get_ffmpeg_bin(), "-y",
+                "-threads", "1",
+                "-t", "45",
+                "-i", str(video_path),
+                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+                str(audio_sample_path),
+            ]
+            res_a = subprocess.run(cmd_aud, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+            if res_a.returncode == 0 and audio_sample_path.exists() and audio_sample_path.stat().st_size > 1000:
+                has_audio_clip = True
+        except Exception:
+            has_audio_clip = False
+
+        client = genai.Client(api_key=api_key)
+        model_name = ai_cfg.get("model", "gemini-2.5-flash")
+
         with open(grid_path, "rb") as img_file:
             image_bytes = img_file.read()
 
+        contents_list = [
+            types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+        ]
+        if has_audio_clip:
+            with open(audio_sample_path, "rb") as aud_file:
+                contents_list.append(types.Part.from_bytes(data=aud_file.read(), mime_type="audio/mp3"))
+        contents_list.append(prompt)
+
         response = client.models.generate_content(
             model=model_name,
-            contents=[
-                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                prompt,
-            ],
+            contents=contents_list,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
             ),
@@ -202,19 +226,24 @@ def run_ai_review(
 
         res_text = response.text.strip()
         data = json.loads(res_text)
+        if not isinstance(data, dict):
+            raise ValueError("AI review JSON is not an object")
+        if data.get("caption"):
+            data["ai_used"] = True
         return data
     except Exception as e:
         # Graceful fallback on AI error
-        captions = cfg.get("default_captions", ["Новое видео! 🔥"])
+        captions = cfg.get("default_captions") or ["Новое видео! 🔥"]
         return {
             "passed": True,
             "is_ad": False,
             "reason": f"AI review failed ({e}), accepted with default caption",
             "caption": random.choice(captions),
+            "ai_used": False,
         }
     finally:
-        if grid_path.exists():
-            grid_path.unlink()
+        grid_path.unlink(missing_ok=True)
+        audio_sample_path.unlink(missing_ok=True)
 
 
 def review_video(video_path: Path) -> Dict[str, Any]:
@@ -230,6 +259,7 @@ def review_video(video_path: Path) -> Dict[str, Any]:
             "passed": False,
             "reason": tech_reason,
             "caption": None,
+            "ai_used": False,
         }
 
     ai_res = run_ai_review(video_path)
@@ -239,6 +269,7 @@ def review_video(video_path: Path) -> Dict[str, Any]:
             "passed": False,
             "reason": ai_res.get("reason", "Flagged by AI review"),
             "caption": ai_res.get("caption"),
+            "ai_used": bool(ai_res.get("ai_used", False)),
         }
 
     return {
@@ -246,4 +277,5 @@ def review_video(video_path: Path) -> Dict[str, Any]:
         "passed": True,
         "reason": ai_res.get("reason", "Passed QA"),
         "caption": ai_res.get("caption"),
+        "ai_used": bool(ai_res.get("ai_used", False)),
     }
