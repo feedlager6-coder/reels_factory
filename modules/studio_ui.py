@@ -649,50 +649,53 @@ def api_get_env():
     return {"env": env_vars}
 
 
+def _persist_env_updates(raw_updates: Dict[str, Any]) -> Dict[str, str]:
+    """Sanitizes and atomically persists key=value pairs into data/.env and os.environ."""
+    incoming: Dict[str, str] = {}
+    for k, v in raw_updates.items():
+        key_str = str(k or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]+", key_str):
+            continue
+        val_str = str(v if v is not None else "").replace("\r", "").replace("\n", "")
+        incoming[key_str] = val_str
+
+    existing_lines = []
+    source_env = ENV_PATH if ENV_PATH.exists() else (PROJECT_ROOT / ".env")
+    if source_env.exists():
+        with open(source_env, "r", encoding="utf-8") as f:
+            existing_lines = f.readlines()
+
+    written_keys = set()
+    new_lines = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k, _ = stripped.split("=", 1)
+            k = k.strip()
+            if k in incoming:
+                val = incoming[k]
+                new_lines.append(f"{k}={val}\n")
+                os.environ[k] = val
+                written_keys.add(k)
+                continue
+        new_lines.append(line)
+
+    for k, v in incoming.items():
+        if k not in written_keys:
+            new_lines.append(f"{k}={v}\n")
+            os.environ[k] = v
+
+    ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(ENV_PATH, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
+    return incoming
+
+
 @app.post("/api/env")
 async def api_save_env(data: Dict[str, Any]):
     """Saves updated environment variables to data/.env file and updates os.environ."""
     try:
-        incoming_raw = data.get("env", {})
-        incoming: Dict[str, str] = {}
-        for k, v in incoming_raw.items():
-            key_str = str(k or "").strip()
-            if not re.fullmatch(r"[A-Za-z0-9_]+", key_str):
-                continue
-            val_str = str(v if v is not None else "").replace("\r", "").replace("\n", "")
-            incoming[key_str] = val_str
-
-        existing_lines = []
-        source_env = ENV_PATH if ENV_PATH.exists() else (PROJECT_ROOT / ".env")
-        if source_env.exists():
-            with open(source_env, "r", encoding="utf-8") as f:
-                existing_lines = f.readlines()
-
-        written_keys = set()
-        new_lines = []
-
-        for line in existing_lines:
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#") and "=" in stripped:
-                k, _ = stripped.split("=", 1)
-                k = k.strip()
-                if k in incoming:
-                    val = incoming[k]
-                    new_lines.append(f"{k}={val}\n")
-                    os.environ[k] = val
-                    written_keys.add(k)
-                    continue
-            new_lines.append(line)
-
-        # Append any brand new keys
-        for k, v in incoming.items():
-            if k not in written_keys:
-                new_lines.append(f"{k}={v}\n")
-                os.environ[k] = v
-
-        ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(ENV_PATH, "w", encoding="utf-8") as f:
-            f.writelines(new_lines)
+        incoming = _persist_env_updates(data.get("env", {}))
 
         # Persist Instagram tokens into accounts_state (VK/YT accounts are synced cleanly by /api/config)
         for k, v in incoming.items():
@@ -1801,6 +1804,171 @@ def api_verify_youtube_token(data: Dict[str, Any]):
         }
     except Exception as e:
         return {"status": "error", "message": f"Ошибка проверки YouTube OAuth: {e}"}
+
+
+_YT_OAUTH_STATES: Dict[str, Dict[str, Any]] = {}
+
+
+def _sanitize_env_prefix(acc_name: str) -> str:
+    return re.sub(r"[.-]", "_", str(acc_name or "yt1").strip().upper())
+
+
+@app.post("/api/youtube/oauth/start")
+def api_youtube_oauth_start(data: Dict[str, Any], request: Request):
+    """Generates a Google OAuth2 authorization URL directly usable from Studio Web UI."""
+    from urllib.parse import urlencode
+    acc = str(data.get("account") or "yt1").strip()
+    client_id = str(data.get("client_id") or "").strip()
+    client_secret = str(data.get("client_secret") or "").strip()
+    if not (client_id and client_secret):
+        return {"status": "error", "message": "Сначала введите OAuth2 Client ID и Client Secret."}
+
+    base_url = str(data.get("origin") or "").strip().rstrip("/")
+    if not base_url:
+        base_url = str(request.base_url).rstrip("/")
+    redirect_uri = f"{base_url}/api/youtube/oauth/callback"
+
+    san = _sanitize_env_prefix(acc)
+    _persist_env_updates({
+        f"YT_{san}_CLIENT_ID": client_id,
+        f"YT_{san}_CLIENT_SECRET": client_secret,
+    })
+
+    # Clean expired states (>15 min)
+    now_ts = time.time()
+    for st_k in [k for k, v in _YT_OAUTH_STATES.items() if now_ts - v.get("ts", 0) > 900]:
+        _YT_OAUTH_STATES.pop(st_k, None)
+
+    state = secrets.token_urlsafe(24)
+    _YT_OAUTH_STATES[state] = {
+        "account": acc,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect_uri,
+        "ts": now_ts,
+    }
+    params = urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly",
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    })
+    return {
+        "status": "ok",
+        "auth_url": f"https://accounts.google.com/o/oauth2/v2/auth?{params}",
+        "redirect_uri": redirect_uri,
+    }
+
+
+@app.get("/api/youtube/oauth/callback", response_class=HTMLResponse)
+def api_youtube_oauth_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    """Handles Google OAuth2 redirect, exchanges code for refresh_token, and stores it in data/.env."""
+    import html as _html
+    if error:
+        return HTMLResponse(
+            f"<h2>❌ Google OAuth отклонён: {_html.escape(error)}</h2>"
+            f"<p><a href='/?tab=config'>Вернуться в Reels Factory Studio</a></p>",
+            status_code=400,
+        )
+    st_data = _YT_OAUTH_STATES.pop(state or "", None)
+    if not code or not st_data:
+        return HTMLResponse(
+            "<h2>❌ Сессия OAuth устарела или неверна.</h2>"
+            "<p>Откройте вкладку «Площадки и API» и запустите вход через Google заново.</p>"
+            "<p><a href='/?tab=config'>Вернуться в Reels Factory Studio</a></p>",
+            status_code=400,
+        )
+
+    try:
+        resp = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": st_data["client_id"],
+                "client_secret": st_data["client_secret"],
+                "redirect_uri": st_data["redirect_uri"],
+                "grant_type": "authorization_code",
+            },
+            timeout=20,
+        )
+        tok_data = resp.json()
+        refresh_token = tok_data.get("refresh_token")
+        if not resp.ok or not refresh_token:
+            return HTMLResponse(
+                f"<h2>❌ Не удалось получить Refresh Token</h2><pre>{_html.escape(str(tok_data))}</pre>"
+                f"<p>Убедитесь, что в OAuth Consent Screen ваш аккаунт добавлен в Test users.</p>"
+                f"<p><a href='/?tab=config'>Вернуться в Studio</a></p>",
+                status_code=400,
+            )
+
+        acc = st_data["account"]
+        san = _sanitize_env_prefix(acc)
+        _persist_env_updates({
+            f"YT_{san}_CLIENT_ID": st_data["client_id"],
+            f"YT_{san}_CLIENT_SECRET": st_data["client_secret"],
+            f"YT_{san}_REFRESH_TOKEN": str(refresh_token),
+        })
+        redirect_target = f"/?tab=config&yt_connected={quote(acc)}"
+        return HTMLResponse(
+            f"<!doctype html><html><head><meta charset='utf-8'>"
+            f"<meta http-equiv='refresh' content='1;url={redirect_target}'></head>"
+            f"<body style='font-family:sans-serif;background:#111;color:#fff;padding:32px;'>"
+            f"<h2>✅ YouTube канал успешно подключён для профиля <code>{_html.escape(acc)}</code>!</h2>"
+            f"<p>Refresh Token сохранён автоматически. Возвращаем в Studio...</p>"
+            f"<p><a href='{redirect_target}' style='color:#4da3ff;'>Нажмите сюда, если перенаправление не сработало</a></p>"
+            f"</body></html>"
+        )
+    except Exception as e:
+        return HTMLResponse(f"<h2>❌ Ошибка обмена токена: {_html.escape(str(e))}</h2>", status_code=500)
+
+
+@app.post("/api/youtube/oauth/exchange")
+def api_youtube_oauth_exchange(data: Dict[str, Any]):
+    """Manual fallback: exchanges a pasted ?code=... (or callback URL) for refresh_token."""
+    from urllib.parse import parse_qs, urlparse
+    acc = str(data.get("account") or "yt1").strip()
+    client_id = str(data.get("client_id") or "").strip()
+    client_secret = str(data.get("client_secret") or "").strip()
+    redirect_uri = str(data.get("redirect_uri") or "http://localhost:8765/").strip()
+    raw_code = str(data.get("code") or "").strip()
+    if "code=" in raw_code:
+        parsed = urlparse(raw_code)
+        raw_code = (parse_qs(parsed.query).get("code") or [""])[0].strip()
+    if not (client_id and client_secret and raw_code):
+        return {"status": "error", "message": "Укажите Client ID, Client Secret и код авторизации (code)."}
+
+    try:
+        resp = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": raw_code,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            },
+            timeout=20,
+        )
+        tok_data = resp.json()
+        rtok = tok_data.get("refresh_token")
+        if not resp.ok or not rtok:
+            return {"status": "error", "message": f"Ошибка Google OAuth: {tok_data.get('error_description') or tok_data}"}
+        san = _sanitize_env_prefix(acc)
+        _persist_env_updates({
+            f"YT_{san}_CLIENT_ID": client_id,
+            f"YT_{san}_CLIENT_SECRET": client_secret,
+            f"YT_{san}_REFRESH_TOKEN": str(rtok),
+        })
+        return {"status": "ok", "refresh_token": str(rtok), "message": f"Refresh Token получен и сохранён для {acc}!"}
+    except Exception as e:
+        return {"status": "error", "message": f"Ошибка обмена code: {e}"}
 
 
 @app.get("/api/preview/circle-frame-static")
@@ -3484,8 +3652,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <span>Студия дизайна</span>
       </button>
       <button class="nav-tab" data-tab="config" onclick="switchMainTab('config', this)">
-        <span>⚙️</span>
-        <span>Аккаунты и API</span>
+        <span>🌐</span>
+        <span>Площадки и API</span>
       </button>
       <button class="nav-tab" data-tab="farm" onclick="switchMainTab('farm', this)">
         <span>📊</span>
@@ -3906,9 +4074,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- ================= TAB 2: АККАУНТЫ И API ================= -->
+  <!-- ================= TAB 2: ПЛОЩАДКИ И API ================= -->
   <div class="tab-page" id="tab-config">
     <div class="config-layout">
+
+      <!-- Section: Multi-Platform Accounts (TOP OF TAB 2) -->
+      <div class="section-card">
+        <div class="section-title" style="flex-wrap: wrap; gap: 10px;">
+          <span>🌐 Площадки и аккаунты (Instagram • VK Видео/Клипы • YouTube Shorts)</span>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn-secondary" onclick="addInstagramAccountUI('instagram')">📸 + Instagram</button>
+            <button class="btn-secondary" style="border-color: rgba(77,163,255,0.45); color: #4da3ff;" onclick="addInstagramAccountUI('vk')">💙 + VK Видео / Клипы</button>
+            <button class="btn-secondary" style="border-color: rgba(255,105,97,0.45); color: #ff6961;" onclick="addInstagramAccountUI('youtube')">▶️ + YouTube Shorts</button>
+          </div>
+        </div>
+
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5; background: rgba(255,255,255,0.03); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);">
+          • <b>Instagram Reels</b> — нужен <code>IG User ID</code> + <code>Access Token</code> (и настроенный Cloudflare R2 ниже).<br>
+          • <b>VK Видео / VK Клипы</b> — нужен <b>VK Access Token</b> (прямая загрузка MP4, Cloudflare R2 не требуется).<br>
+          • <b>YouTube Shorts</b> — подключение прямо с сайта в 1 клик через Google OAuth2 (Cloudflare R2 не требуется).
+        </div>
+
+        <div id="igAccountsContainer"></div>
+      </div>
 
       <div class="config-grid">
 
@@ -4097,20 +4285,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-      </div>
-
-      <!-- Section: Multi-Platform Accounts -->
-      <div class="section-card">
-        <div class="section-title" style="flex-wrap: wrap; gap: 8px;">
-          <span>Аккаунты публикаций (Instagram • VK Видео/Клипы • YouTube Shorts)</span>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <button class="btn-secondary" onclick="addInstagramAccountUI('instagram')">+ Instagram</button>
-            <button class="btn-secondary" onclick="addInstagramAccountUI('vk')">+ VK Видео / Клипы</button>
-            <button class="btn-secondary" onclick="addInstagramAccountUI('youtube')">+ YouTube Shorts</button>
-          </div>
-        </div>
-
-        <div id="igAccountsContainer"></div>
       </div>
 
       <!-- Section: Global Default Captions -->
@@ -4306,8 +4480,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <span class="mobile-tab-label">Студия</span>
     </button>
     <button class="mobile-tab-item" data-tab="config" onclick="switchMainTab('config', this)">
-      <span class="mobile-tab-icon">⚙️</span>
-      <span class="mobile-tab-label">Настройки</span>
+      <span class="mobile-tab-icon">🌐</span>
+      <span class="mobile-tab-label">Площадки</span>
     </button>
     <button class="mobile-tab-item" data-tab="farm" onclick="switchMainTab('farm', this)">
       <span class="mobile-tab-icon">📊</span>
@@ -4379,6 +4553,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       loadBackgrounds();
       loadMusic();
       startPolling();
+      try {
+        const qs = new URLSearchParams(window.location.search);
+        const tabParam = qs.get("tab");
+        if (tabParam) {
+          switchMainTab(tabParam);
+        }
+        const ytConn = qs.get("yt_connected");
+        if (ytConn) {
+          showToast(`✅ YouTube канал для ${ytConn} успешно подключён!`);
+          window.history.replaceState({}, "", "/?tab=config");
+        }
+      } catch (_) {}
     }
 
     async function loadAppConfig() {
@@ -5686,6 +5872,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <button class="btn-secondary js-del-acc" style="color: var(--danger); font-size: 11px; padding: 4px 8px;">✕ Удалить профиль</button>
             </div>
 
+            <div style="background: rgba(0, 119, 255, 0.08); border: 1px solid rgba(77, 163, 255, 0.25); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; line-height: 1.5;">
+              <b>📘 Как получить VK Access Token за 1 минуту:</b><br>
+              1) Создайте Standalone/Web приложение в <a href="https://dev.vk.com/" target="_blank" style="color: #4da3ff;">dev.vk.com</a> (или укажите ID вашего VK-приложения ниже) и нажмите «🔑 Получить токен VK».<br>
+              2) Разрешите доступ и <b>скопируйте всю строку из адресной строки браузера</b> вида <code>https://oauth.vk.com/blank.html#access_token=...</code>.<br>
+              3) Вставьте ссылку целиком в поле «VK Access Token» — чистый токен вырежется автоматически. После этого нажмите «💾 Сохранить».
+              <div style="display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; align-items: center;">
+                <input type="text" id="vk_appid_${safeAccHtml}" class="text-input" style="max-width: 190px; padding: 6px 10px; font-size: 12px;" placeholder="VK App ID (например 51234567)">
+                <button type="button" class="btn-secondary js-open-vk-oauth" style="font-size: 12px; padding: 6px 12px;">🔑 Получить токен VK</button>
+              </div>
+            </div>
+
             <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
               <div class="input-group">
                 <div class="input-label">Режим VK</div>
@@ -5695,7 +5892,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 </select>
               </div>
               <div class="input-group">
-                <div class="input-label">ID сообщества VK (опционально)</div>
+                <div class="input-label">ID сообщества VK (для группы: цифры после club, для стены — пусто)</div>
                 <input type="text" id="vk_gid_${safeAccHtml}" class="text-input js-vk-gid-input" data-env-key="${escapeHtml(vkGidKey)}" placeholder="Например: 123456789">
               </div>
               <div class="input-group">
@@ -5705,9 +5902,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
 
             <div class="input-group" style="margin-bottom: 12px;">
-              <div class="input-label">VK Access Token (права: video, offline, wall, groups)</div>
+              <div class="input-label">VK Access Token (права: video, offline, wall, groups — можно вставить всю URL-ссылку)</div>
               <div class="text-input-wrap">
-                <input type="password" id="vk_token_${safeAccHtml}" class="text-input js-vk-tok-input" data-env-key="${escapeHtml(vkTokKey)}" placeholder="vk1.a...">
+                <input type="password" id="vk_token_${safeAccHtml}" class="text-input js-vk-tok-input" data-env-key="${escapeHtml(vkTokKey)}" placeholder="vk1.a... или https://oauth.vk.com/blank.html#access_token=...">
                 <button type="button" class="btn-toggle-eye js-eye-btn">👁️</button>
               </div>
             </div>
@@ -5724,6 +5921,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <div id="vk_verify_status_${safeAccHtml}" style="font-size: 12px;"></div>
             </div>
           `;
+          const openVkBtn = card.querySelector(".js-open-vk-oauth");
+          if (openVkBtn) openVkBtn.onclick = () => openVkAuthWindow(accKey);
           const modeEl = card.querySelector(".js-vk-mode-select");
           modeEl.onchange = () => {
             config.accounts[accKey].platform = "vk";
@@ -5733,9 +5932,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const gidEl = card.querySelector(".js-vk-gid-input");
           gidEl.value = currentVkGid;
           gidEl.onchange = () => {
+            const cleanGid = gidEl.value.trim().replace(/^club/i, "").replace(/^public/i, "").replace(/^-/, "");
+            gidEl.value = cleanGid;
             config.accounts[accKey].platform = "vk";
-            config.accounts[accKey].vk_group_id = gidEl.value.trim();
-            envVars[vkGidKey] = gidEl.value.trim();
+            config.accounts[accKey].vk_group_id = cleanGid;
+            envVars[vkGidKey] = cleanGid;
           };
           const ppdEl = card.querySelector(".js-ppd-input");
           ppdEl.onchange = () => {
@@ -5744,9 +5945,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           };
           const tokEl = card.querySelector(".js-vk-tok-input");
           tokEl.value = currentVkToken;
-          tokEl.onchange = () => {
-            envVars[vkTokKey] = tokEl.value.trim();
+          const syncVkTokenInput = () => {
+            const cleaned = _extractVkTokenValue(tokEl.value);
+            if (cleaned !== tokEl.value) tokEl.value = cleaned;
+            envVars[vkTokKey] = cleaned;
           };
+          tokEl.oninput = syncVkTokenInput;
+          tokEl.onchange = syncVkTokenInput;
           card.querySelector(".js-eye-btn").onclick = () => toggleSecret(tokEl.id);
           const capEl = card.querySelector(".js-defcap-input");
           capEl.value = acc.default_caption || "";
@@ -5768,6 +5973,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const curRtok = envVars[ytRtokKey] || (ytCount <= 1 ? (envVars["YT_REFRESH_TOKEN"] || "") : "");
           const ytPriv = (acc.yt_privacy || "public").toLowerCase();
 
+          const ytRedirectUri = `${window.location.origin}/api/youtube/oauth/callback`;
           card.innerHTML = `
             <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
               <div style="display: flex; align-items: center; gap: 8px;">
@@ -5775,6 +5981,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <span class="section-badge" style="background: rgba(255, 59, 48, 0.16); color: #ff6961; padding: 2px 8px; border-radius: 6px; font-size: 11px;">YouTube Shorts (Data API v3)</span>
               </div>
               <button class="btn-secondary js-del-acc" style="color: var(--danger); font-size: 11px; padding: 4px 8px;">✕ Удалить профиль</button>
+            </div>
+
+            <div style="background: rgba(255, 59, 48, 0.07); border: 1px solid rgba(255, 105, 97, 0.25); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; line-height: 1.55;">
+              <b>📘 Как подключить YouTube Shorts с сайта:</b><br>
+              1) В <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" style="color: #ff6961;">Google Cloud Console</a> включите <b>YouTube Data API v3</b>.<br>
+              2) В разделе <b>OAuth consent screen</b> добавьте ваш Google email в <b>Test users</b>.<br>
+              3) В <b>Credentials → Create OAuth client ID → Web application</b> добавьте <b>Authorized redirect URI</b>:<br>
+              <div style="display: flex; gap: 6px; margin: 5px 0; align-items: center;">
+                <input type="text" readonly class="text-input js-yt-redir-copy" style="font-size: 11px; padding: 5px 8px; font-family: monospace;" value="${escapeHtml(ytRedirectUri)}">
+                <button type="button" class="btn-secondary js-copy-redir" style="font-size: 11px; padding: 5px 10px;">📋 Копировать</button>
+              </div>
+              4) Вставьте <b>Client ID</b> и <b>Client Secret</b> ниже и нажмите <b>«🔑 Войти через Google и получить токен»</b> — токен сохранится автоматически!
             </div>
 
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
@@ -5807,7 +6025,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
 
             <div class="input-group" style="margin-bottom: 12px;">
-              <div class="input-label">OAuth2 Refresh Token (скрипт scripts/make_yt_token.py)</div>
+              <div class="input-label">OAuth2 Refresh Token (заполнится автоматически после входа через Google)</div>
               <div class="text-input-wrap">
                 <input type="password" id="yt_rtok_${safeAccHtml}" class="text-input js-yt-rtok-input" data-env-key="${escapeHtml(ytRtokKey)}" placeholder="1//0g...">
                 <button type="button" class="btn-toggle-eye js-yt-rtok-eye">👁️</button>
@@ -5820,12 +6038,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
 
             <div style="display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap;">
+              <button type="button" class="btn-primary js-yt-oauth-btn" id="btn_oauth_yt_${safeAccHtml}" style="padding: 8px 14px; font-size: 12px;">
+                <span>🔑 Войти через Google и получить токен</span>
+              </button>
               <button type="button" class="btn-secondary js-verify-yt-btn" id="btn_verify_yt_${safeAccHtml}" style="font-weight: 600;">
                 <span>🧪 Проверить YouTube OAuth</span>
               </button>
               <div id="yt_verify_status_${safeAccHtml}" style="font-size: 12px;"></div>
             </div>
           `;
+          card.querySelector(".js-copy-redir").onclick = () => copyRedirectUri(card.querySelector(".js-yt-redir-copy").value);
+          card.querySelector(".js-yt-oauth-btn").onclick = () => startYoutubeOAuth(accKey);
           const privEl = card.querySelector(".js-yt-priv-select");
           privEl.onchange = () => {
             config.accounts[accKey].platform = "youtube";
@@ -5928,6 +6151,70 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         card.querySelector(".js-verify-btn").onclick = () => verifyInstagramToken(accKey);
         container.appendChild(card);
       });
+    }
+
+    function _extractVkTokenValue(raw) {
+      const val = String(raw || "").trim();
+      const m = val.match(/access_token=([^&\s#]+)/);
+      return m ? m[1].trim() : val;
+    }
+
+    function openVkAuthWindow(accKey) {
+      const appInput = document.getElementById(`vk_appid_${accKey}`);
+      const appId = (appInput && appInput.value.trim()) || "";
+      if (!appId || !/^\d+$/.test(appId)) {
+        showToast("⚠️ Введите числовой VK App ID (из dev.vk.com)");
+        if (appInput) appInput.focus();
+        return;
+      }
+      const url = `https://oauth.vk.com/authorize?client_id=${encodeURIComponent(appId)}&scope=video,offline,wall,groups&redirect_uri=${encodeURIComponent("https://oauth.vk.com/blank.html")}&display=page&response_type=token&v=5.199`;
+      window.open(url, "_blank", "noopener");
+      showToast("Разрешите доступ в VK и вставьте адресную строку целиком в поле токена");
+    }
+
+    async function copyRedirectUri(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("Redirect URI скопирован!");
+      } catch (_) {
+        showToast("Скопируйте Redirect URI вручную из поля");
+      }
+    }
+
+    async function startYoutubeOAuth(accKey) {
+      const sanAcc = _sanitizeEnvAccName(accKey);
+      const cidEl = document.getElementById(`yt_cid_${accKey}`);
+      const csecEl = document.getElementById(`yt_csec_${accKey}`);
+      const statusEl = document.getElementById(`yt_verify_status_${accKey}`);
+      const clientId = cidEl ? cidEl.value.trim() : (envVars[`YT_${sanAcc}_CLIENT_ID`] || "");
+      const clientSecret = csecEl ? csecEl.value.trim() : (envVars[`YT_${sanAcc}_CLIENT_SECRET`] || "");
+      if (!clientId || !clientSecret) {
+        if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">⚠️ Сначала заполните Client ID и Client Secret!</span>`;
+        showToast("Заполните Client ID и Client Secret");
+        return;
+      }
+      envVars[`YT_${sanAcc}_CLIENT_ID`] = clientId;
+      envVars[`YT_${sanAcc}_CLIENT_SECRET`] = clientSecret;
+      try {
+        const res = await fetch("/api/youtube/oauth/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            account: accKey,
+            client_id: clientId,
+            client_secret: clientSecret,
+            origin: window.location.origin,
+          }),
+        });
+        const data = await res.json();
+        if (data.status === "ok" && data.auth_url) {
+          window.location.href = data.auth_url;
+        } else {
+          if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">❌ ${escapeHtml(data.message || "Ошибка запуска OAuth")}</span>`;
+        }
+      } catch (e) {
+        if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${escapeHtml(e)}</span>`;
+      }
     }
 
     async function verifyVkToken(accKey) {
@@ -6058,8 +6345,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function addInstagramAccountUI(platform = "instagram") {
       const plat = String(platform || "instagram").toLowerCase();
-      const example = plat === "vk" ? "vk1" : (plat === "youtube" ? "yt1" : "acc3");
-      const rawName = prompt(`Имя нового профиля (${plat.toUpperCase()}, например: ${example}):`);
+      const prefix = plat === "vk" ? "vk" : (plat === "youtube" ? "yt" : "acc");
+      const accs = config.accounts || {};
+      let n = (plat === "vk" || plat === "youtube") ? 1 : (Object.keys(accs).length + 1);
+      let suggestion = `${prefix}${n}`;
+      while (accs[suggestion]) { n += 1; suggestion = `${prefix}${n}`; }
+      const rawName = prompt(`Имя нового профиля (${plat.toUpperCase()}):`, suggestion);
       if (!rawName) return;
       const name = rawName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
       if (!name) {
@@ -6087,7 +6378,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       config.accounts[name] = newAcc;
       renderInstagramAccountsConfig();
       renderAccountTabs();
-      showToast(`Аккаунт ${name} (${plat.toUpperCase()}) добавлен`);
+      showToast(`Аккаунт ${name} (${plat.toUpperCase()}) добавлен — заполните ключ ниже и нажмите Сохранить`);
       saveConfigSilently();
     }
 

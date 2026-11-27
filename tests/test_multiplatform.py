@@ -428,6 +428,109 @@ class TestMultiplatformAndDedup(unittest.TestCase):
             st = get_data_dir_stats()
             self.assertGreater(st["limit_mb"], 40000.0)
 
+    def test_approved_queue_menu_platforms_view_and_youtube_web_oauth(self):
+        import asyncio
+        from urllib.parse import parse_qs, urlparse
+        from unittest.mock import AsyncMock
+        from modules.bot_control import (
+            get_platforms_view,
+            get_settings_view,
+            handle_user_text,
+            show_approved_queue_list,
+            user_waiting_vk_token,
+        )
+        from modules.database import add_video, get_db_connection as real_conn, init_db, update_video
+
+        # 1) show_approved_queue_list renders APPROVED items without NameError ('cfg' defined)
+        temp_db = self._make_temp_db()
+        try:
+            init_db(temp_db)
+            v1 = add_video(source_key="q_ig", raw_path="r1.mp4", account_name="acc1", status="APPROVED", db_path=temp_db)
+            v2 = add_video(source_key="q_vk", raw_path="r2.mp4", account_name="vk1", status="APPROVED", db_path=temp_db)
+            update_video(v1, scheduled_at="2026-11-27T18:00:00+00:00", caption="IG post", db_path=temp_db)
+            update_video(v2, scheduled_at="2026-11-27T19:00:00+00:00", caption="VK post", db_path=temp_db)
+
+            cfg = {
+                "accounts": {
+                    "acc1": {"platform": "instagram", "posts_per_day": 3},
+                    "vk1": {"platform": "vk", "posts_per_day": 3, "vk_upload_mode": "clips"},
+                }
+            }
+            msg = SimpleNamespace(answer=AsyncMock())
+            with patch("modules.bot_control.load_config", return_value=cfg), patch(
+                "modules.bot_control.get_db_connection", side_effect=lambda *a, **kw: real_conn(temp_db)
+            ):
+                asyncio.run(show_approved_queue_list(msg))
+            rendered = msg.answer.call_args[0][0]
+            self.assertNotIn("Ошибка очереди", rendered)
+            self.assertIn("📸 IG", rendered)
+            self.assertIn("💙 VK", rendered)
+        finally:
+            self._cleanup_db(temp_db)
+
+        # 2) Settings includes menu_platforms button; get_platforms_view lists readiness & VK URL token parsing works
+        _, settings_kb = get_settings_view(cfg)
+        cbs = [b.callback_data for row in settings_kb.inline_keyboard for b in row]
+        self.assertIn("menu_platforms", cbs)
+
+        with patch.dict(os.environ, {"VK_VK1_ACCESS_TOKEN": "vk1.valid_tok"}):
+            with patch("modules.bot_control.sync_and_get_accounts", return_value=[
+                {"name": "acc1", "platform": "instagram", "badge": "📸 IG", "is_paused": 0, "posts_per_day": 3},
+                {"name": "vk1", "platform": "vk", "badge": "💙 VK", "is_paused": 0, "posts_per_day": 3},
+            ]):
+                plat_txt, plat_kb = get_platforms_view(cfg)
+                self.assertIn("💙 VK", plat_txt)
+                self.assertIn("Ключ задан", plat_txt)
+                p_cbs = [b.callback_data for row in plat_kb.inline_keyboard for b in row]
+                self.assertIn("add_plat_vk", p_cbs)
+                self.assertIn("add_plat_youtube", p_cbs)
+
+        # Interactive VK redirect URL token extraction
+        uid = 777666
+        user_waiting_vk_token[uid] = "vk1"
+        status_msg = SimpleNamespace(edit_text=AsyncMock())
+        msg_tok = SimpleNamespace(
+            from_user=SimpleNamespace(id=uid),
+            text="https://oauth.vk.com/blank.html#access_token=vk1.a.superSecretTokenValue12345&expires_in=0&user_id=99",
+            reply=AsyncMock(return_value=status_msg),
+        )
+        with patch("modules.bot_control.is_admin", return_value=True), patch(
+            "requests.post",
+            return_value=SimpleNamespace(json=lambda: {"response": [{"id": 99, "first_name": "Pavel", "last_name": "D"}]}),
+        ), patch("modules.bot_control._persist_bot_env_vars") as mock_save_env, patch(
+            "modules.bot_control.get_platforms_view", return_value=("OK", None)
+        ):
+            asyncio.run(handle_user_text(msg_tok))
+        mock_save_env.assert_called_once_with({"VK_VK1_ACCESS_TOKEN": "vk1.a.superSecretTokenValue12345"})
+        self.assertIn("сохранён", status_msg.edit_text.call_args[0][0])
+
+        # 3) Studio Web OAuth2 for YouTube (/api/youtube/oauth/start -> /callback -> /exchange)
+        client = TestClient(app)
+        with patch.dict(os.environ, {"STUDIO_USER": "", "STUDIO_PASSWORD": ""}), patch(
+            "modules.studio_ui._persist_env_updates"
+        ) as mock_persist:
+            r_start = client.post(
+                "/api/youtube/oauth/start",
+                json={"account": "yt1", "client_id": "cid123", "client_secret": "sec456", "origin": "https://app.example.com"},
+            )
+            self.assertEqual(r_start.status_code, 200)
+            sdata = r_start.json()
+            self.assertEqual(sdata["status"], "ok")
+            state_val = parse_qs(urlparse(sdata["auth_url"]).query)["state"][0]
+
+            with patch(
+                "modules.studio_ui.requests.post",
+                return_value=SimpleNamespace(ok=True, status_code=200, json=lambda: {"refresh_token": "1//web_rtok_xyz"}),
+            ):
+                r_cb = client.get(f"/api/youtube/oauth/callback?code=authcode99&state={state_val}")
+            self.assertEqual(r_cb.status_code, 200)
+            self.assertIn("yt1", r_cb.text)
+            mock_persist.assert_any_call({
+                "YT_YT1_CLIENT_ID": "cid123",
+                "YT_YT1_CLIENT_SECRET": "sec456",
+                "YT_YT1_REFRESH_TOKEN": "1//web_rtok_xyz",
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

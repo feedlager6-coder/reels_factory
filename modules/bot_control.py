@@ -77,6 +77,7 @@ RAW_DIR = PROJECT_ROOT / "data" / "raw"
 user_waiting_caption: Dict[int, int] = {}       # user_id -> video_id (editing specific Reel caption)
 user_waiting_base_caption: Dict[int, str] = {}  # user_id -> account_name (editing default caption)
 user_waiting_channel: Dict[int, bool] = {}      # user_id -> True (awaiting channel username/link)
+user_waiting_vk_token: Dict[int, str] = {}      # user_id -> account_name (awaiting VK access token / URL)
 _PENDING_REFORWARD: Dict[int, Dict[str, Any]] = {}  # old_video_id -> {file_id, is_video_note, duration, caption}
 
 _bot_instance: Optional[Bot] = None
@@ -215,12 +216,14 @@ def get_settings_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
     text = (
         "⚙️ <b>Панель управления Reels Factory</b>\n\n"
         "Здесь собраны все ключевые настройки системы:\n"
+        "• <b>Площадки</b>: добавление и статус Instagram, VK Видео/Клипов и YouTube Shorts.\n"
         "• <b>Автопилот</b>: мгновенный постинг без ручной модерации.\n"
         "• <b>Распределение</b>: по очереди между профилями или кросспост на все площадки (IG + VK + YT).\n"
         "• <b>Каналы</b>: управление донорами и парсингом кружков.\n"
         "• <b>Параметры</b>: лимиты постов и подписи.\n"
     )
     buttons = [
+        [InlineKeyboardButton(text="🌐 Площадки (IG • VK • YT)", callback_data="menu_platforms")],
         [InlineKeyboardButton(text=ap_btn_text, callback_data="toggle_autopilot_quick")],
         [InlineKeyboardButton(text=dist_btn_text, callback_data="toggle_distribution_mode")],
         [InlineKeyboardButton(text="📢 Каналы-доноры (сбор кружков)", callback_data="menu_channels")],
@@ -235,6 +238,109 @@ def get_settings_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
         [InlineKeyboardButton(text="💾 Диск и очистка", callback_data="menu_disk")],
         [InlineKeyboardButton(text="📊 Назад к статусу", callback_data="refresh_status")],
     ]
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _persist_bot_env_vars(updates: Dict[str, str]) -> None:
+    """Safely updates keys in data/.env and os.environ from bot handlers."""
+    env_path = PROJECT_ROOT / "data" / ".env"
+    clean_updates: Dict[str, str] = {}
+    for k, v in updates.items():
+        ks = str(k or "").strip()
+        if re.fullmatch(r"[A-Za-z0-9_]+", ks):
+            vs = str(v or "").replace("\r", "").replace("\n", "").strip()
+            clean_updates[ks] = vs
+    if not clean_updates:
+        return
+    existing_lines: List[str] = []
+    source_env = env_path if env_path.exists() else (PROJECT_ROOT / ".env")
+    if source_env.exists():
+        with open(source_env, "r", encoding="utf-8") as f:
+            existing_lines = f.readlines()
+    written = set()
+    new_lines: List[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k, _ = stripped.split("=", 1)
+            k = k.strip()
+            if k in clean_updates:
+                val = clean_updates[k]
+                new_lines.append(f"{k}={val}\n")
+                os.environ[k] = val
+                written.add(k)
+                continue
+        new_lines.append(line)
+    for k, val in clean_updates.items():
+        if k not in written:
+            new_lines.append(f"{k}={val}\n")
+            os.environ[k] = val
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
+
+
+def get_platforms_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKeyboardMarkup]:
+    """Generates multi-platform overview (Instagram, VK Video/Clips, YouTube Shorts) with setup actions."""
+    if cfg is None:
+        cfg = load_config()
+    from modules.collector import is_account_configured
+
+    accounts = sync_and_get_accounts(cfg)
+    dist_mode = get_distribution_mode(cfg)
+    mode_lbl = "Кросспост (1 кружок → все площадки)" if dist_mode == "crosspost_platforms" else "По очереди (1 кружок → 1 аккаунт)"
+    pub_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not pub_url:
+        dom = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+        if dom:
+            pub_url = dom if dom.startswith("http") else f"https://{dom}"
+
+    text = (
+        f"🌐 <b>Площадки и аккаунты публикаций ({len(accounts)} шт.)</b>\n"
+        f"Режим распределения: <code>{html.escape(mode_lbl)}</code>\n\n"
+    )
+    buttons: List[List[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="➕ VK Видео", callback_data="add_plat_vk"),
+            InlineKeyboardButton(text="➕ YouTube Shorts", callback_data="add_plat_youtube"),
+            InlineKeyboardButton(text="➕ Instagram", callback_data="add_plat_instagram"),
+        ]
+    ]
+
+    for a in accounts[:18]:
+        acc = a["name"]
+        plat = a.get("platform") or get_account_platform(acc, cfg)
+        badge = a.get("badge") or get_platform_badge(plat)
+        ready = is_account_configured(acc, cfg)
+        key_st = "✅ Ключ задан" if ready else "⚠️ Нет ключа/токена"
+        pause_st = " ⏸️" if a["is_paused"] else ""
+        extra = ""
+        if plat == "vk":
+            vk_mode = str(cfg.get("accounts", {}).get(acc, {}).get("vk_upload_mode", "video")).lower()
+            extra = f" ({'Клипы' if vk_mode == 'clips' else 'Видео'})"
+        elif plat == "youtube":
+            priv = str(cfg.get("accounts", {}).get(acc, {}).get("yt_privacy", "public")).lower()
+            extra = f" ({priv})"
+        text += f"• {badge} <code>{html.escape(acc)}</code>{extra}: {key_st}{pause_st} · {a['posts_per_day']}/д\n"
+        if plat == "vk" and len(acc) <= 45:
+            buttons.append([InlineKeyboardButton(text=f"🔑 Ввести/обновить токен VK ({acc})", callback_data=f"set_vk_tok_{acc}")])
+
+    if len(accounts) > 18:
+        text += f"\n<i>… показаны первые 18 из {len(accounts)} профилей.</i>\n"
+
+    text += (
+        "\n<b>Где подключить ключи:</b>\n"
+        "• <b>VK Видео / Клипы</b> — кнопка <code>➕ VK Видео</code> / <code>🔑 Ввести токен</code> прямо здесь или в веб-студии.\n"
+        "• <b>YouTube Shorts</b> — на сайте во вкладке <b>«🌐 Площадки и API»</b> (кнопка входа через Google)."
+    )
+    if pub_url:
+        text += f"\n🔗 Сайт: {html.escape(pub_url)}"
+
+    buttons.append([InlineKeyboardButton(text="🔄 Переключить режим (Очередь / Кросспост)", callback_data="toggle_distribution_mode")])
+    buttons.append([
+        InlineKeyboardButton(text="⚙️ Назад в управление", callback_data="open_settings"),
+        InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status"),
+    ])
     return text, InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -416,17 +522,25 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
             msg += f"• <b>#{ar_id}</b> [<code>{html.escape(ar_acc)}</code>]: <b>{ar_time}</b>\n  <i>«{html.escape(ar_cap)}...»</i>\n"
         msg += "\n"
 
-    msg += f"👥 <b>Подключённые аккаунты ({len(accounts)}):</b>\n"
+    from modules.collector import is_account_configured
 
+    msg += f"👥 <b>Подключённые площадки и аккаунты ({len(accounts)}):</b>\n"
+
+    plats_present = set()
     for a in accounts[:25]:
         state_icon = "⏸️ Пауза" if a["is_paused"] else "✅ Активен"
-        badge = a.get("badge") or get_platform_badge(get_account_platform(a["name"], cfg))
+        plat = a.get("platform") or get_account_platform(a["name"], cfg)
+        plats_present.add(plat)
+        badge = a.get("badge") or get_platform_badge(plat)
+        ready_mark = "" if is_account_configured(a["name"], cfg) else " ⚠️ нет ключа"
         cap_val = a["default_caption"]
         cap_hint = f" | Подпись: «{cap_val[:22]}...»" if cap_val else ""
         posted_acc = get_daily_posted_count(account_name=a["name"])
-        msg += f"- {badge} <code>{html.escape(a['name'])}</code>: {state_icon} (сегодня <b>{posted_acc}/{a['posts_per_day']}</b>){html.escape(cap_hint)}\n"
+        msg += f"- {badge} <code>{html.escape(a['name'])}</code>: {state_icon}{ready_mark} (сегодня <b>{posted_acc}/{a['posts_per_day']}</b>){html.escape(cap_hint)}\n"
     if len(accounts) > 25:
         msg += f"<i>... и ещё {len(accounts) - 25} профилей</i>\n"
+    if "vk" not in plats_present or "youtube" not in plats_present:
+        msg += "\n💡 <i>VK Видео и YouTube Shorts можно добавить в «🌐 Площадки» (/platforms) или на сайте во вкладке «🌐 Площадки и API».</i>\n"
 
     try:
         from modules.publisher import PUBLISHER_HEALTH, parse_iso_utc
@@ -455,15 +569,18 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
             InlineKeyboardButton(text="▶️ Включить автосбор каналов", callback_data="toggle_channel_collect"),
         ])
     buttons.append([
+        InlineKeyboardButton(text="🌐 Площадки (IG/VK/YT)", callback_data="menu_platforms"),
         InlineKeyboardButton(text="📊 Отчёт дня", callback_data="view_report"),
+    ])
+    buttons.append([
         InlineKeyboardButton(text="⚡ Автопилот", callback_data="menu_autopilot"),
-    ])
-    buttons.append([
         InlineKeyboardButton(text="📢 Каналы", callback_data="menu_channels"),
-        InlineKeyboardButton(text="📥 Собрать кружки", callback_data="trigger_collect"),
     ])
     buttons.append([
+        InlineKeyboardButton(text="📥 Собрать кружки", callback_data="trigger_collect"),
         InlineKeyboardButton(text="⚙️ Постов в день", callback_data="menu_posts"),
+    ])
+    buttons.append([
         InlineKeyboardButton(text="✏️ Базовое описание", callback_data="menu_base_caption"),
     ])
     if counts.get("FAILED", 0) > 0:
@@ -542,6 +659,7 @@ async def show_needs_review_list(target: types.Message | types.CallbackQuery):
 async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
     """Displays scheduled APPROVED videos waiting for publication, neatly grouped by publication day (MSK)."""
     try:
+        cfg = load_config()
         with get_db_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM videos WHERE status = 'APPROVED' ORDER BY scheduled_at ASC LIMIT 60"
@@ -805,6 +923,7 @@ HELP_TEXT = (
     "<i>Мультиплатформенный автопостинг: Instagram Reels • VK Видео/Клипы • YouTube Shorts</i>\n\n"
     "<b>Команды управления:</b>\n"
     "📊 <code>/status</code> — статистика очереди и всех аккаунтов\n"
+    "🌐 <code>/platforms</code> — площадки публикаций (Instagram, VK Видео/Клипы, YouTube Shorts)\n"
     "⚙️ <code>/settings</code> — автопилот, автосбор, режим распределения (по очереди / кросспост IG+VK+YT) и посты/день\n"
     "📋 <code>/queue</code> — очередь одобренных роликов с точным временем публикации (МСК)\n"
     "🚀 <code>/publish_now &lt;ID&gt;</code> — опубликовать ролик немедленно без ожидания расписания\n"
@@ -1715,6 +1834,158 @@ async def cb_menu_channels(callback: types.CallbackQuery):
         await callback.answer()
 
 
+@dp.message(Command("platforms"))
+@dp.message(F.text == "🌐 Площадки")
+async def cmd_platforms(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    text, kb = get_platforms_view()
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "menu_platforms")
+async def cb_menu_platforms(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        text, kb = get_platforms_view()
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"Error in cb_menu_platforms: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data.in_({"add_plat_vk", "add_plat_youtube", "add_plat_instagram"}))
+async def cb_add_platform_account(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        plat = callback.data.split("_")[-1]
+        prefix = "vk" if plat == "vk" else ("yt" if plat == "youtube" else "acc")
+        cfg = load_config()
+        accs = cfg.setdefault("accounts", {})
+        idx = 1 if plat in ("vk", "youtube") else max(1, len(accs) + 1)
+        new_name = f"{prefix}{idx}"
+        while new_name in accs:
+            idx += 1
+            new_name = f"{prefix}{idx}"
+
+        new_acc: Dict[str, Any] = {
+            "name": new_name,
+            "platform": plat,
+            "posts_per_day": 3,
+            "active_hours": "09:00-23:00",
+            "jitter_minutes": 25,
+            "bg_dir": f"assets/backgrounds/{new_name}",
+        }
+        if plat == "vk":
+            new_acc["vk_upload_mode"] = "video"
+        elif plat == "youtube":
+            new_acc["yt_privacy"] = "public"
+
+        accs[new_name] = new_acc
+        save_config(cfg)
+        try:
+            import yaml as _yaml
+            root_cfg = PROJECT_ROOT / "config.yaml"
+            if root_cfg.exists():
+                with open(root_cfg, "r", encoding="utf-8") as f:
+                    rdata = _yaml.safe_load(f) or {}
+                rdata.setdefault("accounts", {})[new_name] = new_acc
+                with open(root_cfg, "w", encoding="utf-8") as f:
+                    _yaml.safe_dump(rdata, f, allow_unicode=True, sort_keys=False)
+        except Exception:
+            pass
+        init_account(new_name)
+
+        uid = callback.from_user.id
+        pub_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        if not pub_url:
+            dom = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+            if dom:
+                pub_url = dom if dom.startswith("http") else f"https://{dom}"
+
+        if plat == "vk":
+            user_waiting_channel.pop(uid, None)
+            user_waiting_caption.pop(uid, None)
+            user_waiting_base_caption.pop(uid, None)
+            user_waiting_vk_token[uid] = new_name
+            msg_txt = (
+                f"💙 <b>Создан профиль VK:</b> <code>{html.escape(new_name)}</code>\n\n"
+                f"Чтобы подключить его прямо сейчас, отправьте в ответ на это сообщение:\n"
+                f"• Ваш <b>VK User Access Token</b> (<code>vk1.a...</code>) с правами <code>video, offline, wall, groups</code>\n"
+                f"• Или целиком адресную строку <code>https://oauth.vk.com/blank.html#access_token=...</code> — бот сам вытащит токен!\n\n"
+                f"💡 Также вы можете настроить токен, ID сообщества и режим (VK Видео / VK Клипы) в веб-студии: {html.escape(pub_url or 'вкладка Площадки и API')}."
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🌐 Все площадки", callback_data="menu_platforms")],
+                [InlineKeyboardButton(text="❌ Отмена ввода", callback_data="cancel_vk_input")],
+            ])
+        elif plat == "youtube":
+            msg_txt = (
+                f"▶️ <b>Создан профиль YouTube Shorts:</b> <code>{html.escape(new_name)}</code>\n\n"
+                f"Для подключения Google OAuth2 откройте веб-студию → вкладка <b>«🌐 Площадки и API»</b>"
+                + (f":\n🔗 {html.escape(pub_url)}/?tab=config\n\n" if pub_url else ".\n\n")
+                + "В карточке профиля <code>" + html.escape(new_name) + "</code> есть пошаговая инструкция и кнопка <b>«🔑 Получить Refresh Token через Google»</b>."
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🌐 Назад к площадкам", callback_data="menu_platforms")],
+            ])
+        else:
+            msg_txt = (
+                f"📸 <b>Создан профиль Instagram:</b> <code>{html.escape(new_name)}</code>\n\n"
+                f"Откройте веб-студию → вкладка <b>«🌐 Площадки и API»</b>, введите Long-lived Access Token и нажмите «Проверить токен»."
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🌐 Назад к площадкам", callback_data="menu_platforms")],
+            ])
+
+        await callback.message.answer(msg_txt, reply_markup=kb, parse_mode="HTML")
+        await callback.answer(f"Создан {new_name}")
+    except Exception as e:
+        logger.error(f"Error adding platform account: {e}", exc_info=True)
+        await callback.answer(f"Ошибка: {e}")
+
+
+@dp.callback_query(F.data.startswith("set_vk_tok_"))
+async def cb_set_vk_token_prompt(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    acc = callback.data.split("set_vk_tok_", 1)[1]
+    uid = callback.from_user.id
+    user_waiting_channel.pop(uid, None)
+    user_waiting_caption.pop(uid, None)
+    user_waiting_base_caption.pop(uid, None)
+    user_waiting_vk_token[uid] = acc
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_vk_input")],
+    ])
+    await callback.message.answer(
+        f"💙 <b>Настройка VK токена для <code>{html.escape(acc)}</code></b>\n\n"
+        f"Отправьте сюда:\n"
+        f"1️⃣ Ваш <b>VK Access Token</b> (<code>vk1.a...</code>)\n"
+        f"2️⃣ Или всю URL-строку вида <code>https://oauth.vk.com/blank.html#access_token=...</code>\n\n"
+        f"<i>Права токена: video, offline, wall, groups.</i>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "cancel_vk_input")
+async def cb_cancel_vk_input(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    user_waiting_vk_token.pop(callback.from_user.id, None)
+    await callback.answer("Отменено")
+    text, kb = get_platforms_view()
+    await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
 @dp.message(Command("add_channel"))
 async def cmd_add_channel(message: types.Message):
     if not is_admin(message.from_user.id):
@@ -2602,6 +2873,60 @@ async def handle_user_text(message: types.Message):
         return
 
     user_id = message.from_user.id
+
+    # -1. Interactive VK Access Token saving via button
+    if user_id in user_waiting_vk_token:
+        acc_name = user_waiting_vk_token.pop(user_id)
+        raw_text = (message.text or "").strip()
+        tok = raw_text
+        m_tok = re.search(r"access_token=([^&\s#]+)", raw_text)
+        if m_tok:
+            tok = m_tok.group(1).strip()
+        if len(tok) < 15 or " " in tok:
+            user_waiting_vk_token[user_id] = acc_name
+            await message.reply(
+                "⚠️ Токен выглядит некорректно. Пришлите токен VK (<code>vk1.a...</code>) или полную ссылку с <code>#access_token=...</code>.",
+                parse_mode="HTML",
+            )
+            return
+        status_msg = await message.reply(f"🔍 Проверяю VK токен для <code>{html.escape(acc_name)}</code>...", parse_mode="HTML")
+        try:
+            import requests as _req
+            resp = await asyncio.to_thread(
+                _req.post,
+                "https://api.vk.ru/method/users.get",
+                data={"access_token": tok, "v": "5.199"},
+                timeout=15,
+            )
+            res_json = resp.json()
+        except Exception as req_err:
+            user_waiting_vk_token[user_id] = acc_name
+            await status_msg.edit_text(f"❌ Ошибка соединения с VK API: {html.escape(str(req_err))}")
+            return
+        if "error" in res_json:
+            err = res_json["error"]
+            user_waiting_vk_token[user_id] = acc_name
+            await status_msg.edit_text(
+                f"❌ <b>VK API отклонил токен [{err.get('error_code')}]:</b> {html.escape(str(err.get('error_msg')))}\n"
+                f"Попробуйте отправить другой токен пользователя (<code>video, offline</code>).",
+                parse_mode="HTML",
+            )
+            return
+        san = acc_name.upper().replace(".", "_").replace("-", "_")
+        _persist_bot_env_vars({f"VK_{san}_ACCESS_TOKEN": tok})
+        users = res_json.get("response") or []
+        owner = (
+            f"{users[0].get('first_name', '')} {users[0].get('last_name', '')}".strip()
+            if users
+            else acc_name
+        )
+        p_text, p_kb = get_platforms_view()
+        await status_msg.edit_text(
+            f"✅ <b>VK токен сохранён для <code>{html.escape(acc_name)}</code>!</b> (Профиль: {html.escape(owner)})\n\n" + p_text,
+            reply_markup=p_kb,
+            parse_mode="HTML",
+        )
+        return
 
     # 0. Interactive adding of Telegram channel via button
     if user_id in user_waiting_channel:
