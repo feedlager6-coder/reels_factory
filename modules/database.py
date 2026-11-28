@@ -1,7 +1,8 @@
+from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
 import hashlib
 import sqlite3
 import threading
-from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from modules.config import PROJECT_ROOT, get_logger, resolve_project_path
@@ -21,8 +22,9 @@ def compute_file_sha256(file_path: Path) -> str:
     return h.hexdigest()
 
 
-def get_db_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
-    """Returns a SQLite connection configured with safe memory pragmas and row_factory."""
+@contextmanager
+def get_db_connection(db_path: Optional[Path] = None):
+    """Context manager yielding a SQLite connection and always closing its file descriptor."""
     if db_path is None:
         db_path = DEFAULT_DB_PATH
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -30,7 +32,11 @@ def get_db_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000;")
     conn.execute("PRAGMA temp_store=MEMORY;")
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def init_db(db_path: Optional[Path] = None) -> None:
@@ -166,10 +172,11 @@ def add_video(
                         "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
                         (f"hash:{hash_scope}:{content_hash}", now),
                     )
-                    conn.execute(
-                        "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
-                        (f"hash:global:{content_hash}", now),
-                    )
+                    if hash_scope == "all":
+                        conn.execute(
+                            "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                            (f"hash:global:{content_hash}", now),
+                        )
             except Exception:
                 pass
 
@@ -239,9 +246,16 @@ def exists_content_hash(
     if not content_hash:
         return False
     scope = (platform or "all").strip().lower()
-    keys_to_check = [f"hash:{scope}:{content_hash}", f"hash:global:{content_hash}"]
-    if scope != "all":
-        keys_to_check.append(f"hash:all:{content_hash}")
+    if scope == "all":
+        keys_to_check = [
+            f"hash:all:{content_hash}",
+            f"hash:global:{content_hash}",
+            f"hash:instagram:{content_hash}",
+            f"hash:vk:{content_hash}",
+            f"hash:youtube:{content_hash}",
+        ]
+    else:
+        keys_to_check = [f"hash:{scope}:{content_hash}", f"hash:global:{content_hash}", f"hash:all:{content_hash}"]
     placeholders = ",".join(["?"] * len(keys_to_check))
     with get_db_connection(db_path) as conn:
         row = conn.execute(
@@ -446,7 +460,9 @@ def get_stats(db_path: Optional[Path] = None) -> Dict[str, int]:
             "PROCESSING": counts.get("PROCESSING", 0),
             "NEEDS_REVIEW": counts.get("NEEDS_REVIEW", 0),
             "APPROVED": counts.get("APPROVED", 0),
+            "PUBLISHING": counts.get("PUBLISHING", 0),
             "POSTED": counts.get("POSTED", 0),
+            "REJECTED": counts.get("REJECTED", 0),
             "FAILED": counts.get("FAILED", 0),
             "TOTAL": sum(counts.values()),
         }
@@ -666,18 +682,18 @@ def get_daily_posted_count(account_name: Optional[str] = None, target_date: Opti
 
 
 def get_daily_scheduled_count(account_name: Optional[str] = None, target_date: Optional[str] = None, db_path: Optional[Path] = None) -> int:
-    """Returns number of APPROVED videos scheduled for the given date (default: today MSK YYYY-MM-DD), converting UTC timestamps to MSK."""
+    """Returns number of APPROVED/PUBLISHING videos scheduled for the given date (default: today MSK YYYY-MM-DD)."""
     if target_date is None:
         target_date = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
     with get_db_connection(db_path) as conn:
         if account_name:
             cur = conn.execute(
-                "SELECT scheduled_at FROM videos WHERE status = 'APPROVED' AND scheduled_at IS NOT NULL AND account_name = ?",
+                "SELECT scheduled_at FROM videos WHERE status IN ('APPROVED', 'PUBLISHING') AND scheduled_at IS NOT NULL AND account_name = ?",
                 (account_name,),
             )
         else:
             cur = conn.execute(
-                "SELECT scheduled_at FROM videos WHERE status = 'APPROVED' AND scheduled_at IS NOT NULL"
+                "SELECT scheduled_at FROM videos WHERE status IN ('APPROVED', 'PUBLISHING') AND scheduled_at IS NOT NULL"
             )
         cnt = 0
         for r in cur.fetchall():
@@ -696,37 +712,60 @@ def get_daily_scheduled_count(account_name: Optional[str] = None, target_date: O
         return cnt
 
 
-def recover_stuck_videos(db_path: Optional[Path] = None) -> Dict[str, int]:
+def recover_stuck_videos(db_path: Optional[Path] = None, stale_minutes: Optional[int] = None) -> Dict[str, int]:
     """
-    Recovers videos stuck in intermediate states due to crashes or container restarts:
+    Recovers videos stuck in intermediate states due to crashes, restarts, or hung workers:
     - PROCESSING -> NEW (if raw_path exists, otherwise FAILED)
     - PUBLISHING -> APPROVED (so they can be safely retried)
+    When stale_minutes is set (runtime sweep), recovers only rows older than stale_minutes.
     """
     recovered_proc = 0
     failed_proc = 0
     recovered_pub = 0
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    cutoff_dt = (now_dt - timedelta(minutes=stale_minutes)) if stale_minutes is not None else None
+
+    def _is_stale(ts_str: Optional[str]) -> bool:
+        if cutoff_dt is None:
+            return True
+        if not ts_str:
+            return True
+        try:
+            dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt <= cutoff_dt
+        except Exception:
+            return True
 
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
-            proc_rows = conn.execute("SELECT id, raw_path FROM videos WHERE status = 'PROCESSING'").fetchall()
+            proc_rows = conn.execute("SELECT id, raw_path, updated_at FROM videos WHERE status = 'PROCESSING'").fetchall()
             for r in proc_rows:
+                if not _is_stale(r["updated_at"]):
+                    continue
                 vid_id = r["id"]
-                raw_path = r["raw_path"]
-                raw_p = resolve_project_path(raw_path)
+                raw_p = resolve_project_path(r["raw_path"])
                 if raw_p and raw_p.exists():
-                    conn.execute("UPDATE videos SET status = 'NEW', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (vid_id,))
+                    conn.execute("UPDATE videos SET status = 'NEW', updated_at = ? WHERE id = ?", (now_iso, vid_id))
                     recovered_proc += 1
                 else:
                     conn.execute(
-                        "UPDATE videos SET status = 'FAILED', error_msg = 'Raw input file missing after restart', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                        (vid_id,)
+                        "UPDATE videos SET status = 'FAILED', error_msg = 'Raw input file missing after restart', updated_at = ? WHERE id = ?",
+                        (now_iso, vid_id),
                     )
                     failed_proc += 1
 
-            pub_cur = conn.execute(
-                "UPDATE videos SET status = 'APPROVED', updated_at = CURRENT_TIMESTAMP WHERE status = 'PUBLISHING'"
-            )
-            recovered_pub = pub_cur.rowcount
+            pub_rows = conn.execute("SELECT id, updated_at FROM videos WHERE status = 'PUBLISHING'").fetchall()
+            for r in pub_rows:
+                if not _is_stale(r["updated_at"]):
+                    continue
+                conn.execute(
+                    "UPDATE videos SET status = 'APPROVED', updated_at = ? WHERE id = ? AND status = 'PUBLISHING'",
+                    (now_iso, r["id"]),
+                )
+                recovered_pub += 1
             conn.commit()
 
     return {
@@ -752,39 +791,41 @@ def clear_history(
 ) -> Dict[str, int]:
     """
     Purges historical test video records with specified statuses from SQLite
-    and deletes any lingering media files on disk.
+    and deletes any lingering media files on disk (outside DB_WRITE_LOCK).
     Preserves seen_sources so previously processed/rejected source keys are never re-downloaded.
     Returns dictionary with deleted count per status.
     """
     results: Dict[str, int] = {}
+    files_to_delete: List[Optional[str]] = []
     placeholders = ",".join(["?"] * len(statuses))
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
-            rows = conn.execute(
-                f"SELECT id, status, raw_path, rendered_path FROM videos WHERE status IN ({placeholders})",
-                statuses,
-            ).fetchall()
-
             if delete_files:
+                rows = conn.execute(
+                    f"SELECT raw_path, rendered_path FROM videos WHERE status IN ({placeholders})",
+                    statuses,
+                ).fetchall()
                 for r in rows:
-                    for p_key in ("raw_path", "rendered_path"):
-                        p_val = r[p_key]
-                        if p_val:
-                            try:
-                                f = resolve_project_path(p_val)
-                                if f and f.exists():
-                                    f.unlink(missing_ok=True)
-                                if f:
-                                    thumb = f.with_suffix(".thumb.jpg")
-                                    if thumb.exists():
-                                        thumb.unlink(missing_ok=True)
-                            except Exception:
-                                pass
+                    files_to_delete.extend([r["raw_path"], r["rendered_path"]])
 
             for s in statuses:
                 cur = conn.execute("DELETE FROM videos WHERE status = ?", (s,))
                 results[s] = cur.rowcount
             conn.commit()
+
+    if delete_files:
+        for p_val in files_to_delete:
+            if p_val:
+                try:
+                    f = resolve_project_path(p_val)
+                    if f and f.exists():
+                        f.unlink(missing_ok=True)
+                    if f:
+                        thumb = f.with_suffix(".thumb.jpg")
+                        if thumb.exists():
+                            thumb.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     return results
 

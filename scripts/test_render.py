@@ -33,131 +33,145 @@ def run_test_render(account_name: str = "acc1"):
 
     print(f"🟡 Using circle: {circle_path}")
 
-    # 2. Check and crop white borders if needed
-    circle_path = crop_white_borders_if_needed(circle_path)
+    # 2. Check and crop white borders if needed (use studio_cache temp dir and clean up)
+    orig_circle_path = circle_path
+    cropped_temp_path = None
+    cache_temp_dir = PROJECT_ROOT / "data" / "studio_cache"
+    cache_temp_dir.mkdir(parents=True, exist_ok=True)
+    circle_path = crop_white_borders_if_needed(circle_path, temp_dir=cache_temp_dir)
+    if circle_path != orig_circle_path:
+        cropped_temp_path = circle_path
 
-    # 3. Background path via get_available_backgrounds (filters out hidden_assets)
-    bg_candidates = get_available_backgrounds(account_name, cfg)
-    if not bg_candidates:
-        print(f"❌ No background video found for account {account_name}")
-        return None
-
-    bg_path = bg_candidates[0]
-    print(f"🏖 Using background: {bg_path}")
-
-    # 4. Banner alpha path (assets/ first, container storage)
-    banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
-    if not banner_alpha.exists():
-        cfg_banner = PROJECT_ROOT / paths.get("banner_alpha", "assets/banner_alpha.mov")
-        if cfg_banner.exists():
-            banner_alpha = cfg_banner
-        elif (PROJECT_ROOT / "data" / "banner_alpha.mov").exists():
-            banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
-
-    if not banner_alpha.exists():
-        print(f"🎬 Banner alpha not found at {banner_alpha}. Preparing on the fly...")
-        banner_green = PROJECT_ROOT / paths.get("banner_green", "assets/banner_green.mp4")
-        if banner_green.exists():
-            try:
-                from scripts.prep_banner import prep_banner
-                prep_banner(input_banner=banner_green, output_alpha=banner_alpha, test_frame=False, duration=14.0)
-            except Exception as e:
-                print(f"❌ Failed to prepare banner on the fly: {e}")
-                return None
-        else:
-            print(f"❌ Source banner_green not found at {banner_green}")
+    try:
+        # 3. Background path via get_available_backgrounds (filters out hidden_assets)
+        bg_candidates = get_available_backgrounds(account_name, cfg)
+        if not bg_candidates:
+            print(f"❌ No background video found for account {account_name}")
             return None
 
-    print(f"🎬 Using alpha banner: {banner_alpha}")
+        bg_path = bg_candidates[0]
+        print(f"🏖 Using background: {bg_path}")
 
-    # 5. Music path via get_available_music (filters out hidden_assets)
-    music_vol = float(acc_cfg.get("music_volume", 0.25))
-    music_path = None
+        # 4. Banner alpha path (assets/ first, container storage)
+        banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+        if not banner_alpha.exists():
+            cfg_banner = PROJECT_ROOT / paths.get("banner_alpha", "assets/banner_alpha.mov")
+            if cfg_banner.exists():
+                banner_alpha = cfg_banner
+            elif (PROJECT_ROOT / "data" / "banner_alpha.mov").exists():
+                banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
 
-    if music_vol > 0.0:
-        music_candidates = get_available_music(cfg)
-        if music_candidates:
-            music_path = music_candidates[0]
-            print(f"🎵 Using music: {music_path} (volume={music_vol})")
+        if not banner_alpha.exists():
+            print(f"🎬 Banner alpha not found at {banner_alpha}. Preparing on the fly...")
+            banner_green = PROJECT_ROOT / paths.get("banner_green", "assets/banner_green.mp4")
+            if banner_green.exists():
+                try:
+                    from scripts.prep_banner import prep_banner
+                    prep_banner(input_banner=banner_green, output_alpha=banner_alpha, test_frame=False, duration=14.0)
+                except Exception as e:
+                    print(f"❌ Failed to prepare banner on the fly: {e}")
+                    return None
+            else:
+                print(f"❌ Source banner_green not found at {banner_green}")
+                return None
+
+        print(f"🎬 Using alpha banner: {banner_alpha}")
+
+        # 5. Music path via get_available_music (filters out hidden_assets)
+        music_vol = float(acc_cfg.get("music_volume", 0.25))
+        music_path = None
+
+        if music_vol > 0.0:
+            music_candidates = get_available_music(cfg)
+            if music_candidates:
+                music_path = music_candidates[0]
+                print(f"🎵 Using music: {music_path} (volume={music_vol})")
+            else:
+                print("ℹ️ No music tracks found, rendering without music.")
+                print(f"⚠️ No music files found; proceeding with voice audio only.")
         else:
-            print("ℹ️ No music tracks found, rendering without music.")
-            print(f"⚠️ No music files found; proceeding with voice audio only.")
-    else:
-        print(f"🔇 Music disabled (volume={music_vol}); rendering voice audio only.")
+            print(f"🔇 Music disabled (volume={music_vol}); rendering voice audio only.")
 
-    # 6. Mask
-    circle_size = acc_cfg.get("circle_size", 800)
-    shape = acc_cfg.get("shape", "circle")
-    corner_radius = acc_cfg.get("corner_radius", 120)
-    masks_dir = PROJECT_ROOT / paths.get("masks_dir", "assets/masks")
-    mask_path = masks_dir / f"mask_{shape}_{circle_size}_{corner_radius}.png"
-    ensure_mask(mask_path, shape=shape, size=circle_size, radius=corner_radius)
-    print(f"⚪ Mask ready: {mask_path}")
+        # 6. Mask
+        circle_size = int(acc_cfg.get("circle_size", 800))
+        circle_size_even = circle_size - (circle_size % 2)
+        shape = acc_cfg.get("shape", "circle")
+        corner_radius = int(acc_cfg.get("corner_radius", 120))
+        masks_dir = PROJECT_ROOT / paths.get("masks_dir", "assets/masks")
+        mask_path = masks_dir / f"mask_{shape}_{circle_size_even}_{corner_radius}.png"
+        ensure_mask(mask_path, shape=shape, size=circle_size_even, radius=corner_radius)
+        print(f"⚪ Mask ready: {mask_path}")
 
-    # 7. Output path & Volume protection cleanup
-    rendered_dir = PROJECT_ROOT / paths.get("rendered_dir", "data/rendered")
-    rendered_dir.mkdir(parents=True, exist_ok=True)
-    cleanup_old_test_renders(rendered_dir, keep_count=3)
-    out_path = rendered_dir / f"test_reel_{int(time.time())}.mp4"
+        # 7. Output path & Volume protection cleanup
+        rendered_dir = PROJECT_ROOT / paths.get("rendered_dir", "data/rendered")
+        rendered_dir.mkdir(parents=True, exist_ok=True)
+        cleanup_old_test_renders(rendered_dir, keep_count=3)
+        out_path = rendered_dir / f"test_reel_{int(time.time())}.mp4"
 
-    # Profile parameters
-    banner_y = acc_cfg.get("banner_y", 140)
-    banner_scale = float(acc_cfg.get("banner_scale", 1.0))
-    banner_x_offset = int(acc_cfg.get("banner_x_offset", 0))
-    circle_y = acc_cfg.get("circle_y", 680)
-    circle_x_offset = int(acc_cfg.get("circle_x_offset", 0))
-    circle_border_px = int(acc_cfg.get("circle_border_px", 3))
-    circle_shadow = bool(acc_cfg.get("circle_shadow", True))
-    bg_dim = float(acc_cfg.get("bg_dim", 0.15))
-    bg_blur = int(acc_cfg.get("bg_blur", 0))
-    trim_start_silence = bool(acc_cfg.get("trim_start_silence", False))
-    music_start_offset = float(acc_cfg.get("music_start_offset", 0.0))
-    auto_music_by_loudness = bool(acc_cfg.get("auto_music_by_loudness", False))
-    loudness_threshold_db = float(acc_cfg.get("loudness_threshold_db", -28.0))
-    ducking_strength = int(acc_cfg.get("ducking_strength", 4))
-    end_fade_video = float(acc_cfg.get("end_fade_video", 0.0))
-    end_fade_audio = float(acc_cfg.get("end_fade_audio", 0.4))
-    uniquify_enabled = bool(acc_cfg.get("uniquify_enabled", True))
-    mirror_circle = bool(acc_cfg.get("mirror_circle", False))
+        # Profile parameters
+        banner_y = acc_cfg.get("banner_y", 140)
+        banner_scale = float(acc_cfg.get("banner_scale", 1.0))
+        banner_x_offset = int(acc_cfg.get("banner_x_offset", 0))
+        circle_y = acc_cfg.get("circle_y", 680)
+        circle_x_offset = int(acc_cfg.get("circle_x_offset", 0))
+        circle_border_px = int(acc_cfg.get("circle_border_px", 3))
+        circle_shadow = bool(acc_cfg.get("circle_shadow", True))
+        bg_dim = float(acc_cfg.get("bg_dim", 0.15))
+        bg_blur = int(acc_cfg.get("bg_blur", 0))
+        trim_start_silence = bool(acc_cfg.get("trim_start_silence", False))
+        music_start_offset = float(acc_cfg.get("music_start_offset", 0.0))
+        auto_music_by_loudness = bool(acc_cfg.get("auto_music_by_loudness", False))
+        loudness_threshold_db = float(acc_cfg.get("loudness_threshold_db", -28.0))
+        ducking_strength = int(acc_cfg.get("ducking_strength", 4))
+        end_fade_video = float(acc_cfg.get("end_fade_video", 0.0))
+        end_fade_audio = float(acc_cfg.get("end_fade_audio", 0.4))
+        uniquify_enabled = bool(acc_cfg.get("uniquify_enabled", True))
+        mirror_circle = bool(acc_cfg.get("mirror_circle", False))
 
-    print(f"\n🚀 Starting FFmpeg Reel Render for profile [{account_name}]...")
-    print(f"   Banner: y={banner_y}, scale={banner_scale}, offset_x={banner_x_offset}")
-    print(f"   Circle: size={circle_size}, y={circle_y}, offset_x={circle_x_offset}, shape={shape}, border={circle_border_px}px, shadow={circle_shadow}")
-    print(f"   Background: dim={bg_dim}, blur={bg_blur}")
-    print(f"   Audio: music_vol={music_vol}, offset={music_start_offset}s, auto_music={auto_music_by_loudness} (thresh={loudness_threshold_db}dB), ducking={ducking_strength}:1")
-    print(f"   Fades: video_fade={end_fade_video}s, audio_fade={end_fade_audio}s")
+        print(f"\n🚀 Starting FFmpeg Reel Render for profile [{account_name}]...")
+        print(f"   Banner: y={banner_y}, scale={banner_scale}, offset_x={banner_x_offset}")
+        print(f"   Circle: size={circle_size}, y={circle_y}, offset_x={circle_x_offset}, shape={shape}, border={circle_border_px}px, shadow={circle_shadow}")
+        print(f"   Background: dim={bg_dim}, blur={bg_blur}")
+        print(f"   Audio: music_vol={music_vol}, offset={music_start_offset}s, auto_music={auto_music_by_loudness} (thresh={loudness_threshold_db}dB), ducking={ducking_strength}:1")
+        print(f"   Fades: video_fade={end_fade_video}s, audio_fade={end_fade_audio}s")
 
-    t0 = time.time()
-    rendered = render_reel(
-        circle_path=circle_path,
-        bg_path=bg_path,
-        banner_alpha_path=banner_alpha,
-        music_path=music_path,
-        output_path=out_path,
-        mask_path=mask_path,
-        banner_y=banner_y,
-        banner_scale=banner_scale,
-        banner_x_offset=banner_x_offset,
-        circle_size=circle_size,
-        circle_y=circle_y,
-        circle_x_offset=circle_x_offset,
-        shape=shape,
-        corner_radius=corner_radius,
-        circle_border_px=circle_border_px,
-        circle_shadow=circle_shadow,
-        bg_dim=bg_dim,
-        bg_blur=bg_blur,
-        trim_start_silence=trim_start_silence,
-        music_volume=music_vol,
-        ducking_strength=ducking_strength,
-        music_start_offset=music_start_offset,
-        auto_music_by_loudness=auto_music_by_loudness,
-        loudness_threshold_db=loudness_threshold_db,
-        end_fade_video=end_fade_video,
-        end_fade_audio=end_fade_audio,
-        uniquify_enabled=uniquify_enabled,
-        mirror_circle=mirror_circle,
-    )
+        t0 = time.time()
+        rendered = render_reel(
+            circle_path=circle_path,
+            bg_path=bg_path,
+            banner_alpha_path=banner_alpha,
+            music_path=music_path,
+            output_path=out_path,
+            mask_path=mask_path,
+            banner_y=banner_y,
+            banner_scale=banner_scale,
+            banner_x_offset=banner_x_offset,
+            circle_size=circle_size,
+            circle_y=circle_y,
+            circle_x_offset=circle_x_offset,
+            shape=shape,
+            corner_radius=corner_radius,
+            circle_border_px=circle_border_px,
+            circle_shadow=circle_shadow,
+            bg_dim=bg_dim,
+            bg_blur=bg_blur,
+            trim_start_silence=trim_start_silence,
+            music_volume=music_vol,
+            ducking_strength=ducking_strength,
+            music_start_offset=music_start_offset,
+            auto_music_by_loudness=auto_music_by_loudness,
+            loudness_threshold_db=loudness_threshold_db,
+            end_fade_video=end_fade_video,
+            end_fade_audio=end_fade_audio,
+            uniquify_enabled=uniquify_enabled,
+            mirror_circle=mirror_circle,
+        )
+    finally:
+        if cropped_temp_path and cropped_temp_path != orig_circle_path:
+            try:
+                cropped_temp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
     t_dur = time.time() - t0
     cleanup_old_test_renders(rendered_dir, keep_count=3)
     print(f"✅ Render finished in {t_dur:.1f}s: {rendered}")

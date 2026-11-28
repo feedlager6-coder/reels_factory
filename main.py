@@ -102,11 +102,16 @@ async def render_worker_loop():
 
     while True:
         vid_id = None
+        rendered_file: Optional[Path] = None
         try:
             cfg = load_config()
             new_videos = get_videos_by_status("NEW")
 
             if not new_videos:
+                # Periodically recover any PROCESSING/PUBLISHING rows stuck >20m at runtime
+                if int(time.time()) % 60 < 5:
+                    from modules.database import recover_stuck_videos
+                    await asyncio.to_thread(recover_stuck_videos, None, 20)
                 await asyncio.sleep(5)
                 continue
 
@@ -125,8 +130,12 @@ async def render_worker_loop():
             logger.info(f"⏳ [Render Worker] Starting render for Video #{vid_id} (profile: {acc_name})...")
             update_video(vid_id, status="PROCESSING")
 
-            # Resolve account profile configuration
-            acc_cfg = cfg.get("accounts", {}).get(acc_name, {})
+            # Resolve account profile configuration (null-safe)
+            accs_dict = (cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}
+            acc_cfg = accs_dict.get(acc_name)
+            if not isinstance(acc_cfg, dict):
+                acc_cfg = {}
+            paths_dict = (cfg.get("paths") or {}) if isinstance(cfg, dict) else {}
             bg_candidates = get_available_backgrounds(acc_name, cfg)
 
             if not bg_candidates:
@@ -140,7 +149,7 @@ async def render_worker_loop():
             # Banner Alpha (assets/ first, container storage, not on 500MB Volume)
             banner_alpha_path = PROJECT_ROOT / "assets" / "banner_alpha.mov"
             if not banner_alpha_path.exists():
-                banner_alpha_cfg = PROJECT_ROOT / cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
+                banner_alpha_cfg = PROJECT_ROOT / (paths_dict.get("banner_alpha") or "assets/banner_alpha.mov")
                 if banner_alpha_cfg.exists():
                     banner_alpha_path = banner_alpha_cfg
 
@@ -162,16 +171,18 @@ async def render_worker_loop():
             else:
                 logger.info(f"🔇 Music disabled (volume={music_vol}); Video #{vid_id} rendering voice audio only.")
 
-            # Output path
+            # Output path (even circle size matches renderer scaling & mask)
             timestamp_str = int(time.time())
             output_path = rendered_dir / f"reel_{acc_name}_{vid_id}_{timestamp_str}.mp4"
-            mask_path = masks_dir / f"mask_{acc_cfg.get('shape', 'circle')}_{acc_cfg.get('circle_size', 800)}_{acc_cfg.get('corner_radius', 120)}.png"
+            raw_csize = int(acc_cfg.get("circle_size", 800) or 800)
+            even_csize = max(2, (raw_csize // 2) * 2)
+            mask_path = masks_dir / f"mask_{acc_cfg.get('shape', 'circle')}_{even_csize}_{acc_cfg.get('corner_radius', 120)}.png"
 
             # Check free disk space before running FFmpeg to prevent crash / disk I/O error
             vbreak = get_volume_breakdown()
             if vbreak.get("free_mb", 500) < 60:
                 logger.warning(f"⚠️ Low disk space before render ({vbreak.get('free_mb')} MB free). Triggering cleanup...")
-                cleanup_volume_storage()
+                await asyncio.to_thread(cleanup_volume_storage)
                 vbreak = get_volume_breakdown()
 
             if vbreak.get("free_mb", 500) < 50:
@@ -188,11 +199,12 @@ async def render_worker_loop():
                 await asyncio.sleep(60)
                 continue
 
-            # Execute FFmpeg render in separate thread to avoid blocking asyncio loop
+            # Execute FFmpeg render in separate thread with timeout so hung FFmpeg never freezes worker
             t0 = time.time()
             async with RENDER_LOCK:
-                rendered_file = await asyncio.to_thread(
-                    render_reel,
+                rendered_file = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        render_reel,
                     circle_path=raw_path,
                     bg_path=bg_path,
                     banner_alpha_path=banner_alpha_path,
@@ -221,9 +233,19 @@ async def render_worker_loop():
                     end_fade_audio=float(acc_cfg.get("end_fade_audio", 0.4)),
                     uniquify_enabled=bool(acc_cfg.get("uniquify_enabled", True)),
                     mirror_circle=bool(acc_cfg.get("mirror_circle", False)),
-                )
+                ),
+                timeout=300,
+            )
             render_elapsed = time.time() - t0
             logger.info(f"✨ Video #{vid_id} rendered in {render_elapsed:.1f}s -> {rendered_file.name}")
+
+            # Check if admin rejected this video while it was rendering
+            cur_rec = get_video_by_id(vid_id)
+            if cur_rec and cur_rec.get("status") == "REJECTED":
+                logger.info(f"🗑️ Video #{vid_id} was rejected mid-render; discarding rendered file.")
+                if rendered_file and rendered_file.exists():
+                    rendered_file.unlink(missing_ok=True)
+                continue
 
             # Run Quality Review
             dur = await asyncio.to_thread(get_duration, rendered_file)
@@ -232,9 +254,19 @@ async def render_worker_loop():
 
             # Reload config AFTER FFmpeg/QA so mid-render changes (autopilot off, posts_per_day) apply immediately
             cfg = load_config()
-            acc_cfg = cfg.get("accounts", {}).get(acc_name, {})
-            autopilot = bool(cfg.get("autopilot", False) or cfg.get("telegram", {}).get("autopilot", False))
+            accs_after = (cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}
+            acc_cfg = accs_after.get(acc_name) if isinstance(accs_after.get(acc_name), dict) else {}
+            tg_after = (cfg.get("telegram") or {}) if isinstance(cfg, dict) else {}
+            autopilot = bool(cfg.get("autopilot", False) or tg_after.get("autopilot", False))
             is_manual_forward = str(vid.get("source_key") or "").startswith("fwd_")
+
+            def _log_bg_task(t: asyncio.Task) -> None:
+                try:
+                    exc = t.exception()
+                    if exc:
+                        logger.warning(f"Background notification task failed: {exc}")
+                except asyncio.CancelledError:
+                    pass
 
             if qa.get("passed"):
                 # Clean up source raw file immediately after QA pass to protect 500 MB Volume
@@ -263,7 +295,8 @@ async def render_worker_loop():
                         if bot:
                             updated_rec = get_video_by_id(vid_id)
                             if updated_rec:
-                                asyncio.create_task(send_autopilot_forward_notice(bot, updated_rec))
+                                t_notif = asyncio.create_task(send_autopilot_forward_notice(bot, updated_rec))
+                                t_notif.add_done_callback(_log_bg_task)
                 else:
                     update_video(
                         vid_id,
@@ -279,7 +312,8 @@ async def render_worker_loop():
                         if bot:
                             updated_rec = get_video_by_id(vid_id)
                             if updated_rec:
-                                asyncio.create_task(send_video_for_review(bot, updated_rec))
+                                t_rev = asyncio.create_task(send_video_for_review(bot, updated_rec))
+                                t_rev.add_done_callback(_log_bg_task)
             elif qa.get("status") == "NEEDS_REVIEW":
                 caption = _resolve_render_caption(vid, acc_cfg, cfg, qa)
                 update_video(
@@ -296,9 +330,15 @@ async def render_worker_loop():
                     if bot:
                         updated_rec = get_video_by_id(vid_id)
                         if updated_rec:
-                            asyncio.create_task(send_video_for_review(bot, updated_rec))
+                            t_rev = asyncio.create_task(send_video_for_review(bot, updated_rec))
+                            t_rev.add_done_callback(_log_bg_task)
             else:
                 fail_reason = qa.get("reason") or "QA failed"
+                if rendered_file and rendered_file.exists():
+                    try:
+                        rendered_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 update_video(
                     vid_id,
                     status="FAILED",
@@ -317,6 +357,11 @@ async def render_worker_loop():
 
         except Exception as e:
             logger.error(f"💥 Error in render worker: {e}", exc_info=True)
+            if rendered_file and rendered_file.exists():
+                try:
+                    rendered_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
             if vid_id is not None:
                 try:
                     update_video(vid_id, status="FAILED", error_msg=str(e)[:500])
@@ -414,10 +459,11 @@ async def daily_report_worker_loop():
             if now_msk.hour == 23 and last_sent_date != today_str:
                 from modules.bot_control import get_daily_summary_text
 
-                report = get_daily_summary_text()
-                await send_telegram_alert(f"🏁 <b>Итоги дня (23:00 МСК):</b>\n\n{report}")
-                last_sent_date = today_str
-                logger.info(f"📊 Daily summary report sent for {today_str} at 23:00 MSK")
+                report = await asyncio.to_thread(get_daily_summary_text)
+                sent_ok = await send_telegram_alert(f"🏁 <b>Итоги дня (23:00 МСК):</b>\n\n{report}")
+                if sent_ok is not False:
+                    last_sent_date = today_str
+                    logger.info(f"📊 Daily summary report sent for {today_str} at 23:00 MSK")
         except Exception as e:
             logger.error(f"Error in daily report worker: {e}")
         await asyncio.sleep(300)
@@ -425,16 +471,19 @@ async def daily_report_worker_loop():
 
 async def run_collector_iteration(last_empty_alert_ts: float = 0.0, last_manual_off_alert_ts: float = 0.0):
     """Executes one collector check cycle; auto-enables channel collection when autopilot is active unless manually disabled."""
-    from modules.config import save_config
     cfg = load_config()
-    tg_cfg = cfg.setdefault("telegram", {})
+    tg_cfg = cfg.get("telegram")
+    if not isinstance(tg_cfg, dict):
+        tg_cfg = {}
+        cfg["telegram"] = tg_cfg
     autopilot = bool(cfg.get("autopilot", False) or tg_cfg.get("autopilot", False))
     collect_enabled = bool(tg_cfg.get("channel_collection_enabled", False))
     manual_off = bool(tg_cfg.get("channel_collection_manual_off", False))
 
     if autopilot and not collect_enabled and not manual_off:
         tg_cfg["channel_collection_enabled"] = True
-        save_config(cfg)
+        import modules.config as _cfg_mod
+        _cfg_mod.save_config(cfg)
         collect_enabled = True
         logger.info("⚡ [Collector Task] Autopilot is ON — automatically enabling Telegram channel collection.")
 
@@ -503,7 +552,7 @@ async def main():
 
     # 0. Ensure persistent volume directories exist and purge heavy volume files
     ensure_data_dirs()
-    clean_res = cleanup_volume_storage()
+    clean_res = await asyncio.to_thread(cleanup_volume_storage)
     if clean_res.get("freed_mb", 0) > 0:
         logger.info(f"🧹 Volume cleaned on startup: freed {clean_res['freed_mb']} MB ({len(clean_res.get('cleaned_files', []))} files)")
     vol_stats = get_volume_stats()
@@ -529,7 +578,7 @@ async def main():
         logger.info(f"🔄 Recovered stuck videos on startup: {rec_res}")
 
     # 3. Initial local scan
-    scan_count = scan_input_local()
+    scan_count = await asyncio.to_thread(scan_input_local)
     if scan_count > 0:
         logger.info(f"📥 Initial local scan added {scan_count} videos to queue.")
 
@@ -544,11 +593,14 @@ async def main():
         access_log=False,
     )
     server = uvicorn.Server(server_config)
+    server_task = asyncio.create_task(server.serve())
 
-    # 5. Prepare task list (with async banner prep)
+    # Wait for banner_alpha before starting render_worker_loop so renders never see a missing/partial banner
+    await ensure_banner_prepared()
+
+    # 5. Prepare worker tasks
     tasks = [
-        asyncio.create_task(server.serve()),
-        asyncio.create_task(ensure_banner_prepared()),
+        server_task,
         asyncio.create_task(render_worker_loop()),
         asyncio.create_task(publisher_worker_loop()),
         asyncio.create_task(local_scanner_loop()),
@@ -570,13 +622,20 @@ async def main():
 
     logger.info("✅ All Reels Factory services are running smoothly.")
 
-    # Wait for all background tasks
+    # Wait until server exits or a critical task fails, then cancel siblings cleanly
     try:
-        await asyncio.gather(*tasks)
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for d in done:
+            exc = d.exception()
+            if exc:
+                logger.error(f"💥 Critical service exited with error: {exc}", exc_info=exc)
     except (asyncio.CancelledError, KeyboardInterrupt):
         logger.info("🛑 Shutting down Reels Factory...")
+    finally:
         for t in tasks:
-            t.cancel()
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":

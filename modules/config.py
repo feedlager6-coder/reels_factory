@@ -161,6 +161,7 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
         rendered_dir = resolved / "rendered"
         now_ts = time.time()
         if rendered_dir.exists():
+            rendered_db_ok = True
             try:
                 has_active_render = False
                 try:
@@ -182,53 +183,54 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
                                 active_rendered.add(p_obj.resolve())
                                 if not p_obj.is_absolute():
                                     active_rendered.add((PROJECT_ROOT / p_obj).resolve())
-                except Exception:
-                    pass
+                except Exception as db_err:
+                    rendered_db_ok = False
+                    logging.getLogger("reels_factory").warning(f"Skipping rendered cleanup due to DB error: {db_err}")
 
-                # Protect last 3 test_reel_*.mp4 files from deletion
-                test_reels = sorted(
-                    [f for f in rendered_dir.glob("test_reel_*.mp4") if f.is_file()],
-                    key=lambda x: x.stat().st_mtime,
-                    reverse=True,
-                )
-                for tr in test_reels[:3]:
-                    active_rendered.add(tr.resolve())
+                if rendered_db_ok:
+                    # Protect last 3 test_reel_*.mp4 files from deletion
+                    test_reels = sorted(
+                        [f for f in rendered_dir.glob("test_reel_*.mp4") if f.is_file()],
+                        key=lambda x: x.stat().st_mtime,
+                        reverse=True,
+                    )
+                    for tr in test_reels[:3]:
+                        active_rendered.add(tr.resolve())
 
-                for f in rendered_dir.glob("*.mp4"):
-                    try:
-                        resolved_f = f.resolve()
-                        if resolved_f in active_rendered:
-                            continue
-                        if has_active_render and not f.name.startswith("test_reel_"):
-                            continue
-                        # Protect any rendered file created or touched within grace window
-                        if grace_sec > 0 and (now_ts - f.stat().st_mtime) < grace_sec:
-                            continue
+                    for f in rendered_dir.glob("*.mp4"):
+                        try:
+                            resolved_f = f.resolve()
+                            if resolved_f in active_rendered:
+                                continue
+                            # Keep very fresh files (<120s) even when force=True during active render
+                            min_protect = max(grace_sec, 120) if has_active_render else grace_sec
+                            if min_protect > 0 and (now_ts - f.stat().st_mtime) < min_protect:
+                                continue
 
-                        sz = f.stat().st_size
-                        f.unlink()
-                        # Clean associated thumbnail if present
-                        thumb = f.with_suffix(".thumb.jpg")
-                        if thumb.exists():
-                            thumb.unlink(missing_ok=True)
-                        freed_bytes += sz
-                        cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
-                    except Exception:
-                        pass
-
-                # Clean orphaned .thumb.jpg files (if corresponding .mp4 is missing)
-                for thumb in rendered_dir.glob("*.thumb.jpg"):
-                    try:
-                        base_name = thumb.name[:-10]
-                        cand1 = thumb.parent / (base_name + ".mp4")
-                        cand2 = thumb.with_suffix("")
-                        if not cand1.exists() and not cand2.exists():
-                            sz = thumb.stat().st_size
-                            thumb.unlink()
+                            sz = f.stat().st_size
+                            f.unlink()
+                            # Clean associated thumbnail if present
+                            thumb = f.with_suffix(".thumb.jpg")
+                            if thumb.exists():
+                                thumb.unlink(missing_ok=True)
                             freed_bytes += sz
-                            cleaned_files.append({"path": str(thumb), "size_mb": round(sz / (1024 * 1024), 2)})
-                    except Exception:
-                        pass
+                            cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+                        except Exception:
+                            pass
+
+                    # Clean orphaned .thumb.jpg files (if corresponding .mp4 is missing)
+                    for thumb in rendered_dir.glob("*.thumb.jpg"):
+                        try:
+                            base_name = thumb.name[:-10]
+                            cand1 = thumb.parent / (base_name + ".mp4")
+                            cand2 = thumb.with_suffix("")
+                            if not cand1.exists() and not cand2.exists():
+                                sz = thumb.stat().st_size
+                                thumb.unlink()
+                                freed_bytes += sz
+                                cleaned_files.append({"path": str(thumb), "size_mb": round(sz / (1024 * 1024), 2)})
+                        except Exception:
+                            pass
             except Exception:
                 pass
 
@@ -237,6 +239,7 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
         # and any raw files younger than 10 minutes
         raw_dir = resolved / "raw"
         if raw_dir.exists():
+            raw_db_ok = True
             try:
                 try:
                     from modules.database import get_db_connection
@@ -251,24 +254,26 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
                                 active_raw.add(p_obj.resolve())
                                 if not p_obj.is_absolute():
                                     active_raw.add((PROJECT_ROOT / p_obj).resolve())
-                except Exception:
-                    pass
+                except Exception as db_err:
+                    raw_db_ok = False
+                    logging.getLogger("reels_factory").warning(f"Skipping raw cleanup due to DB error: {db_err}")
 
-                for pattern in ("*.mp4", "*.mov"):
-                    for f in raw_dir.glob(pattern):
-                        try:
-                            resolved_f = f.resolve()
-                            if resolved_f in active_raw:
-                                continue
-                            if grace_sec > 0 and (now_ts - f.stat().st_mtime) < grace_sec:
-                                continue
+                if raw_db_ok:
+                    for pattern in ("*.mp4", "*.mov"):
+                        for f in raw_dir.glob(pattern):
+                            try:
+                                resolved_f = f.resolve()
+                                if resolved_f in active_raw:
+                                    continue
+                                if grace_sec > 0 and (now_ts - f.stat().st_mtime) < grace_sec:
+                                    continue
 
-                            sz = f.stat().st_size
-                            f.unlink()
-                            freed_bytes += sz
-                            cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
-                        except Exception:
-                            pass
+                                sz = f.stat().st_size
+                                f.unlink()
+                                freed_bytes += sz
+                                cleaned_files.append({"path": str(f), "size_mb": round(sz / (1024 * 1024), 2)})
+                            except Exception:
+                                pass
             except Exception:
                 pass
 
@@ -297,7 +302,7 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
         # 6. Safety catch: remove large temporary files (> 25 MB) on volume
         # NEVER delete active rendered videos, raw queue circles, databases, user assets, or fresh files (< 10 min)!
         try:
-            protected_dirs = {"backgrounds", "music", "fonts", "covers", "assets", "uploads", "input_local"}
+            protected_dirs = {"backgrounds", "music", "fonts", "covers", "assets", "uploads", "input_local", "rendered", "raw"}
             for f in resolved.rglob("*"):
                 if f.is_file():
                     res_path = f.resolve()
@@ -325,11 +330,11 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
             try:
                 with open(vol_config, "r", encoding="utf-8") as f:
                     vcfg = yaml.safe_load(f) or {}
-                paths = vcfg.get("paths", {})
-                if "data/banner_alpha" in paths.get("banner_alpha", ""):
+                paths = vcfg.get("paths") or {}
+                if isinstance(paths, dict) and "data/banner_alpha" in str(paths.get("banner_alpha") or ""):
                     paths["banner_alpha"] = "assets/banner_alpha.mov"
-                    with open(vol_config, "w", encoding="utf-8") as f:
-                        yaml.safe_dump(vcfg, f, allow_unicode=True, sort_keys=False)
+                    vcfg["paths"] = paths
+                    save_config(vcfg, vol_config)
             except Exception:
                 pass
 
@@ -608,8 +613,7 @@ def get_config_path() -> Path:
                     base_cfg = yaml.safe_load(f) or {}
 
                 if _deep_merge_missing_keys(user_cfg, base_cfg):
-                    with open(active_cfg, "w", encoding="utf-8") as f:
-                        yaml.safe_dump(user_cfg, f, allow_unicode=True, sort_keys=False)
+                    save_config(user_cfg, active_cfg)
             except Exception as e:
                 logging.getLogger("reels_factory").warning(f"Config merge warning: {e}")
 
@@ -661,7 +665,7 @@ def get_telegram_channels(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
     """Returns clean list of monitored telegram channels."""
     if cfg is None:
         cfg = load_config()
-    channels = cfg.get("telegram", {}).get("channels", [])
+    channels = (cfg.get("telegram") or {}).get("channels", [])
     if isinstance(channels, list):
         return [str(c).strip().lstrip("@") for c in channels if str(c).strip()]
     return []
@@ -686,9 +690,9 @@ def add_telegram_channel(channel: str) -> bool:
     if not clean:
         return False
     cfg = load_config()
-    if "telegram" not in cfg or not isinstance(cfg["telegram"], dict):
+    if not isinstance(cfg.get("telegram"), dict):
         cfg["telegram"] = {}
-    channels = list(cfg["telegram"].get("channels", []))
+    channels = list(cfg["telegram"].get("channels") or [])
     cleaned_existing = [_canonicalize_channel_entry(c) for c in channels]
     if clean not in cleaned_existing:
         channels.append(clean)
@@ -699,14 +703,13 @@ def add_telegram_channel(channel: str) -> bool:
             if root_cfg_path.exists():
                 with open(root_cfg_path, "r", encoding="utf-8") as f:
                     root_data = yaml.safe_load(f) or {}
-                if "telegram" not in root_data:
+                if not isinstance(root_data.get("telegram"), dict):
                     root_data["telegram"] = {}
-                root_channels = list(root_data["telegram"].get("channels", []))
+                root_channels = list(root_data["telegram"].get("channels") or [])
                 if clean not in [_canonicalize_channel_entry(c) for c in root_channels]:
                     root_channels.append(clean)
                     root_data["telegram"]["channels"] = root_channels
-                    with open(root_cfg_path, "w", encoding="utf-8") as f:
-                        yaml.safe_dump(root_data, f, allow_unicode=True, sort_keys=False)
+                    save_config(root_data, root_cfg_path)
         except Exception:
             pass
         return True
@@ -717,9 +720,9 @@ def remove_telegram_channel(channel: str) -> bool:
     """Removes a telegram channel from config.yaml and saves it."""
     clean = _canonicalize_channel_entry(channel)
     cfg = load_config()
-    if "telegram" not in cfg or not isinstance(cfg["telegram"], dict):
+    if not isinstance(cfg.get("telegram"), dict):
         return False
-    channels = list(cfg["telegram"].get("channels", []))
+    channels = list(cfg["telegram"].get("channels") or [])
     new_channels = [c for c in channels if _canonicalize_channel_entry(c) != clean]
     if len(new_channels) != len(channels):
         cfg["telegram"]["channels"] = new_channels
@@ -729,12 +732,12 @@ def remove_telegram_channel(channel: str) -> bool:
             if root_cfg_path.exists():
                 with open(root_cfg_path, "r", encoding="utf-8") as f:
                     root_data = yaml.safe_load(f) or {}
-                if "telegram" in root_data and "channels" in root_data["telegram"]:
-                    root_data["telegram"]["channels"] = [
-                        c for c in root_data["telegram"]["channels"] if _canonicalize_channel_entry(c) != clean
+                tg_root = root_data.get("telegram")
+                if isinstance(tg_root, dict) and isinstance(tg_root.get("channels"), list):
+                    tg_root["channels"] = [
+                        c for c in tg_root["channels"] if _canonicalize_channel_entry(c) != clean
                     ]
-                    with open(root_cfg_path, "w", encoding="utf-8") as f:
-                        yaml.safe_dump(root_data, f, allow_unicode=True, sort_keys=False)
+                    save_config(root_data, root_cfg_path)
         except Exception:
             pass
         return True
@@ -753,12 +756,12 @@ def get_hidden_assets(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, list]:
     """Returns dictionary with lists of hidden backgrounds and music."""
     if cfg is None:
         cfg = load_config()
-    ha = cfg.get("hidden_assets", {})
+    ha = cfg.get("hidden_assets")
     if not isinstance(ha, dict):
         ha = {}
     return {
-        "backgrounds": list(ha.get("backgrounds", [])),
-        "music": list(ha.get("music", [])),
+        "backgrounds": list(ha.get("backgrounds") or []),
+        "music": list(ha.get("music") or []),
     }
 
 
@@ -768,9 +771,9 @@ def add_hidden_asset(asset_type: str, asset_identifier: str) -> None:
     to hidden_assets in data/config.yaml (persistent Volume), so it never appears again across redeploys.
     """
     cfg = load_config()
-    if "hidden_assets" not in cfg or not isinstance(cfg["hidden_assets"], dict):
+    if not isinstance(cfg.get("hidden_assets"), dict):
         cfg["hidden_assets"] = {"backgrounds": [], "music": []}
-    if asset_type not in cfg["hidden_assets"]:
+    if not isinstance(cfg["hidden_assets"].get(asset_type), list):
         cfg["hidden_assets"][asset_type] = []
 
     norm_path = asset_identifier.replace("\\", "/").strip()
@@ -823,10 +826,13 @@ def get_available_backgrounds(account_name: str, cfg: Optional[Dict[str, Any]] =
     if cfg is None:
         cfg = load_config()
 
-    acc_cfg = cfg.get("accounts", {}).get(account_name, {})
+    accs_dict = cfg.get("accounts") or {}
+    acc_cfg = accs_dict.get(account_name)
+    if not isinstance(acc_cfg, dict):
+        acc_cfg = {}
     dirs = [
         PROJECT_ROOT / "data" / "uploads" / "backgrounds" / account_name,
-        PROJECT_ROOT / acc_cfg.get("bg_dir", f"assets/backgrounds/{account_name}"),
+        PROJECT_ROOT / (acc_cfg.get("bg_dir") or f"assets/backgrounds/{account_name}"),
         PROJECT_ROOT / "assets" / "backgrounds" / account_name,
     ]
 
@@ -862,9 +868,10 @@ def get_available_music(cfg: Optional[Dict[str, Any]] = None) -> List[Path]:
     if cfg is None:
         cfg = load_config()
 
+    paths_dict = cfg.get("paths") or {}
     dirs = [
         PROJECT_ROOT / "data" / "uploads" / "music",
-        PROJECT_ROOT / cfg.get("paths", {}).get("music_dir", "assets/music"),
+        PROJECT_ROOT / (paths_dict.get("music_dir") or "assets/music"),
         PROJECT_ROOT / "assets" / "music",
     ]
 
@@ -988,21 +995,24 @@ def get_effective_cover_path(
     # 2. Account-specific
     acc = account_name or (video_record.get("account_name") if video_record else None)
     if acc:
-        acc_cfg = cfg.get("accounts", {}).get(acc, {})
-        if acc_cfg.get("cover_path"):
+        acc_cfg = (cfg.get("accounts") or {}).get(acc) or {}
+        if isinstance(acc_cfg, dict) and acc_cfg.get("cover_path"):
             candidates.append(acc_cfg["cover_path"])
 
     # 3. Global default cover
     if cfg.get("default_cover"):
         candidates.append(cfg["default_cover"])
-    paths_dict = cfg.get("paths", {})
-    if paths_dict.get("default_cover"):
+    paths_dict = cfg.get("paths") or {}
+    if isinstance(paths_dict, dict) and paths_dict.get("default_cover"):
         candidates.append(paths_dict["default_cover"])
 
     for c in candidates:
         if not c:
             continue
-        p = Path(c)
+        c_str = str(c).strip()
+        if ".." in Path(c_str).parts:
+            continue
+        p = Path(c_str)
         if not p.is_absolute():
             p = PROJECT_ROOT / p
         if p.exists() and p.is_file():
@@ -1030,7 +1040,7 @@ def get_effective_cover_path(
             rel = str(chosen.relative_to(PROJECT_ROOT)).replace("\\", "/")
             if not cfg.get("default_cover"):
                 cfg["default_cover"] = rel
-                if "paths" not in cfg:
+                if not isinstance(cfg.get("paths"), dict):
                     cfg["paths"] = {}
                 cfg["paths"]["default_cover"] = rel
                 save_config(cfg)
@@ -1050,8 +1060,10 @@ def get_account_platform(account_name: Optional[str], cfg: Optional[Dict[str, An
         return "instagram"
     if cfg is None:
         cfg = load_config()
-    acc_cfg = cfg.get("accounts", {}).get(account_name, {})
-    plat = str(acc_cfg.get("platform", "")).strip().lower()
+    acc_cfg = (cfg.get("accounts") or {}).get(account_name)
+    if not isinstance(acc_cfg, dict):
+        acc_cfg = {}
+    plat = str(acc_cfg.get("platform") or "").strip().lower()
     if plat in SUPPORTED_PLATFORMS:
         return plat
     low = account_name.strip().lower()
@@ -1076,5 +1088,81 @@ def get_distribution_mode(cfg: Optional[Dict[str, Any]] = None) -> str:
     """Returns video distribution mode across configured accounts: 'round_robin' or 'crosspost_platforms'."""
     if cfg is None:
         cfg = load_config()
-    mode = str(cfg.get("distribution_mode", cfg.get("telegram", {}).get("distribution_mode", "round_robin"))).strip().lower()
+    if not isinstance(cfg, dict):
+        return "round_robin"
+    tg_cfg = cfg.get("telegram") if isinstance(cfg.get("telegram"), dict) else {}
+    mode = str(cfg.get("distribution_mode", tg_cfg.get("distribution_mode", "round_robin"))).strip().lower()
     return mode if mode in ("round_robin", "crosspost_platforms") else "round_robin"
+
+
+_ENV_WRITE_LOCK = threading.Lock()
+
+
+def update_env_file(
+    raw_updates: Dict[str, Any],
+    env_path: Optional[Path] = None,
+    strip_values: bool = False,
+) -> Dict[str, str]:
+    """Thread-safely and atomically updates key=value pairs in data/.env and os.environ."""
+    import re
+
+    target_env = env_path if env_path is not None else (PROJECT_ROOT / "data" / ".env")
+    incoming: Dict[str, str] = {}
+    for k, v in (raw_updates or {}).items():
+        key_str = str(k or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]+", key_str):
+            continue
+        val_str = str(v if v is not None else "").replace("\r", "").replace("\n", "")
+        if strip_values:
+            val_str = val_str.strip()
+        incoming[key_str] = val_str
+
+    if not incoming:
+        return {}
+
+    with _ENV_WRITE_LOCK:
+        existing_lines: List[str] = []
+        source_env = target_env if target_env.exists() else (PROJECT_ROOT / ".env")
+        if source_env.exists():
+            with open(source_env, "r", encoding="utf-8") as f:
+                existing_lines = f.readlines()
+
+        written_keys = set()
+        new_lines: List[str] = []
+        for line in existing_lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k, _ = stripped.split("=", 1)
+                k = k.strip()
+                if k in incoming:
+                    val = incoming[k]
+                    new_lines.append(f"{k}={val}\n")
+                    os.environ[k] = val
+                    written_keys.add(k)
+                    continue
+            new_lines.append(line)
+
+        for k, val in incoming.items():
+            if k not in written_keys:
+                new_lines.append(f"{k}={val}\n")
+                os.environ[k] = val
+
+        target_env.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(target_env.parent), prefix=f".tmp_{target_env.name}_", suffix=".env"
+        )
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                f.writelines(new_lines)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, target_env)
+        except Exception:
+            try:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+            except Exception:
+                pass
+            raise
+    return incoming
+

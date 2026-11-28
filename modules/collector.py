@@ -65,9 +65,10 @@ def is_account_configured(account_name: str, cfg: Dict[str, Any]) -> bool:
         return False
 
     sanitized = account_name.upper().replace(".", "_").replace("-", "_")
-    all_accounts = cfg.get("accounts", {})
-    acc_dict = all_accounts.get(account_name, {})
-    creds = acc_dict.get("credentials", {}) if isinstance(acc_dict.get("credentials"), dict) else {}
+    all_accounts = (cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}
+    raw_acc_dict = all_accounts.get(account_name)
+    acc_dict = raw_acc_dict if isinstance(raw_acc_dict, dict) else {}
+    creds = acc_dict.get("credentials") if isinstance(acc_dict.get("credentials"), dict) else {}
     platform = get_account_platform(account_name, cfg)
 
     if platform == "vk":
@@ -136,11 +137,12 @@ def pick_next_account(cfg: Optional[Dict[str, Any]] = None) -> str:
     global _rr_index
     if cfg is None:
         cfg = load_config()
-    all_accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
+    all_accounts = list(((cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}).keys()) or ["acc1"]
     ready_accounts = [acc for acc in all_accounts if is_account_configured(acc, cfg)]
     target_pool = ready_accounts if ready_accounts else all_accounts
-    acc = target_pool[_rr_index % len(target_pool)]
-    _rr_index += 1
+    with _COLLECTOR_LOCK:
+        acc = target_pool[_rr_index % len(target_pool)]
+        _rr_index += 1
     return acc
 
 
@@ -156,7 +158,7 @@ def pick_accounts_for_distribution(cfg: Optional[Dict[str, Any]] = None) -> List
     if mode != "crosspost_platforms":
         return [pick_next_account(cfg)]
 
-    all_accounts = list(cfg.get("accounts", {}).keys()) or ["acc1"]
+    all_accounts = list(((cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}).keys()) or ["acc1"]
     ready_accounts = [acc for acc in all_accounts if is_account_configured(acc, cfg)]
     pool = ready_accounts if ready_accounts else all_accounts
 
@@ -166,10 +168,11 @@ def pick_accounts_for_distribution(cfg: Optional[Dict[str, Any]] = None) -> List
         by_platform.setdefault(plat, []).append(acc)
 
     chosen: List[str] = []
-    for plat, accs in by_platform.items():
-        idx = _platform_rr_indices.get(plat, 0)
-        chosen.append(accs[idx % len(accs)])
-        _platform_rr_indices[plat] = idx + 1
+    with _COLLECTOR_LOCK:
+        for plat, accs in by_platform.items():
+            idx = _platform_rr_indices.get(plat, 0)
+            chosen.append(accs[idx % len(accs)])
+            _platform_rr_indices[plat] = idx + 1
     return chosen or [pick_next_account(cfg)]
 
 
@@ -283,20 +286,37 @@ def fetch_channel_page(channel: str, before_id: Optional[int] = None) -> Dict[st
 
 
 def download_mp4(url: str, dest: Path, max_size_mb: int = 25) -> Path:
-    """Streams and saves MP4 file, enforcing maximum file size limit. Cleans partial file on error."""
+    """Streams and saves MP4 file, enforcing MIME, Content-Length completeness, and size limit."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         with requests.get(url, headers=HEADERS, stream=True, timeout=30) as r:
             r.raise_for_status()
+            ctype = str(r.headers.get("Content-Type") or "").lower()
+            if ctype.startswith("text/") or "html" in ctype or "json" in ctype:
+                raise ValueError(f"Unexpected non-video Content-Type: {ctype}")
+            cl_hdr = str(r.headers.get("Content-Length") or "").strip()
+            expected_len = int(cl_hdr) if cl_hdr.isdigit() else 0
+
             total = 0
+            first_bytes = b""
             limit = max_size_mb * 1024 * 1024
+            if expected_len > limit:
+                raise ValueError(f"File exceeds {max_size_mb} MB limit")
             with open(dest, "wb") as f:
                 for chunk in r.iter_content(chunk_size=65536):
                     if chunk:
+                        if not first_bytes:
+                            first_bytes = chunk[:32].lstrip()
+                            if first_bytes.startswith((b"<html", b"<!doctype", b"<HTML", b"{")):
+                                raise ValueError("Downloaded payload is HTML/JSON instead of MP4")
                         total += len(chunk)
                         if total > limit:
                             raise ValueError(f"File exceeds {max_size_mb} MB limit")
                         f.write(chunk)
+            if total == 0:
+                raise ValueError("Empty video download (0 bytes)")
+            if expected_len > 0 and total < expected_len:
+                raise ValueError(f"Truncated video download: {total}/{expected_len} bytes")
         return dest
     except Exception:
         try:
@@ -351,7 +371,8 @@ def _queue_downloaded_raw(
         if vid_id:
             for eh in hashes_to_check[1:]:
                 mark_source_seen(f"hash:{plat}:{eh}")
-                mark_source_seen(f"hash:global:{eh}")
+                if plat == "all":
+                    mark_source_seen(f"hash:global:{eh}")
             logger.info(f"📥 [{tag}] {label} ({duration}с) -> ID #{vid_id} [{acc}]")
             return 1
         dest.unlink(missing_ok=True)
@@ -394,7 +415,8 @@ def _queue_downloaded_raw(
             created += 1
             for eh in hashes_to_check[1:]:
                 mark_source_seen(f"hash:{plat}:{eh}")
-                mark_source_seen(f"hash:global:{eh}")
+                if plat == "all":
+                    mark_source_seen(f"hash:global:{eh}")
             logger.info(f"📥 [{tag}/Crosspost] {label} -> ID #{vid_id} [{acc}:{plat}]")
         elif not is_last:
             row_path.unlink(missing_ok=True)
@@ -404,7 +426,7 @@ def _queue_downloaded_raw(
     return created
 
 
-def _try_download_and_queue(item: Dict[str, Any], channel: str, cfg: Dict[str, Any], tag: str = "Collector") -> bool:
+def _try_download_and_queue(item: Dict[str, Any], channel: str, cfg: Dict[str, Any], tag: str = "Collector") -> int:
     """Downloads a round video item and queues it via deduplicated ingestion pipeline."""
     dest = RAW_DIR / f"{item['source_key']}.mp4"
     dur = item.get("duration")
@@ -519,9 +541,9 @@ def _collect_via_telethon(ch: str, cfg: Dict[str, Any], max_needed: int) -> int:
     if not is_telethon_configured() or max_needed <= 0:
         return 0
 
-    tg_cfg = cfg.get("telegram", {})
-    min_dur = int(tg_cfg.get("min_duration", 6))
-    max_dur = int(tg_cfg.get("max_duration", 58))
+    tg_cfg = (cfg.get("telegram") or {}) if isinstance(cfg, dict) else {}
+    min_dur = int(tg_cfg.get("min_duration") or 6)
+    max_dur = int(tg_cfg.get("max_duration") or 58)
     max_bytes = 25 * 1024 * 1024
     cursor = get_channel_cursor(ch)
 
@@ -550,12 +572,12 @@ def _collect_via_telethon(ch: str, cfg: Dict[str, Any], max_needed: int) -> int:
                 if offset_id > 0:
                     kwargs["offset_id"] = offset_id
                 async for msg in client.iter_messages(entity, **kwargs):
+                    if downloaded_count >= max_needed:
+                        break
                     total_seen += 1
                     msg_id = int(msg.id)
                     batch_min = msg_id if batch_min is None else min(batch_min, msg_id)
                     batch_max = msg_id if batch_max is None else max(batch_max, msg_id)
-                    if downloaded_count >= max_needed:
-                        continue
                     vnote = getattr(msg, "video_note", None)
                     if not vnote:
                         continue
@@ -635,9 +657,9 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
     if not ch:
         return 0
 
-    tg_cfg = cfg.get("telegram", {})
-    min_dur = int(tg_cfg.get("min_duration", 6))
-    max_dur = int(tg_cfg.get("max_duration", 58))
+    tg_cfg = (cfg.get("telegram") or {}) if isinstance(cfg, dict) else {}
+    min_dur = int(tg_cfg.get("min_duration") or 6)
+    max_dur = int(tg_cfg.get("max_duration") or 58)
 
     cursor = get_channel_cursor(ch)
     downloaded_count = 0
@@ -708,12 +730,14 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
             update_channel_cursor(ch, history_exhausted=1)
             break
 
-        current_oldest = hist_min
-        update_channel_cursor(ch, oldest_id=current_oldest)
-
-        for item in res_hist.get("items", []):
+        # Scan history items newest -> oldest so stopping early never jumps oldest_id past unseen items
+        last_scanned_id = hist_min
+        broke_early = False
+        for item in reversed(res_hist.get("items", [])):
             if downloaded_count >= max_needed:
+                broke_early = True
                 break
+            last_scanned_id = item["msg_id"]
             dur = item.get("duration")
             if dur is not None and (dur < min_dur or dur > max_dur):
                 continue
@@ -722,6 +746,9 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
             added_hist = int(_try_download_and_queue(item, ch, cfg, tag="Collector Backfill") or 0)
             if added_hist > 0:
                 downloaded_count += added_hist
+
+        current_oldest = last_scanned_id if broke_early else hist_min
+        update_channel_cursor(ch, oldest_id=current_oldest)
 
     return downloaded_count
 
@@ -756,16 +783,16 @@ def _collect_from_all_channels_locked(limit_batch: Optional[int] = None, return_
         logger.warning(f"Disk protection triggered: used={used_mb}MB/{total_mb}MB, free={free_mb}MB. Stopping collect.")
         return (0, msg) if return_details else 0
 
-    tg_cfg = cfg.get("telegram", {})
-    channels = tg_cfg.get("channels", [])
-    configured_buffer = int(tg_cfg.get("max_queue_buffer", 5))
-    accounts = cfg.get("accounts", {})
-    total_ppd = sum(int(a.get("posts_per_day", 3)) for a in accounts.values()) if accounts else 3
+    tg_cfg = (cfg.get("telegram") or {}) if isinstance(cfg, dict) else {}
+    channels = tg_cfg.get("channels") or []
+    configured_buffer = int(tg_cfg.get("max_queue_buffer") or 5)
+    accounts = (cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}
+    total_ppd = sum(int((a or {}).get("posts_per_day") or 3) for a in accounts.values()) if accounts else 3
     # Adaptive queue buffer: safe ceiling (12) on 500 MB Railway Volume, high ceiling (100) on full servers
     buffer_ceiling = 12 if total_mb <= 1000.0 else 100
     max_queue_buffer = max(configured_buffer, min(buffer_ceiling, total_ppd))
-    min_dur = int(tg_cfg.get("min_duration", 6))
-    max_dur = int(tg_cfg.get("max_duration", 58))
+    min_dur = int(tg_cfg.get("min_duration") or 6)
+    max_dur = int(tg_cfg.get("max_duration") or 58)
 
     active_count = count_active_queue()
     if active_count >= max_queue_buffer:
@@ -855,6 +882,7 @@ def scan_input_local() -> int:
                 if fname == "test_circle.mp4" or fname.startswith("test_"):
                     continue
 
+                target_raw: Optional[Path] = None
                 try:
                     # Compute full-file SHA-256 before border crop to deduplicate across channels/forwards
                     full_pre_hash = compute_file_sha256(filepath)
@@ -883,6 +911,11 @@ def scan_input_local() -> int:
                     ) > 0:
                         count += 1
                 except Exception as e:
+                    if target_raw is not None and target_raw.exists():
+                        try:
+                            target_raw.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     logger.warning(f"Ошибка обработки {filepath}: {e}")
 
         return count

@@ -36,6 +36,7 @@ from modules.config import (
     remove_telegram_channel,
     resolve_project_path,
     save_config,
+    update_env_file,
 )
 from modules.database import (
     DB_WRITE_LOCK,
@@ -110,6 +111,58 @@ def _clear_waiting_inputs(user_id: int) -> None:
     user_waiting_base_caption.pop(user_id, None)
     user_waiting_channel.pop(user_id, None)
     user_waiting_vk_token.pop(user_id, None)
+
+
+def _safe_cb_err(err: Any, prefix: str = "Ошибка: ") -> str:
+    """Truncates callback error text to stay well below Telegram's 200-char answerCallbackQuery limit."""
+    return f"{prefix}{str(err)}"[:180]
+
+
+async def _launch_immediate_publish(
+    bot: Bot,
+    vid_id: int,
+    video_record: Dict[str, Any],
+    cfg: Dict[str, Any],
+    chat_id: int,
+) -> None:
+    """Runs publish_due_video and reports immediate skips (paused account, missing creds, errors) to admin."""
+    from modules.publisher import publish_due_video
+    live_bot = _ensure_live_bot(bot)
+    try:
+        ok = await publish_due_video(video_record, cfg)
+    except Exception as e:
+        logger.error(f"Immediate publish crashed for #{vid_id}: {e}", exc_info=True)
+        if live_bot:
+            try:
+                await live_bot.send_message(
+                    chat_id=chat_id,
+                    text=f"⚠️ <b>Не удалось опубликовать видео #{vid_id}:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return
+
+    if not ok and live_bot:
+        cur = get_video_by_id(vid_id)
+        acc = (video_record.get("account_name") or "acc1")
+        acc_st = get_account_state(acc)
+        if acc_st and acc_st.get("is_paused"):
+            reason = f"аккаунт <code>{html.escape(acc)}</code> на паузе"
+        elif cur and cur.get("error_msg"):
+            reason = f"<code>{html.escape(str(cur.get('error_msg'))[:250])}</code>"
+        elif cur and cur.get("status") == "POSTED":
+            return
+        else:
+            reason = f"статус остался <code>{html.escape(str(cur.get('status') if cur else 'unknown'))}</code> (проверьте токены и настройки профиля)"
+        try:
+            await live_bot.send_message(
+                chat_id=chat_id,
+                text=f"⏸️ <b>Немедленная публикация #{vid_id} не выполнена:</b> {reason}.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
 
 
 def is_admin(user_id: int) -> bool:
@@ -339,41 +392,7 @@ def get_settings_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
 
 def _persist_bot_env_vars(updates: Dict[str, str]) -> None:
     """Safely updates keys in data/.env and os.environ from bot handlers."""
-    env_path = PROJECT_ROOT / "data" / ".env"
-    clean_updates: Dict[str, str] = {}
-    for k, v in updates.items():
-        ks = str(k or "").strip()
-        if re.fullmatch(r"[A-Za-z0-9_]+", ks):
-            vs = str(v or "").replace("\r", "").replace("\n", "").strip()
-            clean_updates[ks] = vs
-    if not clean_updates:
-        return
-    existing_lines: List[str] = []
-    source_env = env_path if env_path.exists() else (PROJECT_ROOT / ".env")
-    if source_env.exists():
-        with open(source_env, "r", encoding="utf-8") as f:
-            existing_lines = f.readlines()
-    written = set()
-    new_lines: List[str] = []
-    for line in existing_lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            k, _ = stripped.split("=", 1)
-            k = k.strip()
-            if k in clean_updates:
-                val = clean_updates[k]
-                new_lines.append(f"{k}={val}\n")
-                os.environ[k] = val
-                written.add(k)
-                continue
-        new_lines.append(line)
-    for k, val in clean_updates.items():
-        if k not in written:
-            new_lines.append(f"{k}={val}\n")
-            os.environ[k] = val
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(env_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
+    update_env_file(updates, env_path=PROJECT_ROOT / "data" / ".env", strip_values=True)
 
 
 def get_platforms_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKeyboardMarkup]:
@@ -766,7 +785,7 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
             ar_acc = ar["account_name"] or "acc1"
             ar_time = format_scheduled_time_human(ar["scheduled_at"])
             ar_cap = (ar["caption"] or "—")[:30]
-            msg += f"• <b>#{ar_id}</b> [<code>{html.escape(ar_acc)}</code>]: <b>{ar_time}</b>\n  <i>«{html.escape(ar_cap)}...»</i>\n"
+            msg += f"• <b>#{ar_id}</b> [<code>{html.escape(str(ar_acc))}</code>]: <b>{html.escape(str(ar_time))}</b>\n  <i>«{html.escape(ar_cap)}...»</i>\n"
         msg += "\n"
 
     from modules.collector import is_account_configured
@@ -1053,7 +1072,7 @@ async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
             await target.answer(err_msg, parse_mode="HTML")
 
 
-async def show_posts_menu(target: types.Message | types.CallbackQuery):
+async def show_posts_menu(target: types.Message | types.CallbackQuery, answer_callback: bool = True):
     """Interactive inline menu to configure posts per day per account."""
     cfg = load_config()
     accounts = sync_and_get_accounts(cfg)
@@ -1090,7 +1109,8 @@ async def show_posts_menu(target: types.Message | types.CallbackQuery):
         except TelegramBadRequest as e:
             if "message is not modified" not in str(e).lower():
                 await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
-        await target.answer()
+        if answer_callback:
+            await target.answer()
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
 async def show_base_caption_menu(target: types.Message | types.CallbackQuery):
@@ -1128,7 +1148,7 @@ async def show_base_caption_menu(target: types.Message | types.CallbackQuery):
         await target.answer()
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
-async def show_pause_menu(target: types.Message | types.CallbackQuery):
+async def show_pause_menu(target: types.Message | types.CallbackQuery, answer_callback: bool = True):
     """Interactive inline menu to toggle account pause state."""
     cfg = load_config()
     accounts = sync_and_get_accounts(cfg)
@@ -1174,10 +1194,11 @@ async def show_pause_menu(target: types.Message | types.CallbackQuery):
         except Exception:
             await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
         finally:
-            try:
-                await target.answer()
-            except Exception:
-                pass
+            if answer_callback:
+                try:
+                    await target.answer()
+                except Exception:
+                    pass
     else:
         await target.answer(text, reply_markup=kb, parse_mode="HTML")
 async def show_autopilot_menu(target: types.Message | types.CallbackQuery):
@@ -1273,9 +1294,12 @@ def get_growth_guide_view() -> Tuple[str, InlineKeyboardMarkup]:
 @dp.message(Command("help"))
 @dp.message(F.text == "❓ Меню команд")
 async def cmd_start_help(message: types.Message):
+    if not message.from_user:
+        return
     if not is_admin(message.from_user.id):
         await message.answer("⛔ Доступ запрещён.")
         return
+    _clear_waiting_inputs(message.from_user.id)
     await message.answer(HELP_TEXT, reply_markup=get_main_reply_keyboard(), parse_mode="HTML")
     start_kb = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -1317,8 +1341,9 @@ async def cb_open_growth_guide(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "toggle_ai_reviewer")
 async def cb_toggle_ai_reviewer(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         cfg = load_config()
         ai_cfg = cfg.get("ai_reviewer")
@@ -1329,6 +1354,7 @@ async def cb_toggle_ai_reviewer(callback: types.CallbackQuery):
         ai_cfg["enabled"] = new_val
         save_config(cfg)
         await callback.answer(f"AI SEO-описания: {'ВКЛ ✅' if new_val else 'ВЫКЛ ⏸️'}")
+        answered = True
         text, kb = get_settings_view(cfg)
         try:
             await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -1336,16 +1362,17 @@ async def cb_toggle_ai_reviewer(callback: types.CallbackQuery):
             await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error toggling ai_reviewer: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.message(Command("settings"))
 @dp.message(F.text == "⚙️ Управление")
 @dp.callback_query(F.data == "open_settings")
 async def cmd_settings(target: types.Message | types.CallbackQuery):
-    user_id = target.from_user.id if target.from_user else 0
-    if not is_admin(user_id):
+    if not target.from_user or not is_admin(target.from_user.id):
         return
+    _clear_waiting_inputs(target.from_user.id)
     text, kb = get_settings_view()
     if isinstance(target, types.CallbackQuery):
         try:
@@ -1358,17 +1385,21 @@ async def cmd_settings(target: types.Message | types.CallbackQuery):
 
 @dp.callback_query(F.data == "toggle_distribution_mode")
 async def cb_toggle_distribution_mode(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         cfg = load_config()
         cur = get_distribution_mode(cfg)
         new_mode = "crosspost_platforms" if cur == "round_robin" else "round_robin"
         cfg["distribution_mode"] = new_mode
-        cfg.setdefault("telegram", {})["distribution_mode"] = new_mode
+        if not isinstance(cfg.get("telegram"), dict):
+            cfg["telegram"] = {}
+        cfg["telegram"]["distribution_mode"] = new_mode
         save_config(cfg)
         label = "Кросспост (IG + VK + YT)" if new_mode == "crosspost_platforms" else "По очереди (1 ролик -> 1 аккаунт)"
         await callback.answer(f"Режим: {label}")
+        answered = True
         text, kb = get_settings_view(cfg)
         try:
             await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -1376,7 +1407,8 @@ async def cb_toggle_distribution_mode(callback: types.CallbackQuery):
             await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error toggling distribution mode: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 def _build_autopilot_toggle_feedback(enabled: bool, cfg: Dict[str, Any]) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
@@ -1451,16 +1483,18 @@ def _apply_autopilot_toggle(enabled: bool) -> Dict[str, Any]:
 
 @dp.callback_query(F.data == "toggle_autopilot_quick")
 async def cb_toggle_autopilot_quick(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         cfg = load_config()
-        current = cfg.get("telegram", {}).get("autopilot", False) or cfg.get("autopilot", False)
+        current = (cfg.get("telegram") or {}).get("autopilot", False) or cfg.get("autopilot", False)
         new_val = not current
         cfg = _apply_autopilot_toggle(new_val)
         await callback.answer(
             "Автопилот и автосбор: ВКЛ ✅" if new_val else "Автопилот: ВЫКЛ 🛡️"
         )
+        answered = True
         text, kb = get_settings_view(cfg)
         try:
             await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -1470,7 +1504,8 @@ async def cb_toggle_autopilot_quick(callback: types.CallbackQuery):
         await callback.message.answer(fb_text, reply_markup=fb_kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error toggling autopilot quick: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.callback_query(F.data == "refresh_status")
@@ -1491,6 +1526,8 @@ async def cb_refresh_status(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "noop")
 async def cb_noop(callback: types.CallbackQuery):
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        return
     await callback.answer()
 
 
@@ -1499,8 +1536,9 @@ async def cb_noop(callback: types.CallbackQuery):
 @dp.message(Command("status"))
 @dp.message(F.text == "📊 Статус")
 async def cmd_status(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     try:
         msg, kb = get_status_view()
         await message.answer(msg, reply_markup=kb, parse_mode="HTML")
@@ -1513,8 +1551,9 @@ async def cmd_status(message: types.Message):
 @dp.message(Command("today"))
 @dp.message(F.text == "📊 Отчёт дня")
 async def cmd_report(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     try:
         report_text = get_daily_summary_text()
         await message.answer(report_text, parse_mode="HTML")
@@ -1525,7 +1564,7 @@ async def cmd_report(message: types.Message):
 
 @dp.callback_query(F.data == "view_report")
 async def cb_view_report(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
     try:
         report_text = get_daily_summary_text()
@@ -1533,7 +1572,7 @@ async def cb_view_report(callback: types.CallbackQuery):
         await callback.answer()
     except Exception as e:
         logger.error(f"Error in view_report callback: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        await callback.answer(_safe_cb_err(e))
 
 
 @dp.message(Command("reviews"))
@@ -1541,8 +1580,9 @@ async def cb_view_report(callback: types.CallbackQuery):
 @dp.message(F.text == "📋 На проверке")
 @dp.message(F.text == "🎬 На проверке")
 async def cmd_reviews(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     try:
         await show_needs_review_list(message)
     except Exception as e:
@@ -1563,8 +1603,9 @@ async def cb_view_reviews(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "approve_all_pending")
 async def cb_approve_all_pending(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         cfg = load_config()
         with get_db_connection() as conn:
@@ -1577,6 +1618,7 @@ async def cb_approve_all_pending(callback: types.CallbackQuery):
             return
 
         await callback.answer(f"Планирую {len(rows)} роликов...")
+        answered = True
         from modules.collector import pick_next_account
 
         approved_items = []
@@ -1612,12 +1654,15 @@ async def cb_approve_all_pending(callback: types.CallbackQuery):
         await callback.message.answer(msg, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in approve_all_pending: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
+        elif callback.message:
+            await callback.message.answer(f"⚠️ Ошибка при одобрении: <code>{html.escape(str(e)[:250])}</code>", parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "reject_all_pending")
 async def cb_reject_all_pending(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
     try:
         cnt = reject_all_pending()
@@ -1625,7 +1670,7 @@ async def cb_reject_all_pending(callback: types.CallbackQuery):
         await callback.answer(f"Отклонено {cnt} роликов")
     except Exception as e:
         logger.error(f"Error in reject_all_pending: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        await callback.answer(_safe_cb_err(e))
 
 
 @dp.message(Command("queue"))
@@ -1633,17 +1678,18 @@ async def cb_reject_all_pending(callback: types.CallbackQuery):
 @dp.message(F.text == "📅 Очередь")
 @dp.callback_query(F.data == "view_approved_queue")
 async def cmd_queue(target: types.Message | types.CallbackQuery):
-    user_id = target.from_user.id if target.from_user else 0
-    if not is_admin(user_id):
+    if not target.from_user or not is_admin(target.from_user.id):
         return
+    _clear_waiting_inputs(target.from_user.id)
     await show_approved_queue_list(target)
 
 
 @dp.message(Command("publish_now"))
 async def cmd_publish_now(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
-    parts = message.text.strip().split()
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split()
     if len(parts) < 2 or not parts[1].isdigit():
         await message.answer("⚠️ Использование: <code>/publish_now &lt;ID видео&gt;</code>\n(например: <code>/publish_now 15</code>)", parse_mode="HTML")
         return
@@ -1671,19 +1717,23 @@ async def cmd_publish_now(message: types.Message):
         f"Идёт отправка на площадку. Ожидайте уведомление о результате.",
         parse_mode="HTML"
     )
-    from modules.publisher import publish_due_video
     updated_vid = get_video_by_id(vid_id)
     if updated_vid:
-        asyncio.create_task(publish_due_video(updated_vid, cfg))
+        asyncio.create_task(_launch_immediate_publish(message.bot, vid_id, updated_vid, cfg, message.chat.id))
 
 
 @dp.callback_query(F.data == "toggle_channel_collect")
 async def cb_toggle_channel_collect(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         cfg = load_config()
-        tg_cfg = cfg.setdefault("telegram", {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        if not isinstance(cfg.get("telegram"), dict):
+            cfg["telegram"] = {}
+        tg_cfg = cfg["telegram"]
         cur = bool(tg_cfg.get("channel_collection_enabled", False))
         new_val = not cur
         tg_cfg["channel_collection_enabled"] = new_val
@@ -1703,18 +1753,25 @@ async def cb_toggle_channel_collect(callback: types.CallbackQuery):
 
         state_msg = "включён" if new_val else "приостановлен"
         await callback.answer(f"Автосбор {state_msg}")
+        answered = True
         msg, kb = get_channels_view(cfg)
-        await callback.message.edit_text(msg, reply_markup=kb, parse_mode="HTML")
+        try:
+            await callback.message.edit_text(msg, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest as te:
+            if "message is not modified" not in str(te).lower():
+                await callback.message.answer(msg, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in cb_toggle_channel_collect: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.message(Command("clear_history"))
 @dp.message(Command("reset_stats"))
 async def cmd_clear_history(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     try:
         res = clear_history()
         text = (
@@ -1732,8 +1789,9 @@ async def cmd_clear_history(message: types.Message):
 
 @dp.callback_query(F.data == "clear_history")
 async def cb_clear_history(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         res = clear_history()
         text = (
@@ -1745,16 +1803,18 @@ async def cb_clear_history(callback: types.CallbackQuery):
         )
         await callback.message.answer(text, parse_mode="HTML")
         await callback.answer("История тестов очищена")
+        answered = True
         msg, kb = get_status_view()
         await callback.message.answer(msg, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in cb_clear_history: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.callback_query(F.data == "menu_disk")
 async def cb_menu_disk(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
     try:
         text, kb = get_disk_view()
@@ -1765,18 +1825,20 @@ async def cb_menu_disk(callback: types.CallbackQuery):
         await callback.answer()
     except Exception as e:
         logger.error(f"Error in cb_menu_disk: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        await callback.answer(_safe_cb_err(e))
 
 
 @dp.callback_query(F.data == "clean_disk_garbage")
 async def cb_clean_disk_garbage(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         from modules.config import cleanup_volume_storage
         cleanup_volume_storage(force=True)
         res = clear_history()
         await callback.answer("🧹 Мусор и история очищены!")
+        answered = True
         text, kb = get_disk_view()
         try:
             await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -1784,13 +1846,15 @@ async def cb_clean_disk_garbage(callback: types.CallbackQuery):
             await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in cb_clean_disk_garbage: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.callback_query(F.data == "clean_disk_all_queue")
 async def cb_clean_disk_all_queue(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         from modules.config import cleanup_volume_storage
         count = 0
@@ -1827,6 +1891,7 @@ async def cb_clean_disk_all_queue(callback: types.CallbackQuery):
         cleanup_volume_storage(force=True)
         clear_history()
         await callback.answer(f"🗑️ Очередь ({count} шт.) очищена!")
+        answered = True
         text, kb = get_disk_view()
         try:
             await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -1834,15 +1899,17 @@ async def cb_clean_disk_all_queue(callback: types.CallbackQuery):
             await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in cb_clean_disk_all_queue: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.message(Command("errors"))
 @dp.callback_query(F.data == "view_failed_errors")
 async def cmd_view_errors(target: types.Message | types.CallbackQuery):
-    user_id = target.from_user.id if target.from_user else 0
-    if not is_admin(user_id):
+    if not target.from_user or not is_admin(target.from_user.id):
         return
+    if isinstance(target, types.Message):
+        _clear_waiting_inputs(target.from_user.id)
     try:
         with get_db_connection() as conn:
             rows = conn.execute(
@@ -1861,7 +1928,11 @@ async def cmd_view_errors(target: types.Message | types.CallbackQuery):
                 vid_id = v.get("id")
                 acc = v.get("account_name") or "acc1"
                 err = v.get("error_msg") or "Неизвестная ошибка"
-                text += f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>]:\n  <code>{html.escape(str(err)[:150])}</code>\n\n"
+                line = f"• <b>#{vid_id}</b> [<code>{html.escape(str(acc))}</code>]:\n  <code>{html.escape(str(err)[:150])}</code>\n\n"
+                if len(text) + len(line) > 3700:
+                    text += "<i>... часть ошибок скрыта из-за лимита длины сообщения.</i>\n\n"
+                    break
+                text += line
             text += "💡 <i>Чтобы очистить историю и сбросить счетчик ошибок, нажмите кнопку ниже.</i>"
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[
@@ -1883,9 +1954,9 @@ async def cmd_view_errors(target: types.Message | types.CallbackQuery):
     except Exception as e:
         logger.error(f"Error in cmd_view_errors: {e}", exc_info=True)
         if isinstance(target, types.CallbackQuery):
-            await target.answer(f"Ошибка: {e}")
+            await target.answer(_safe_cb_err(e))
         else:
-            await target.answer(f"⚠️ Ошибка: {html.escape(str(e))}", parse_mode="HTML")
+            await target.answer(f"⚠️ Ошибка: {html.escape(str(e)[:250])}", parse_mode="HTML")
 
 
 # --- Handlers: Posts Per Day ---
@@ -1893,8 +1964,9 @@ async def cmd_view_errors(target: types.Message | types.CallbackQuery):
 @dp.message(Command("posts"))
 @dp.message(F.text == "⚙️ Постов в день")
 async def cmd_posts_menu(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     await show_posts_menu(message)
 
 
@@ -1907,28 +1979,36 @@ async def cb_menu_posts(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("ppd_"))
 async def cb_set_ppd(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         payload = callback.data[4:]
         acc, val_str = payload.rsplit("_", 1)
         new_val = int(val_str)
         cfg = load_config()
-        cfg.setdefault("accounts", {}).setdefault(acc, {})["posts_per_day"] = new_val
+        if not isinstance(cfg.get("accounts"), dict):
+            cfg["accounts"] = {}
+        if not isinstance(cfg["accounts"].get(acc), dict):
+            cfg["accounts"][acc] = {}
+        cfg["accounts"][acc]["posts_per_day"] = new_val
         save_config(cfg)
         await callback.answer(f"{acc}: {new_val} постов в день")
-        await show_posts_menu(callback)
+        answered = True
+        await show_posts_menu(callback, answer_callback=False)
     except Exception as e:
         logger.error(f"Error setting ppd: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.message(Command("set_posts"))
 async def cmd_set_posts(message: types.Message):
     """Sets posts per day via command: /set_posts <acc> <count>"""
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
-    parts = message.text.strip().split()
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split()
     if len(parts) < 3 or not parts[2].isdigit():
         await message.reply(
             "Использование: <code>/set_posts &lt;acc&gt; &lt;кол-во&gt;</code>\n"
@@ -1939,10 +2019,11 @@ async def cmd_set_posts(message: types.Message):
     acc = parts[1]
     val = int(parts[2])
     cfg = load_config()
-    if acc not in cfg.get("accounts", {}):
+    accs = (cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}
+    if acc not in accs or not isinstance(accs.get(acc), dict):
         await message.reply(f"⚠️ Профиль <code>{html.escape(acc)}</code> не найден в config.yaml", parse_mode="HTML")
         return
-    cfg["accounts"][acc]["posts_per_day"] = val
+    accs[acc]["posts_per_day"] = val
     save_config(cfg)
     await message.reply(f"✅ Для профиля <code>{html.escape(acc)}</code> установлен лимит: <b>{val}</b> постов в день.", parse_mode="HTML")
 
@@ -1952,8 +2033,9 @@ async def cmd_set_posts(message: types.Message):
 @dp.message(Command("base_caption"))
 @dp.message(F.text == "✏️ Базовое описание")
 async def cmd_base_caption_menu(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     await show_base_caption_menu(message)
 
 
@@ -1998,6 +2080,8 @@ async def cb_clear_base_cap(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "cancel_base_cap")
 async def cb_cancel_base_cap(callback: types.CallbackQuery):
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        return
     user_waiting_base_caption.pop(callback.from_user.id, None)
     try:
         await callback.message.edit_text("❌ Изменение базового описания отменено.")
@@ -2009,9 +2093,10 @@ async def cb_cancel_base_cap(callback: types.CallbackQuery):
 @dp.message(Command("set_default_caption"))
 async def cmd_set_default_caption(message: types.Message):
     """Sets default caption via command: /set_default_caption <acc> <text>"""
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
-    parts = message.text.strip().split(maxsplit=2)
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split(maxsplit=2)
     if len(parts) < 3:
         await message.reply(
             "Использование: <code>/set_default_caption &lt;acc&gt; &lt;Текст описания&gt;</code>\n"
@@ -2022,13 +2107,14 @@ async def cmd_set_default_caption(message: types.Message):
     acc = parts[1]
     cap = parts[2].strip()
     cfg = load_config()
-    if acc not in cfg.get("accounts", {}):
+    accs = (cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}
+    if acc not in accs or not isinstance(accs.get(acc), dict):
         await message.reply(f"⚠️ Профиль <code>{html.escape(acc)}</code> не найден в config.yaml", parse_mode="HTML")
         return
-    cfg["accounts"][acc]["default_caption"] = cap
+    accs[acc]["default_caption"] = cap
     save_config(cfg)
     await message.reply(
-        f"✅ Базовое описание для профиля <b>{html.escape(acc)}</b> обновлено:\n\n<i>{html.escape(cap)}</i>",
+        f"✅ Базовое описание для профиля <b>{html.escape(acc)}</b> обновлено:\n\n<i>{_fit_tg_html_escaped(cap, 3500)}</i>",
         parse_mode="HTML",
     )
 
@@ -2037,8 +2123,9 @@ async def cmd_set_default_caption(message: types.Message):
 
 @dp.message(F.text == "⚡ Автопилот")
 async def cmd_autopilot_button(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     await show_autopilot_menu(message)
 
 
@@ -2096,9 +2183,10 @@ async def cb_demote_approved_to_review(callback: types.CallbackQuery):
 
 @dp.message(Command("autopilot"))
 async def cmd_autopilot(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
-    parts = message.text.strip().split()
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split()
     if len(parts) < 2 or parts[1].lower() not in ("on", "off"):
         await show_autopilot_menu(message)
         return
@@ -2114,26 +2202,26 @@ async def cmd_autopilot(message: types.Message):
 @dp.message(F.text == "⏸️ Пауза / Пуск")
 @dp.callback_query(F.data.in_({"menu_pause", "menu_pause_resume"}))
 async def cmd_pause_menu_btn(target: types.Message | types.CallbackQuery):
-    user_id = target.from_user.id if target.from_user else 0
-    if not is_admin(user_id):
+    if not target.from_user or not is_admin(target.from_user.id):
         return
+    _clear_waiting_inputs(target.from_user.id)
     await show_pause_menu(target)
 
 
 @dp.callback_query(F.data.startswith("pause_acc_"))
 async def cb_pause_acc(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
     acc = callback.data.removeprefix("pause_acc_")
     init_account(acc)
     set_account_paused(acc, True, reason="Ручная пауза из бота")
     await callback.answer(f"{acc} на паузе")
-    await show_pause_menu(callback)
+    await show_pause_menu(callback, answer_callback=False)
 
 
 @dp.callback_query(F.data.startswith("resume_acc_"))
 async def cb_resume_acc(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
     acc = callback.data.removeprefix("resume_acc_")
     init_account(acc)
@@ -2150,14 +2238,15 @@ async def cb_resume_acc(callback: types.CallbackQuery):
             parse_mode="HTML",
         )
     await callback.answer(f"{acc} возобновлён")
-    await show_pause_menu(callback)
+    await show_pause_menu(callback, answer_callback=False)
 
 
 @dp.message(Command("pause"))
 async def cmd_pause(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
-    parts = message.text.strip().split()
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split()
     if len(parts) < 2:
         await show_pause_menu(message)
         return
@@ -2169,9 +2258,10 @@ async def cmd_pause(message: types.Message):
 
 @dp.message(Command("resume"))
 async def cmd_resume(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
-    parts = message.text.strip().split()
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split()
     if len(parts) < 2:
         await show_pause_menu(message)
         return
@@ -2198,19 +2288,20 @@ async def cmd_resume(message: types.Message):
 @dp.message(Command("channels"))
 @dp.message(F.text == "📢 Каналы")
 async def cmd_channels(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     try:
         text, kb = get_channels_view()
         await message.answer(text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in /channels command: {e}", exc_info=True)
-        await message.answer(f"⚠️ Ошибка: {html.escape(str(e))}", parse_mode="HTML")
+        await message.answer(f"⚠️ Ошибка: {html.escape(str(e)[:250])}", parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "menu_channels")
 async def cb_menu_channels(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
     try:
         text, kb = get_channels_view()
@@ -2225,8 +2316,9 @@ async def cb_menu_channels(callback: types.CallbackQuery):
 @dp.message(Command("platforms"))
 @dp.message(F.text == "🌐 Площадки")
 async def cmd_platforms(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     text, kb = get_platforms_view()
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
@@ -2278,14 +2370,15 @@ async def cb_add_platform_account(callback: types.CallbackQuery):
         accs[new_name] = new_acc
         save_config(cfg)
         try:
-            import yaml as _yaml
             root_cfg = PROJECT_ROOT / "config.yaml"
             if root_cfg.exists():
-                with open(root_cfg, "r", encoding="utf-8") as f:
-                    rdata = _yaml.safe_load(f) or {}
-                rdata.setdefault("accounts", {})[new_name] = new_acc
-                with open(root_cfg, "w", encoding="utf-8") as f:
-                    _yaml.safe_dump(rdata, f, allow_unicode=True, sort_keys=False)
+                rdata = load_config(root_cfg)
+                if not isinstance(rdata, dict):
+                    rdata = {}
+                if not isinstance(rdata.get("accounts"), dict):
+                    rdata["accounts"] = {}
+                rdata["accounts"][new_name] = new_acc
+                save_config(rdata, root_cfg)
         except Exception:
             pass
         init_account(new_name)
@@ -2376,8 +2469,9 @@ async def cb_cancel_vk_input(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("ig_mode_"))
 async def cb_toggle_ig_trial_mode(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         acc = callback.data.split("ig_mode_", 1)[1]
         cfg = load_config()
@@ -2397,6 +2491,7 @@ async def cb_toggle_ig_trial_mode(callback: types.CallbackQuery):
             "trial_manual": "🧪 Пробный (ручной MANUAL)",
         }
         await callback.answer(f"{acc}: {labels[nxt]}")
+        answered = True
         text, kb = get_platforms_view(cfg)
         try:
             await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -2404,12 +2499,13 @@ async def cb_toggle_ig_trial_mode(callback: types.CallbackQuery):
             await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error toggling ig_reel_mode: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.callback_query(F.data.startswith("acc_card_"))
 async def cb_account_card(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
     acc = callback.data.removeprefix("acc_card_")
     text, kb = get_account_card_view(acc)
@@ -2422,8 +2518,9 @@ async def cb_account_card(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("card_"))
 async def cb_account_card_action(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         raw = callback.data
         cfg = load_config()
@@ -2440,6 +2537,7 @@ async def cb_account_card_action(callback: types.CallbackQuery):
             acc_cfg["ig_reel_mode"] = nxt
             save_config(cfg)
             await callback.answer(f"Режим: {nxt}")
+            answered = True
         elif raw.startswith("card_vk_mode_"):
             acc = raw.removeprefix("card_vk_mode_")
             if acc not in accs:
@@ -2452,6 +2550,7 @@ async def cb_account_card_action(callback: types.CallbackQuery):
             acc_cfg["vk_upload_mode"] = nxt
             save_config(cfg)
             await callback.answer("VK Клипы" if nxt == "clips" else "VK Видео")
+            answered = True
         elif raw.startswith("card_yt_priv_"):
             acc = raw.removeprefix("card_yt_priv_")
             if acc not in accs:
@@ -2464,6 +2563,7 @@ async def cb_account_card_action(callback: types.CallbackQuery):
             acc_cfg["yt_privacy"] = nxt
             save_config(cfg)
             await callback.answer(f"Видимость: {nxt}")
+            answered = True
         elif raw.startswith("card_uniq_"):
             acc = raw.removeprefix("card_uniq_")
             if acc not in accs:
@@ -2475,6 +2575,7 @@ async def cb_account_card_action(callback: types.CallbackQuery):
             acc_cfg["uniquify_enabled"] = nxt
             save_config(cfg)
             await callback.answer(f"Уникализация: {'ВКЛ ✅' if nxt else 'ВЫКЛ'}")
+            answered = True
         elif raw.startswith("card_mirror_"):
             acc = raw.removeprefix("card_mirror_")
             if acc not in accs:
@@ -2486,6 +2587,7 @@ async def cb_account_card_action(callback: types.CallbackQuery):
             acc_cfg["mirror_circle"] = nxt
             save_config(cfg)
             await callback.answer(f"Зеркало кружка: {'ВКЛ ✅' if nxt else 'ВЫКЛ'}")
+            answered = True
         elif raw.startswith("card_pause_"):
             acc = raw.removeprefix("card_pause_")
             if acc not in accs:
@@ -2506,9 +2608,11 @@ async def cb_account_card_action(callback: types.CallbackQuery):
                         parse_mode="HTML",
                     )
                 await callback.answer(f"{acc} возобновлён ▶️")
+                answered = True
             else:
                 set_account_paused(acc, True, reason="Пауза из карточки профиля")
                 await callback.answer(f"{acc} на паузе ⏸️")
+                answered = True
         else:
             await callback.answer()
             return
@@ -2520,14 +2624,16 @@ async def cb_account_card_action(callback: types.CallbackQuery):
             await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in cb_account_card_action: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.message(Command("add_channel"))
 async def cmd_add_channel(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
-    parts = message.text.strip().split()
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split()
     if len(parts) < 2:
         await message.answer("ℹ️ Использование: <code>/add_channel &lt;имя_канала&gt;</code>\nПример: <code>/add_channel krugodon</code>", parse_mode="HTML")
         return
@@ -2541,9 +2647,10 @@ async def cmd_add_channel(message: types.Message):
 
 @dp.message(Command("del_channel"))
 async def cmd_del_channel(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
-    parts = message.text.strip().split()
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split()
     if len(parts) < 2:
         await message.answer("ℹ️ Использование: <code>/del_channel &lt;имя_канала&gt;</code>", parse_mode="HTML")
         return
@@ -2577,8 +2684,9 @@ async def cb_delch(callback: types.CallbackQuery):
 @dp.message(Command("collect"))
 @dp.message(F.text == "📥 Скачать кружки")
 async def cmd_collect(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     try:
         await message.answer("⏳ <b>Запускаю сбор кружков из настроенных каналов...</b>", parse_mode="HTML")
         from modules.collector import collect_from_all_channels
@@ -2586,29 +2694,35 @@ async def cmd_collect(message: types.Message):
         await message.answer(msg, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in collect command: {e}", exc_info=True)
-        await message.answer(f"⚠️ Ошибка запуска сбора: {html.escape(str(e))}", parse_mode="HTML")
+        await message.answer(f"⚠️ Ошибка запуска сбора: {html.escape(str(e)[:250])}", parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "trigger_collect")
 async def cb_trigger_collect(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         await callback.answer("Запущен сбор кружков...")
+        answered = True
         from modules.collector import collect_from_all_channels
         count, msg = await asyncio.to_thread(collect_from_all_channels, return_details=True)
         await callback.message.answer(msg, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error in trigger_collect: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
+        elif callback.message:
+            await callback.message.answer(f"⚠️ Ошибка запуска сбора: <code>{html.escape(str(e)[:250])}</code>", parse_mode="HTML")
 
 
 @dp.message(Command("backfill"))
 async def cmd_backfill(message: types.Message):
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
     try:
-        parts = message.text.strip().split()
+        parts = (message.text or "").strip().split()
         limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
         from modules.collector import run_backfill
         await message.answer(f"📥 <b>Загрузка архива:</b> ищу до {limit} кружков в истории каналов...", parse_mode="HTML")
@@ -2719,7 +2833,19 @@ async def _handle_forwarded_media(message: types.Message, media_obj: Any, is_vid
 
     dest = RAW_DIR / f"{source_key}.mp4"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    await message.bot.download(media_obj, destination=dest)
+    try:
+        await message.bot.download(media_obj, destination=dest)
+        if not dest.exists() or dest.stat().st_size == 0:
+            raise RuntimeError("Скачанный файл пуст")
+    except Exception as dl_err:
+        dest.unlink(missing_ok=True)
+        logger.warning(f"Failed downloading forwarded media {base_source_key}: {dl_err}")
+        await message.reply(
+            f"❌ Не удалось скачать медиа из Telegram (возможно, файл превышает 20 МБ или сбой сети): "
+            f"<code>{html.escape(str(dl_err)[:180])}</code>",
+            parse_mode="HTML",
+        )
+        return
 
     pre_crop_hash = await asyncio.to_thread(compute_file_sha256, dest) if dest.exists() else ""
 
@@ -2746,9 +2872,12 @@ async def _handle_forwarded_media(message: types.Message, media_obj: Any, is_vid
 
     from modules.collector import pick_accounts_for_distribution
     cfg = load_config()
+    if not isinstance(cfg, dict):
+        cfg = {}
     dist_mode = get_distribution_mode(cfg)
     targets = pick_accounts_for_distribution(cfg)
-    autopilot = bool(cfg.get("autopilot", False) or cfg.get("telegram", {}).get("autopilot", False))
+    tg_cfg = cfg.get("telegram") if isinstance(cfg.get("telegram"), dict) else {}
+    autopilot = bool(cfg.get("autopilot", False) or tg_cfg.get("autopilot", False))
     mode_hint = (
         "⚡ Режим <b>Автопилот</b>: после рендера встанет в график и придёт уведомление с видео/кнопками."
         if autopilot
@@ -2788,7 +2917,8 @@ async def _handle_forwarded_media(message: types.Message, media_obj: Any, is_vid
         if vid_id:
             for eh in hashes_to_check:
                 mark_source_seen(f"hash:{hash_scope}:{eh}")
-                mark_source_seen(f"hash:global:{eh}")
+                if hash_scope == "all":
+                    mark_source_seen(f"hash:global:{eh}")
             created_items.append((vid_id, acc, get_platform_badge(plat)))
         else:
             row_path.unlink(missing_ok=True)
@@ -2822,8 +2952,10 @@ async def handle_forwarded_video(message: types.Message):
 
 @dp.callback_query(F.data.startswith("repost_fwd_"))
 async def cb_repost_forwarded(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
+    dest: Optional[Path] = None
     try:
         old_id = int(callback.data.split("_")[2])
         meta = _PENDING_REFORWARD.get(old_id)
@@ -2831,10 +2963,15 @@ async def cb_repost_forwarded(callback: types.CallbackQuery):
             await callback.answer("Срок кнопки истёк — просто перешлите видео заново.", show_alert=True)
             return
 
+        await callback.answer("⏳ Скачиваю и готовлю повторный рендер...")
+        answered = True
+
         source_key = f"fwd_repost_{old_id}_{int(datetime.datetime.now().timestamp())}"
         dest = RAW_DIR / f"{source_key}.mp4"
         dest.parent.mkdir(parents=True, exist_ok=True)
         await callback.bot.download(meta["file_id"], destination=dest)
+        if not dest.exists() or dest.stat().st_size == 0:
+            raise RuntimeError("Скачанный файл пуст")
 
         if not meta["is_video_note"]:
             try:
@@ -2869,23 +3006,28 @@ async def cb_repost_forwarded(callback: types.CallbackQuery):
                 row_path.unlink(missing_ok=True)
         if not created:
             dest.unlink(missing_ok=True)
-            await callback.answer("Не удалось добавить видео в очередь.")
+            await callback.message.answer("⚠️ Не удалось добавить видео в очередь.")
             return
         summary = ", ".join(f"<b>#{v}</b> [{b} <code>{html.escape(a)}</code>]" for v, a, b in created)
         await callback.message.answer(
             f"📥 Повторный рендер принят → {summary}!",
             parse_mode="HTML",
         )
-        await callback.answer("Отправлено в рендер!")
     except Exception as e:
+        if dest and dest.exists():
+            dest.unlink(missing_ok=True)
         logger.error(f"Error in cb_repost_forwarded: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
+        elif callback.message:
+            await callback.message.answer(f"⚠️ Ошибка повторного рендера: <code>{html.escape(str(e)[:250])}</code>", parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("sendfile_"))
 async def cb_send_rendered_file(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         vid_id = int(callback.data.split("_")[1])
         vid = get_video_by_id(vid_id)
@@ -2902,8 +3044,9 @@ async def cb_send_rendered_file(callback: types.CallbackQuery):
             return
 
         await callback.answer("📤 Отправляю готовый файл...")
+        answered = True
         acc = vid.get("account_name") or "acc1"
-        cap = (vid.get("caption") or "")[:600]
+        cap_escaped = _fit_tg_html_escaped(vid.get("caption") or "", 700)
         kb_rows = []
         if st == "NEEDS_REVIEW":
             kb_rows.append([
@@ -2926,7 +3069,7 @@ async def cb_send_rendered_file(callback: types.CallbackQuery):
             caption=(
                 f"🎬 <b>Готовый ролик #{vid_id}</b> [<code>{html.escape(acc)}</code>]\n"
                 f"Статус: <code>{html.escape(str(st))}</code>\n"
-                f"Подпись: {html.escape(cap)}"
+                f"Подпись: {cap_escaped}"
             ),
             reply_markup=kb,
             parse_mode="HTML",
@@ -2936,31 +3079,46 @@ async def cb_send_rendered_file(callback: types.CallbackQuery):
         )
     except Exception as e:
         logger.error(f"Error in cb_send_rendered_file: {e}", exc_info=True)
-        await callback.answer(f"Ошибка отправки видео: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e, "Ошибка отправки видео: "))
+        elif callback.message:
+            await callback.message.answer(f"⚠️ Ошибка отправки видео: <code>{html.escape(str(e)[:250])}</code>", parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("to_review_"))
 async def cb_move_to_review(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         vid_id = int(callback.data.split("_")[2])
         vid = get_video_by_id(vid_id)
         if not vid:
             await callback.answer("Ролик не найден.", show_alert=True)
             return
-        if vid.get("status") in ("PUBLISHING", "POSTED"):
-            await callback.answer("Ролик уже публикуется или опубликован!", show_alert=True)
+        if vid.get("status") not in ("APPROVED", "NEEDS_REVIEW"):
+            await callback.answer(
+                f"Перенос на проверку недоступен для статуса {vid.get('status')}.",
+                show_alert=True,
+            )
+            return
+        rendered_path = resolve_project_path(vid.get("rendered_path"))
+        if not rendered_path or not rendered_path.exists():
+            await callback.answer("⚠️ Готовый видеофайл не найден на диске.", show_alert=True)
             return
 
         update_video(vid_id, status="NEEDS_REVIEW", clear_scheduled_at=True)
         updated = get_video_by_id(vid_id)
         await callback.answer("Перенесено на ручную проверку!")
+        answered = True
         if updated:
             await send_video_for_review(callback.bot, updated)
     except Exception as e:
         logger.error(f"Error in cb_move_to_review: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
+        elif callback.message:
+            await callback.message.answer(f"⚠️ Ошибка переноса на проверку: <code>{html.escape(str(e)[:250])}</code>", parse_mode="HTML")
 
 
 _TG_AUDIO_DIRECT_EXTS = (".mp3", ".wav", ".m4a", ".aac")
@@ -3062,9 +3220,10 @@ async def handle_uploaded_music(message: types.Message):
 
 @dp.callback_query(F.data.startswith("approve_"))
 async def cb_approve(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
 
+    answered = False
     try:
         vid_id = int(callback.data.split("_")[1])
         vid = get_video_by_id(vid_id)
@@ -3072,8 +3231,12 @@ async def cb_approve(callback: types.CallbackQuery):
             await callback.answer("Ролик не найден.")
             return
 
-        if vid.get("status") not in ("NEEDS_REVIEW", "NEW"):
-            await callback.answer("Ролик уже одобрен или опубликован!")
+        cur_st = vid.get("status")
+        if cur_st in ("NEW", "PROCESSING"):
+            await callback.answer("⏳ Ролик ещё рендерится — дождитесь завершения рендера, затем одобрите!", show_alert=True)
+            return
+        if cur_st != "NEEDS_REVIEW":
+            await callback.answer("Ролик уже одобрен, отклонён или опубликован!")
             return
 
         cfg = load_config()
@@ -3097,7 +3260,7 @@ async def cb_approve(callback: types.CallbackQuery):
             approved_caption = (
                 f"{old_caption}\n\n"
                 f"✅ <b>ОДОБРЕНО И ПОСТАВЛЕНО В ОЧЕРЕДЬ!</b>\n"
-                f"⏰ <b>Время публикации:</b> <code>{human_time}</code>\n"
+                f"⏰ <b>Время публикации:</b> <code>{html.escape(str(human_time))}</code>\n"
                 f"👤 <b>Профиль:</b> <code>{html.escape(acc_name)}</code>\n"
                 f"🛡️ <i>По правилам Instagram: интервал между постами в активные часы.</i>"
             )
@@ -3110,21 +3273,27 @@ async def cb_approve(callback: types.CallbackQuery):
             except Exception:
                 await callback.message.answer(
                     f"✅ <b>Ролик #{vid_id} одобрен и поставлен в очередь!</b>\n\n"
-                    f"⏰ <b>Время публикации:</b> <code>{human_time}</code>\n"
+                    f"⏰ <b>Время публикации:</b> <code>{html.escape(str(human_time))}</code>\n"
                     f"👤 <b>Профиль:</b> <code>{html.escape(acc_name)}</code>",
                     reply_markup=publish_kb,
                     parse_mode="HTML",
                 )
         elif callback.message:
-            await callback.message.answer(
+            ok_text = (
                 f"✅ <b>Ролик #{vid_id} одобрен и поставлен в очередь!</b>\n\n"
-                f"⏰ <b>Время публикации:</b> <code>{human_time}</code>\n"
+                f"⏰ <b>Время публикации:</b> <code>{html.escape(str(human_time))}</code>\n"
                 f"👤 <b>Профиль:</b> <code>{html.escape(acc_name)}</code>\n"
-                f"🛡️ <i>По правилам Instagram: интервал между постами в активные часы.</i>",
-                reply_markup=publish_kb,
-                parse_mode="HTML",
+                f"🛡️ <i>По правилам Instagram: интервал между постами в активные часы.</i>"
             )
-        await callback.answer(f"Одобрено! Выйдет: {human_time}")
+            if callback.message.text is not None:
+                try:
+                    await callback.message.edit_text(ok_text, reply_markup=publish_kb, parse_mode="HTML")
+                except Exception:
+                    await callback.message.answer(ok_text, reply_markup=publish_kb, parse_mode="HTML")
+            else:
+                await callback.message.answer(ok_text, reply_markup=publish_kb, parse_mode="HTML")
+        await callback.answer(f"Одобрено! Выйдет: {human_time}"[:180])
+        answered = True
     except Exception as e:
         logger.error(f"Error in cb_approve: {e}", exc_info=True)
         err_lower = str(e).lower()
@@ -3134,15 +3303,17 @@ async def cb_approve(callback: types.CallbackQuery):
                 await callback.message.answer(alert_text)
             except Exception:
                 pass
-            await callback.answer("⚠️ Ошибка: диск переполнен!", show_alert=True)
-        else:
-            await callback.answer(f"Ошибка: {e}")
+            if not answered:
+                await callback.answer("⚠️ Ошибка: диск переполнен!", show_alert=True)
+        elif not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.callback_query(F.data.startswith("pubnow_"))
 async def cb_publish_now(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         vid_id = int(callback.data.split("_")[1])
         vid = get_video_by_id(vid_id)
@@ -3159,16 +3330,17 @@ async def cb_publish_now(callback: types.CallbackQuery):
         acc_name = vid.get("account_name") or "acc1"
         plat_badge = get_platform_badge(get_account_platform(acc_name, cfg))
         await callback.answer("🚀 Запуск публикации...")
+        answered = True
         await callback.message.answer(
             f"🚀 <b>Видео #{vid_id} ({plat_badge} <code>{html.escape(acc_name)}</code>) запущено на публикацию!</b>\n"
             f"Идёт загрузка на площадку. Бот пришлёт отчёт сразу после завершения.",
             parse_mode="HTML"
         )
 
-        from modules.publisher import publish_due_video
         updated_vid = get_video_by_id(vid_id)
         if updated_vid:
-            asyncio.create_task(publish_due_video(updated_vid, cfg))
+            chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+            asyncio.create_task(_launch_immediate_publish(callback.bot, vid_id, updated_vid, cfg, chat_id))
     except Exception as e:
         logger.error(f"Error in cb_publish_now: {e}", exc_info=True)
         err_lower = str(e).lower()
@@ -3178,9 +3350,10 @@ async def cb_publish_now(callback: types.CallbackQuery):
                 await callback.message.answer(alert_text)
             except Exception:
                 pass
-            await callback.answer("⚠️ Ошибка: диск переполнен!", show_alert=True)
-        else:
-            await callback.answer(f"Ошибка: {e}")
+            if not answered:
+                await callback.answer("⚠️ Ошибка: диск переполнен!", show_alert=True)
+        elif not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.callback_query(F.data.startswith("reject_"))
@@ -3242,29 +3415,49 @@ async def cb_reject(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("rerender_"))
 async def cb_rerender(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
 
     try:
         vid_id = int(callback.data.split("_")[1])
+        vid = get_video_by_id(vid_id)
+        if not vid:
+            await callback.answer("Ролик не найден.", show_alert=True)
+            return
+        if vid.get("status") in ("PUBLISHING", "POSTED"):
+            await callback.answer("Нельзя перерендерить: ролик уже публикуется или опубликован!", show_alert=True)
+            return
+        raw_path = resolve_project_path(vid.get("raw_path"))
+        if not raw_path or not raw_path.exists():
+            await callback.answer("⚠️ Исходный файл не найден на диске — перешлите кружок заново.", show_alert=True)
+            return
+
         update_video(vid_id, status="NEW")
 
         if callback.message and callback.message.caption is not None:
             old_caption = _fit_tg_html_escaped(callback.message.caption or "", 920)
-            await callback.message.edit_caption(
-                caption=f"{old_caption}\n\n🔄 <b>ОТПРАВЛЕН НА ПЕРЕРЕНДЕР</b>",
-                parse_mode="HTML",
-            )
+            try:
+                await callback.message.edit_caption(
+                    caption=f"{old_caption}\n\n🔄 <b>ОТПРАВЛЕН НА ПЕРЕРЕНДЕР</b>",
+                    reply_markup=None,
+                    parse_mode="HTML",
+                )
+            except TelegramBadRequest:
+                pass
         elif callback.message and callback.message.text is not None:
             old_text = _fit_tg_html_escaped(callback.message.text or "", 3900)
-            await callback.message.edit_text(
-                text=f"{old_text}\n\n🔄 <b>ОТПРАВЛЕН НА ПЕРЕРЕНДЕР</b>",
-                parse_mode="HTML",
-            )
+            try:
+                await callback.message.edit_text(
+                    text=f"{old_text}\n\n🔄 <b>ОТПРАВЛЕН НА ПЕРЕРЕНДЕР</b>",
+                    reply_markup=None,
+                    parse_mode="HTML",
+                )
+            except TelegramBadRequest:
+                pass
         await callback.answer("Ролик отправлен на повторный рендер.")
     except Exception as e:
         logger.error(f"Error in cb_rerender: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        await callback.answer(_safe_cb_err(e))
 
 
 @dp.callback_query(F.data.startswith("edit_cap_"))
@@ -3295,6 +3488,8 @@ async def cb_edit_caption(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("cancel_cap_"))
 async def cb_cancel_caption(callback: types.CallbackQuery):
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        return
     user_waiting_caption.pop(callback.from_user.id, None)
     try:
         await callback.message.edit_text("❌ Изменение описания отменено.")
@@ -3306,10 +3501,11 @@ async def cb_cancel_caption(callback: types.CallbackQuery):
 @dp.message(Command("set_caption"))
 async def cmd_set_caption(message: types.Message):
     """Allows setting caption via command: /set_caption <id> <text>"""
-    if not is_admin(message.from_user.id):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
+    _clear_waiting_inputs(message.from_user.id)
 
-    parts = message.text.strip().split(maxsplit=2)
+    parts = (message.text or "").strip().split(maxsplit=2)
     if len(parts) < 3 or not parts[1].isdigit():
         await message.reply(
             "ℹ️ <b>Использование:</b> <code>/set_caption &lt;ID&gt; &lt;Новое описание&gt;</code>\n"
@@ -3328,7 +3524,7 @@ async def cmd_set_caption(message: types.Message):
     update_video(vid_id, caption=new_caption)
     await message.reply(
         f"✅ Описание для ролика <b>#{vid_id}</b> обновлено:\n\n"
-        f"<i>{html.escape(new_caption)}</i>\n\n"
+        f"<i>{_fit_tg_html_escaped(new_caption, 3500)}</i>\n\n"
         f"Нажмите «✅ В очередь» на сообщении с роликом, чтобы подтвердить.",
         parse_mode="HTML",
     )
@@ -3365,6 +3561,8 @@ async def cb_add_channel_prompt(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "cancel_add_channel")
 async def cb_cancel_add_channel(callback: types.CallbackQuery):
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        return
     user_waiting_channel.pop(callback.from_user.id, None)
     try:
         await callback.message.edit_text("❌ Добавление канала отменено.")
@@ -3375,8 +3573,9 @@ async def cb_cancel_add_channel(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "send_all_pending_videos")
 async def cb_send_all_pending_videos(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    answered = False
     try:
         with get_db_connection() as conn:
             rows = conn.execute(
@@ -3386,6 +3585,7 @@ async def cb_send_all_pending_videos(callback: types.CallbackQuery):
             await callback.answer("На проверке нет роликов!")
             return
         await callback.answer(f"Отправляю {len(rows)} видео на проверку...")
+        answered = True
         sent = 0
         for r in rows:
             rec = dict(r)
@@ -3401,7 +3601,10 @@ async def cb_send_all_pending_videos(callback: types.CallbackQuery):
             )
     except Exception as e:
         logger.error(f"Error in send_all_pending_videos: {e}", exc_info=True)
-        await callback.answer(f"Ошибка: {e}")
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
+        elif callback.message:
+            await callback.message.answer(f"⚠️ Ошибка отправки: <code>{html.escape(str(e)[:250])}</code>", parse_mode="HTML")
 
 
 # --- Handlers: Text Message Dispatcher (Channel Add & Caption Editing) ---
@@ -3419,6 +3622,44 @@ async def handle_user_text(message: types.Message):
         return
 
     user_id = message.from_user.id
+
+    # Explicit reply to a review message with "ID #<n>" always takes priority over stale waiting states
+    reply_to = getattr(message, "reply_to_message", None)
+    if reply_to:
+        reply_source = getattr(reply_to, "caption", None) or getattr(reply_to, "text", None) or ""
+        m_reply = re.search(r"ID #(\d+)", reply_source)
+        if m_reply:
+            _clear_waiting_inputs(user_id)
+            target_vid_id = int(m_reply.group(1))
+            new_caption = (message.text or "").strip()
+            vid = get_video_by_id(target_vid_id)
+            if not vid:
+                await message.reply(f"⚠️ Ролик #{target_vid_id} не найден в базе.")
+                return
+            update_video(target_vid_id, caption=new_caption)
+            acc = vid.get("account_name", "acc1")
+            if getattr(reply_to, "caption", None):
+                try:
+                    updated_cap = (
+                        f"🎬 <b>Новый Reel готов к проверке</b>\n"
+                        f"Профиль: <code>{html.escape(str(acc))}</code> (ID #{target_vid_id})\n"
+                        f"Подпись: {_fit_tg_html_escaped(new_caption, 750)}\n\n"
+                        f"<i>✏️ Описание обновлено! Нажмите «В очередь» для отправки.</i>"
+                    )
+                    await reply_to.edit_caption(
+                        caption=updated_cap,
+                        reply_markup=getattr(reply_to, "reply_markup", None),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+            await message.reply(
+                f"✅ Описание для ролика <b>#{target_vid_id}</b> сохранено:\n\n"
+                f"<i>{_fit_tg_html_escaped(new_caption, 3500)}</i>\n\n"
+                f"Нажмите «✅ В очередь» на сообщении с роликом для публикации.",
+                parse_mode="HTML",
+            )
+            return
 
     # -1. Interactive VK Access Token saving via button
     if user_id in user_waiting_vk_token:
@@ -3509,7 +3750,8 @@ async def handle_user_text(message: types.Message):
 
         added = add_telegram_channel(clean_ch)
         cfg = load_config()
-        if cfg.get("telegram", {}).get("channel_collection_enabled"):
+        tg_cfg = (cfg.get("telegram") or {}) if isinstance(cfg, dict) else {}
+        if isinstance(tg_cfg, dict) and tg_cfg.get("channel_collection_enabled"):
             try:
                 from modules.collector import collect_from_all_channels
                 asyncio.create_task(asyncio.to_thread(collect_from_all_channels))

@@ -3,6 +3,7 @@ import os
 import random
 import re
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from PIL import Image
@@ -60,10 +61,15 @@ def check_technical_quality(video_path: Path) -> Tuple[bool, str]:
     ]
     try:
         res = subprocess.run(cmd_vol, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
-        # Parse mean_volume
-        match = re.search(r"mean_volume:\s*(-?[\d\.]+)\s*dB", res.stderr)
+        if res.returncode != 0:
+            return False, f"Volume check ffmpeg error (code {res.returncode})"
+        # Parse mean_volume including digital silence (-inf dB)
+        match = re.search(r"mean_volume:\s*(-inf|-?[\d\.]+)\s*dB", res.stderr)
         if match:
-            mean_vol = float(match.group(1))
+            val_str = match.group(1)
+            if val_str == "-inf":
+                return False, "Audio completely silent: mean_volume is -inf dB (limit > -45 dB)"
+            mean_vol = float(val_str)
             if mean_vol < -45.0:
                 return False, f"Audio too quiet: mean_volume is {mean_vol:.1f} dB (limit > -45 dB)"
     except Exception as e:
@@ -80,6 +86,8 @@ def check_technical_quality(video_path: Path) -> Tuple[bool, str]:
     ]
     try:
         res = subprocess.run(cmd_black, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        if res.returncode != 0:
+            return False, f"Black screen check ffmpeg error (code {res.returncode})"
         # Look for black_duration
         durations = re.findall(r"black_duration:\s*([\d\.]+)", res.stderr)
         for bd in durations:
@@ -96,7 +104,8 @@ def generate_frame_grid_2x2(video_path: Path, output_image_path: Path) -> Path:
     import tempfile
     ffmpeg_bin = get_ffmpeg_bin()
     dur = get_duration(video_path)
-    timestamps = [dur * 0.20, dur * 0.40, dur * 0.60, dur * 0.80]
+    safe_max_ts = max(0.0, dur - 0.5)
+    timestamps = [min(dur * r, safe_max_ts) for r in (0.20, 0.40, 0.60, 0.80)]
 
     output_image_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp_frames_dir:
@@ -105,13 +114,16 @@ def generate_frame_grid_2x2(video_path: Path, output_image_path: Path) -> Path:
             tmp_frame = Path(tmp_frames_dir) / f"frame_{i}.jpg"
             cmd = [
                 ffmpeg_bin, "-y",
+                "-threads", "1",
                 "-ss", f"{ts:.2f}",
                 "-i", str(video_path),
                 "-vframes", "1",
                 "-q:v", "2",
                 str(tmp_frame),
             ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=25)
+            if not tmp_frame.exists():
+                raise FileNotFoundError(f"FFmpeg produced no frame at {ts:.2f}s for {video_path.name}")
             temp_frames.append(tmp_frame)
 
         w_half, h_half = 540, 960
@@ -128,6 +140,21 @@ def generate_frame_grid_2x2(video_path: Path, output_image_path: Path) -> Path:
         grid.save(output_image_path, "JPEG", quality=85)
 
     return output_image_path
+
+
+def _coerce_bool(val: Any, default: bool) -> bool:
+    """Safely converts Gemini JSON bool/string fields without Python 'false' truthiness bugs."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return default
 
 
 def run_ai_review(
@@ -160,8 +187,9 @@ def run_ai_review(
     from google import genai
     from google.genai import types
 
-    grid_path = video_path.parent / f"qa_grid_{video_path.stem}.jpg"
-    audio_sample_path = video_path.parent / f"qa_audio_{video_path.stem}.mp3"
+    run_uid = uuid.uuid4().hex[:8]
+    grid_path = video_path.parent / f"qa_grid_{run_uid}_{video_path.stem}.jpg"
+    audio_sample_path = video_path.parent / f"qa_audio_{run_uid}_{video_path.stem}.mp3"
 
     prompt = (
         "Ты проверяешь качество смонтированного вертикального ролика (Instagram Reels / VK / YouTube Shorts) "
@@ -202,7 +230,7 @@ def run_ai_review(
         except Exception:
             has_audio_clip = False
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=35000))
         model_name = ai_cfg.get("model", "gemini-2.5-flash")
 
         with open(grid_path, "rb") as img_file:
@@ -224,12 +252,24 @@ def run_ai_review(
             ),
         )
 
-        res_text = response.text.strip()
+        res_text = (response.text or "").strip()
         data = json.loads(res_text)
         if not isinstance(data, dict):
             raise ValueError("AI review JSON is not an object")
-        if data.get("caption"):
+        passed_val = _coerce_bool(data.get("passed", True), True)
+        is_ad_val = _coerce_bool(data.get("is_ad", False), False)
+        raw_cap = data.get("caption")
+        clean_cap = raw_cap.strip() if isinstance(raw_cap, str) else ""
+        captions = cfg.get("default_captions") or ["Новое видео! 🔥"]
+        if clean_cap:
+            data["caption"] = clean_cap
             data["ai_used"] = True
+        else:
+            data["caption"] = random.choice(captions)
+            data["ai_used"] = False
+        data["passed"] = passed_val
+        data["is_ad"] = is_ad_val
+        data["reason"] = str(data.get("reason") or ("Passed QA" if passed_val else "Flagged by AI review"))
         return data
     except Exception as e:
         # Graceful fallback on AI error
@@ -263,11 +303,13 @@ def review_video(video_path: Path) -> Dict[str, Any]:
         }
 
     ai_res = run_ai_review(video_path)
-    if not ai_res.get("passed", True) or ai_res.get("is_ad", False):
+    passed_flag = _coerce_bool(ai_res.get("passed", True), True)
+    is_ad_flag = _coerce_bool(ai_res.get("is_ad", False), False)
+    if not passed_flag or is_ad_flag:
         return {
             "status": "NEEDS_REVIEW",
             "passed": False,
-            "reason": ai_res.get("reason", "Flagged by AI review"),
+            "reason": str(ai_res.get("reason") or "Flagged by AI review"),
             "caption": ai_res.get("caption"),
             "ai_used": bool(ai_res.get("ai_used", False)),
         }

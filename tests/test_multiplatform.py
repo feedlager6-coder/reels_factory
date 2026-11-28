@@ -914,6 +914,277 @@ class TestMultiplatformAndDedup(unittest.TestCase):
             loaded = load_config(cpath)
             self.assertEqual(loaded["accounts"]["a1"]["posts_per_day"], 4)
 
+    def test_wave1_to_3_db_crosspost_and_runtime_recovery(self):
+        from datetime import datetime, timedelta, timezone
+        from modules.database import (
+            add_video,
+            exists_content_hash,
+            get_daily_scheduled_count,
+            get_stats,
+            get_video_by_id,
+            init_db,
+            mark_source_seen,
+            recover_stuck_videos,
+        )
+
+        temp_db = self._make_temp_db()
+        try:
+            init_db(temp_db)
+            h_sha = "deadbeef" * 8
+            add_video(
+                source_key="cross_1__ig1",
+                account_name="ig1",
+                raw_path="raw_ig.mp4",
+                content_hash=h_sha,
+                platform="instagram",
+                db_path=temp_db,
+            )
+            mark_source_seen(f"hash:instagram:{h_sha}", db_path=temp_db)
+
+            # Per-platform IG hash must NOT block VK in crosspost mode, while 'all' still sees it
+            self.assertTrue(exists_content_hash(h_sha, platform="instagram", db_path=temp_db))
+            self.assertFalse(exists_content_hash(h_sha, platform="vk", db_path=temp_db))
+            self.assertTrue(exists_content_hash(h_sha, platform="all", db_path=temp_db))
+
+            # Stale runtime recovery (stale_minutes=20)
+            old_ts = (datetime.now(timezone.utc) - timedelta(minutes=35)).isoformat()
+            fresh_ts = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+            from modules.database import update_video
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf_s:
+                tf_s.write(b"123")
+                raw_s_path = tf_s.name
+            try:
+                v_stale = add_video("stale_1", raw_path=raw_s_path, account_name="ig1", status="PROCESSING", db_path=temp_db)
+                v_fresh = add_video("fresh_1", raw_path=raw_s_path, account_name="ig1", status="PROCESSING", db_path=temp_db)
+                v_pub = add_video(
+                    "pub_1",
+                    raw_path=raw_s_path,
+                    account_name="ig1",
+                    status="PUBLISHING",
+                    db_path=temp_db,
+                )
+                update_video(v_pub, scheduled_at=datetime.now(timezone.utc).isoformat(), db_path=temp_db)
+                with self._connect_raw(temp_db) as conn:
+                    conn.execute("UPDATE videos SET updated_at = ? WHERE id = ?", (old_ts, v_stale))
+                    conn.execute("UPDATE videos SET updated_at = ? WHERE id = ?", (fresh_ts, v_fresh))
+                    conn.execute("UPDATE videos SET updated_at = ? WHERE id = ?", (fresh_ts, v_pub))
+                    conn.commit()
+
+                st = get_stats(db_path=temp_db)
+                self.assertIn("PUBLISHING", st)
+                self.assertIn("REJECTED", st)
+                self.assertGreaterEqual(get_daily_scheduled_count("ig1", db_path=temp_db), 1)
+
+                rec_res = recover_stuck_videos(db_path=temp_db, stale_minutes=20)
+                self.assertEqual(rec_res["recovered_processing"], 1)
+                self.assertEqual(get_video_by_id(v_stale, db_path=temp_db)["status"], "NEW")
+                self.assertEqual(get_video_by_id(v_fresh, db_path=temp_db)["status"], "PROCESSING")
+            finally:
+                Path(raw_s_path).unlink(missing_ok=True)
+        finally:
+            self._cleanup_db(temp_db)
+
+    def _connect_raw(self, db_path: Path):
+        from modules.database import get_db_connection
+        return get_db_connection(db_path)
+
+    def test_wave2_renderer_odd_circle_and_reviewer_edge_cases(self):
+        from modules.renderer import render_reel
+        from modules.reviewer import _coerce_bool, check_technical_quality
+
+        # Reviewer boolean & silence edge cases
+        self.assertFalse(_coerce_bool("false", True))
+        self.assertFalse(_coerce_bool("0", True))
+        self.assertTrue(_coerce_bool("yes", False))
+
+        # Check -inf dB audio volume triggers silence failure
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+            tf.write(b"0" * 50000)
+            vid_p = Path(tf.name)
+        try:
+            def _fake_sub(*args, **kwargs):
+                cmd = args[0]
+                joined = " ".join(str(x) for x in cmd)
+                if "volumedetect" in joined:
+                    return SimpleNamespace(returncode=0, stdout="", stderr="mean_volume: -inf dB")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch("modules.reviewer.get_video_dimensions", return_value=(1080, 1920)), patch(
+                "modules.reviewer.get_duration", return_value=10.0
+            ), patch("modules.reviewer.subprocess.run", side_effect=_fake_sub):
+                ok, reason = check_technical_quality(vid_p)
+            self.assertFalse(ok)
+            self.assertIn("-inf dB", reason)
+        finally:
+            vid_p.unlink(missing_ok=True)
+
+        # Odd circle_size=701 aligns to 700 across mask/shadow/border
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            circle = td_p / "c.mp4"
+            bg = td_p / "b.mp4"
+            banner = td_p / "bn.mov"
+            out = td_p / "out.mp4"
+            mask = td_p / "m.png"
+            for f in (circle, bg, banner):
+                f.write_bytes(b"123")
+            captured_cmds = []
+
+            def _fake_ffmpeg(cmd, **kwargs):
+                captured_cmds.append(" ".join(str(x) for x in cmd))
+                out.write_bytes(b"rendered")
+                return SimpleNamespace(returncode=0, stderr=b"", stdout=b"")
+
+            with patch("modules.renderer.get_duration", return_value=10.0), patch(
+                "modules.renderer.has_audio_stream", return_value=True
+            ), patch("modules.renderer.ensure_mask"), patch(
+                "modules.renderer.ensure_circle_shadow", return_value=None
+            ), patch("modules.renderer.ensure_circle_border", return_value=None), patch(
+                "modules.renderer.subprocess.run", side_effect=_fake_ffmpeg
+            ):
+                render_reel(
+                    circle_path=circle,
+                    bg_path=bg,
+                    banner_alpha_path=banner,
+                    music_path=None,
+                    output_path=out,
+                    mask_path=mask,
+                    circle_size=701,
+                    circle_shadow=False,
+                    circle_border_px=0,
+                    uniquify_enabled=False,
+                )
+            self.assertTrue(captured_cmds)
+            self.assertIn("scale=700:700", captured_cmds[-1])
+            self.assertNotIn("701:701", captured_cmds[-1])
+
+    def test_wave2_publisher_transient_errors_and_youtube_limits(self):
+        import asyncio
+        from modules.database import get_account_state, init_account, init_db
+        from modules.publisher import (
+            PublishTransientError,
+            _truncate_utf16,
+            publish_due_video,
+            publish_reel,
+            publish_youtube_short,
+        )
+
+        # UTF-16 truncation keeps emoji intact & <= 100 UTF-16 units
+        long_emoji_title = "🔥" * 70  # 140 UTF-16 code units
+        trunc = _truncate_utf16(long_emoji_title, max_units=100)
+        self.assertLessEqual(len(trunc.encode("utf-16-le")) // 2, 100)
+
+        # Meta 429 transient error raises InstagramTransientError without pausing account
+        meta_429 = SimpleNamespace(
+            ok=False,
+            status_code=429,
+            text='{"error":{"message":"Rate limit","code":4,"is_transient":true}}',
+            json=lambda: {"error": {"message": "Rate limit", "code": 4, "is_transient": True}},
+        )
+        with patch("modules.publisher.requests.post", return_value=meta_429):
+            with self.assertRaises(PublishTransientError):
+                publish_reel("https://v.example/a.mp4", "cap", "123", "IG_TOK")
+
+        # YouTube 403 quotaExceeded raises PublishTransientError and publish_due_video keeps account unpaused
+        temp_db = self._make_temp_db()
+        try:
+            init_db(temp_db)
+            init_account("yt_q1", db_path=temp_db)
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+                tf.write(b"0" * 1024)
+                vid_path = Path(tf.name)
+            try:
+                vid_id = self._add_dummy_approved("yt_q1", vid_path, temp_db)
+                with patch(
+                    "modules.publisher.publish_youtube_short",
+                    side_effect=PublishTransientError("YouTube API quota exceeded"),
+                ), patch.dict(
+                    os.environ,
+                    {
+                        "YT_YT_Q1_CLIENT_ID": "cid",
+                        "YT_YT_Q1_CLIENT_SECRET": "csec",
+                        "YT_YT_Q1_REFRESH_TOKEN": "rtok",
+                    },
+                ):
+                    cfg = {"accounts": {"yt_q1": {"platform": "youtube", "posts_per_day": 3}}}
+                    from modules.database import get_video_by_id
+                    res = asyncio.run(publish_due_video(get_video_by_id(vid_id, db_path=temp_db), cfg, db_path=temp_db))
+                self.assertFalse(res)
+                self.assertFalse(bool(get_account_state("yt_q1", db_path=temp_db)["is_paused"]))
+                self.assertEqual(get_video_by_id(vid_id, db_path=temp_db)["status"], "APPROVED")
+            finally:
+                vid_path.unlink(missing_ok=True)
+        finally:
+            self._cleanup_db(temp_db)
+
+    def _add_dummy_approved(self, acc: str, vid_path: Path, temp_db: Path) -> int:
+        from modules.database import add_video, update_video
+        vid_id = add_video(
+            source_key=f"ytq_{acc}_{vid_path.name}",
+            account_name=acc,
+            raw_path=str(vid_path),
+            status="APPROVED",
+            db_path=temp_db,
+        )
+        update_video(vid_id, rendered_path=str(vid_path), db_path=temp_db)
+        return vid_id
+
+    def test_wave3_studio_ui_and_bot_control_guards(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from fastapi.testclient import TestClient
+        from modules.bot_control import cb_approve, cb_rerender
+        from modules.database import add_video, get_account_state, init_account, init_db, update_account_state
+        from modules.studio_ui import api_verify_vk_token, app
+
+        # 1) BasicAuthMiddleware blocks unauthenticated HEAD /api/config while allowing HEAD /health
+        client = TestClient(app, raise_server_exceptions=False)
+        with patch.dict(os.environ, {"STUDIO_USER": "admin", "STUDIO_PASSWORD": "secret"}):
+            self.assertEqual(client.head("/health").status_code, 200)
+            self.assertEqual(client.head("/api/config").status_code, 401)
+
+        # 2) api_verify_vk_token handles list response from groups.getById
+        u_resp = SimpleNamespace(json=lambda: {"response": [{"first_name": "Ivan", "last_name": "Petrov"}]})
+        g_resp = SimpleNamespace(json=lambda: {"response": [{"id": 123, "name": "MyClub"}]})
+        with patch("modules.studio_ui.requests.post", side_effect=[u_resp, g_resp]):
+            vk_res = api_verify_vk_token({"token": "vk1.tok", "group_id": "-123"})
+        self.assertEqual(vk_res["status"], "ok")
+        self.assertEqual(vk_res["group_name"], "MyClub")
+
+        # 3) cb_approve blocks NEW video and cb_rerender blocks missing raw_path & POSTED
+        temp_db = self._make_temp_db()
+        try:
+            init_db(temp_db)
+            v_new = add_video("new_blk", raw_path="missing_raw.mp4", status="NEW", db_path=temp_db)
+            v_posted = add_video("post_blk", raw_path="missing_raw.mp4", status="POSTED", db_path=temp_db)
+
+            cb1 = SimpleNamespace(
+                from_user=SimpleNamespace(id=1),
+                data=f"approve_{v_new}",
+                answer=AsyncMock(),
+                message=None,
+            )
+            with patch("modules.bot_control.is_admin", return_value=True), patch(
+                "modules.bot_control.get_video_by_id", side_effect=lambda i: {"id": i, "status": "NEW"}
+            ), patch("modules.bot_control.update_video") as m_upd:
+                asyncio.run(cb_approve(cb1))
+            m_upd.assert_not_called()
+
+            cb2 = SimpleNamespace(
+                from_user=SimpleNamespace(id=1),
+                data=f"rerender_{v_new}",
+                answer=AsyncMock(),
+                message=None,
+            )
+            with patch("modules.bot_control.is_admin", return_value=True), patch(
+                "modules.bot_control.get_video_by_id",
+                side_effect=lambda i: {"id": i, "status": "NEEDS_REVIEW", "raw_path": "definitely_missing_xyz.mp4"},
+            ), patch("modules.bot_control.update_video") as m_upd2:
+                asyncio.run(cb_rerender(cb2))
+            m_upd2.assert_not_called()
+        finally:
+            self._cleanup_db(temp_db)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,10 +28,12 @@ def get_duration(file_path: Path) -> float:
         str(file_path),
     ]
     try:
-        output = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE).strip()
+        output = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE, timeout=20).strip()
+        if not output or output.upper() == "N/A":
+            raise ValueError(f"Invalid ffprobe duration output: {output!r}")
         return float(output)
-    except subprocess.CalledProcessError as e:
-        err_msg = e.stderr.strip() if e.stderr else str(e)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, OSError) as e:
+        err_msg = e.stderr.strip() if getattr(e, "stderr", None) else str(e)
         logger.warning(f"ffprobe failed for {file_path}: {err_msg}")
 
         # If file is test_circle, recover immediately from clean sample
@@ -78,7 +80,7 @@ def has_audio_stream(file_path: Path) -> bool:
         str(file_path),
     ]
     try:
-        output = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE).strip()
+        output = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE, timeout=20).strip()
         return bool(output and "audio" in output)
     except Exception:
         return False
@@ -134,7 +136,7 @@ def get_video_dimensions(file_path: Path) -> Tuple[int, int]:
         str(file_path),
     ]
     try:
-        output = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE).strip()
+        output = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE, timeout=20).strip()
         w, h = output.split("x")
         return int(w), int(h)
     except Exception:
@@ -283,7 +285,7 @@ def crop_white_borders_if_needed(circle_path: Path, temp_dir: Optional[Path] = N
         return circle_path
 
     h, w = frame.shape[:2]
-    if abs(w - h) < 5:
+    if abs(w - h) < 5 or w < 20 or h < 20:
         return circle_path
 
     corners = [
@@ -318,7 +320,11 @@ def crop_white_borders_if_needed(circle_path: Path, temp_dir: Optional[Path] = N
                     "-c:a", "copy",
                     str(cropped_path),
                 ]
-                subprocess.run(cmd, check=True)
+                try:
+                    subprocess.run(cmd, check=True, timeout=90)
+                except Exception:
+                    cropped_path.unlink(missing_ok=True)
+                    raise
                 return cropped_path
 
     return circle_path
@@ -359,10 +365,13 @@ def render_reel(
     Supports running with or without background music, music start offset, and loudness auto-music.
     Ensures strict lip-sync and audio/video timestamp alignment.
     """
+    circle_size_even = max(2, (int(circle_size) // 2) * 2)
     if output_path is None:
         output_path = Path("data/rendered") / f"reel_{int(time.time())}.mp4"
     if mask_path is None:
-        mask_path = Path("assets/masks") / f"mask_{shape}_{circle_size}_{corner_radius}.png"
+        mask_path = Path("assets/masks") / f"mask_{shape}_{circle_size_even}_{corner_radius}.png"
+    elif int(circle_size) != circle_size_even:
+        mask_path = mask_path.parent / f"mask_{shape}_{circle_size_even}_{corner_radius}.png"
     circle_dur = get_duration(circle_path)
     bg_dur = get_duration(bg_path)
 
@@ -399,25 +408,25 @@ def render_reel(
         if (uniquify_enabled and bg_dur > target_dur + 2.0)
         else 0.0
     )
-    circle_x = (1080 - circle_size) // 2 + circle_x_offset
+    circle_x = (1080 - circle_size_even) // 2 + circle_x_offset
 
     has_voice = has_audio_stream(circle_path)
 
     masks_dir = mask_path.parent
-    ensure_mask(mask_path, shape=shape, size=circle_size, radius=corner_radius)
+    ensure_mask(mask_path, shape=shape, size=circle_size_even, radius=corner_radius)
 
     shadow_path = None
     if circle_shadow:
-        shadow_path = masks_dir / f"shadow_{shape}_{circle_size}_{corner_radius}.png"
-        ensure_circle_shadow(shadow_path, shape=shape, size=circle_size, radius=corner_radius, pad=60)
+        shadow_path = masks_dir / f"shadow_{shape}_{circle_size_even}_{corner_radius}.png"
+        ensure_circle_shadow(shadow_path, shape=shape, size=circle_size_even, radius=corner_radius, pad=60)
 
     border_path = None
     if circle_border_px > 0:
-        border_path = masks_dir / f"border_{shape}_{circle_size}_{corner_radius}_{circle_border_px}.png"
+        border_path = masks_dir / f"border_{shape}_{circle_size_even}_{corner_radius}_{circle_border_px}.png"
         ensure_circle_border(
             border_path,
             shape=shape,
-            size=circle_size,
+            size=circle_size_even,
             radius=corner_radius,
             border_px=circle_border_px,
         )
@@ -492,7 +501,6 @@ def render_reel(
 
     # 2. Circle video with alpha mask in yuva420p with strict SAR=1 and PTS zero-alignment
     hflip_filter = "hflip," if mirror_circle else ""
-    circle_size_even = max(2, (int(circle_size) // 2) * 2)
     c_vid_chain = (
         f"[1:v]setsar=1,{hflip_filter}{c_crop_expr},{c_eq_filter}scale={circle_size_even}:{circle_size_even}:flags=lanczos,"
         f"setpts={pts_mult:.5f}*(PTS-STARTPTS),fps=30,format=yuva420p,setsar=1[c_vid];"
@@ -553,21 +561,31 @@ def render_reel(
     # Synchronizes voice audio accurately with video frames (PTS zero-alignment + aresample async).
     # Silenceremove is avoided to preserve lip-sync with video.
     mus_trim = (
-        f"atrim=start={music_start_offset:.2f},asetpts=PTS-STARTPTS,aloop=loop=-1:size=2e+09,"
+        f"atrim=start={music_start_offset:.2f},asetpts=PTS-STARTPTS,"
         if music_start_offset > 0.0
         else ""
     )
 
+    duck_ratio = max(1, min(20, int(ducking_strength)))
     if use_music:
         if has_voice:
-            a_filter = (
-                f"[1:a]asetpts=PTS-STARTPTS,atempo={speed:.5f},aresample=async=1000:first_pts=0,"
-                f"aformat=sample_rates=48000:channel_layouts=stereo,volume=1.0,asplit=2[voice_out][voice_sc];"
-                f"[{music_input_idx}:a]{mus_trim}aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[mus_low];"
-                f"[mus_low][voice_sc]sidechaincompress=threshold=0.02:ratio={ducking_strength}:attack=20:release=250[mus_ducked];"
-                f"[voice_out][mus_ducked]amix=inputs=2:duration=first:dropout_transition=2,"
-                f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
-            )
+            if duck_ratio > 1:
+                a_filter = (
+                    f"[1:a]asetpts=PTS-STARTPTS,atempo={speed:.5f},aresample=async=1000:first_pts=0,"
+                    f"aformat=sample_rates=48000:channel_layouts=stereo,volume=1.0,asplit=2[voice_out][voice_sc];"
+                    f"[{music_input_idx}:a]{mus_trim}aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[mus_low];"
+                    f"[mus_low][voice_sc]sidechaincompress=threshold=0.02:ratio={duck_ratio}:attack=20:release=250[mus_ducked];"
+                    f"[voice_out][mus_ducked]amix=inputs=2:duration=longest:dropout_transition=2,"
+                    f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
+                )
+            else:
+                a_filter = (
+                    f"[1:a]asetpts=PTS-STARTPTS,atempo={speed:.5f},aresample=async=1000:first_pts=0,"
+                    f"aformat=sample_rates=48000:channel_layouts=stereo,volume=1.0[voice_out];"
+                    f"[{music_input_idx}:a]{mus_trim}aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[mus_low];"
+                    f"[voice_out][mus_low]amix=inputs=2:duration=longest:dropout_transition=2,"
+                    f"afade=t=out:st={fade_start:.2f}:d={end_fade_audio:.2f}[aout]"
+                )
         else:
             a_filter = (
                 f"[{music_input_idx}:a]{mus_trim}aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f},"
@@ -617,8 +635,21 @@ def render_reel(
         str(output_path),
     ]
 
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=280)
+    except Exception:
+        if output_path.exists():
+            try:
+                output_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     if proc.returncode != 0:
+        if output_path.exists():
+            try:
+                output_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         err_lines = proc.stderr.strip().splitlines()[-15:]
         err_summary = "\n".join(err_lines)
         logger.error(f"FFmpeg rendering failed with exit code {proc.returncode}:\n{err_summary}")

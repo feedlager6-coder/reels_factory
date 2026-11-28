@@ -1,4 +1,5 @@
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -156,6 +157,7 @@ def prep_banner(
     if duration > 0:
         cmd.extend(["-t", f"{duration:.2f}"])
 
+    tmp_alpha = output_alpha.with_name(f".tmp_{output_alpha.stem}.mov")
     cmd.extend([
         "-i", str(input_banner),
         "-vf", (
@@ -172,10 +174,19 @@ def prep_banner(
         "-threads", "1",
         "-r", "30",
         "-an",
-        str(output_alpha),
+        str(tmp_alpha),
     ])
 
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(cmd, check=True, timeout=180)
+        os.replace(tmp_alpha, output_alpha)
+    except Exception:
+        if tmp_alpha.exists():
+            try:
+                tmp_alpha.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     print(f"✅ Transparent banner created: {output_alpha}")
 
     if test_frame:

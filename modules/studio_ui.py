@@ -1,6 +1,7 @@
 import asyncio
 import base64
 from collections import deque
+import hashlib
 import json
 import logging
 import os
@@ -8,8 +9,10 @@ import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -47,6 +50,7 @@ from modules.config import (
     resolve_project_path,
     save_config,
     unhide_asset,
+    update_env_file,
 )
 from modules.database import (
     DB_WRITE_LOCK,
@@ -289,10 +293,6 @@ class BasicAuthMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
-        # Allow generic HEAD requests without auth (used by load balancers)
-        if request.method == "HEAD":
-            return Response(status_code=200)
-
         expected_user = os.getenv("STUDIO_USER", "admin").strip()
         expected_pass = os.getenv("STUDIO_PASSWORD", "changeme").strip()
 
@@ -337,7 +337,7 @@ app.add_middleware(BasicAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -402,6 +402,8 @@ def serve_public_media(token_name: str, request: Request = None):
             media_type = "image/jpeg"
         elif ext == ".png":
             media_type = "image/png"
+        elif ext == ".webp":
+            media_type = "image/webp"
 
         try:
             file_size = file_path.stat().st_size
@@ -435,8 +437,9 @@ def serve_public_media(token_name: str, request: Request = None):
 
 
 def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool = False) -> Path:
-    """Extracts a still frame from a video file to PNG/JPG for the studio preview."""
-    cache_name = f"{source_file.stem}_{int(timestamp * 100)}_{'alpha' if is_alpha else 'rgb'}.png"
+    """Extracts a still frame from a video file to PNG/JPG for the studio preview atomically."""
+    parent_hash = hashlib.md5(str(source_file.parent).encode("utf-8")).hexdigest()[:6]
+    cache_name = f"{source_file.stem}_{parent_hash}_{int(timestamp * 100)}_{'alpha' if is_alpha else 'rgb'}.png"
     cached_path = CACHE_DIR / cache_name
 
     # If valid cached file exists (>1000 bytes), return it
@@ -448,6 +451,9 @@ def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool =
                 cached_path.unlink()
             except Exception:
                 pass
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = CACHE_DIR / f".tmp_{uuid.uuid4().hex[:8]}_{cache_name}"
 
     # For non-alpha frames (RGB), prioritize OpenCV: instant, in-process, zero subprocess overhead
     if not is_alpha:
@@ -463,11 +469,18 @@ def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool =
                     ret, frame = cap.read()
                 cap.release()
                 if ret and frame is not None:
-                    cv2.imwrite(str(cached_path), frame)
-                    if cached_path.exists() and cached_path.stat().st_size > 1000:
+                    cv2.imwrite(str(tmp_path), frame)
+                    if tmp_path.exists() and tmp_path.stat().st_size > 1000:
+                        os.replace(tmp_path, cached_path)
                         return cached_path
         except Exception as cv_err:
             logger.warning(f"OpenCV frame extraction failed for {source_file}: {cv_err}")
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     # FFmpeg extraction fallback
     ffmpeg_bin = get_ffmpeg_bin()
@@ -478,7 +491,7 @@ def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool =
             "-i", str(source_file),
             "-vframes", "1",
             "-pix_fmt", "rgba",
-            str(cached_path),
+            str(tmp_path),
         ]
     else:
         cmd = [
@@ -487,15 +500,22 @@ def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool =
             "-i", str(source_file),
             "-vframes", "1",
             "-q:v", "2",
-            str(cached_path),
+            str(tmp_path),
         ]
 
     try:
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        if cached_path.exists() and cached_path.stat().st_size > 1000:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=25)
+        if tmp_path.exists() and tmp_path.stat().st_size > 1000:
+            os.replace(tmp_path, cached_path)
             return cached_path
     except Exception as e:
         logger.warning(f"Failed to extract frame with ffmpeg from {source_file}: {e}")
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     # Fallback to static sample if it was the circle
     static_sample = PROJECT_ROOT / "assets" / "samples" / "test_circle.jpg"
@@ -516,31 +536,38 @@ def api_get_config():
 async def api_save_config(config_data: Dict[str, Any]):
     try:
         cur_cfg = load_config(get_config_path())
+        if not isinstance(cur_cfg, dict):
+            cur_cfg = {}
         # Preserve default_cover and paths.default_cover if omitted or empty from frontend
+        cur_paths = cur_cfg.get("paths") if isinstance(cur_cfg.get("paths"), dict) else {}
         if not config_data.get("default_cover") and cur_cfg.get("default_cover"):
             config_data["default_cover"] = cur_cfg["default_cover"]
-        if "paths" in cur_cfg:
-            if "paths" not in config_data:
-                config_data["paths"] = cur_cfg["paths"]
-            elif not config_data["paths"].get("default_cover") and cur_cfg["paths"].get("default_cover"):
-                config_data["paths"]["default_cover"] = cur_cfg["paths"]["default_cover"]
+        if cur_paths:
+            if not isinstance(config_data.get("paths"), dict):
+                config_data["paths"] = dict(cur_paths)
+            elif not config_data["paths"].get("default_cover") and cur_paths.get("default_cover"):
+                config_data["paths"]["default_cover"] = cur_paths["default_cover"]
         # Preserve server/bot-controlled automation toggles and hidden_assets from concurrent clobbering
-        cur_tg = cur_cfg.get("telegram", {}) if isinstance(cur_cfg.get("telegram"), dict) else {}
+        cur_tg = cur_cfg.get("telegram") if isinstance(cur_cfg.get("telegram"), dict) else {}
+        if not isinstance(config_data.get("telegram"), dict):
+            config_data["telegram"] = {}
         if "autopilot" in cur_cfg or "autopilot" in cur_tg:
             cur_ap = bool(cur_cfg.get("autopilot", False) or cur_tg.get("autopilot", False))
             config_data["autopilot"] = cur_ap
-            config_data.setdefault("telegram", {})["autopilot"] = cur_ap
+            config_data["telegram"]["autopilot"] = cur_ap
         for tg_flag in ("channel_collection_enabled", "channel_collection_manual_off"):
             if tg_flag in cur_tg:
-                config_data.setdefault("telegram", {})[tg_flag] = cur_tg[tg_flag]
+                config_data["telegram"][tg_flag] = cur_tg[tg_flag]
         if "hidden_assets" in cur_cfg and "hidden_assets" not in config_data:
             config_data["hidden_assets"] = cur_cfg["hidden_assets"]
         if "distribution_mode" not in config_data and "distribution_mode" in cur_cfg:
             config_data["distribution_mode"] = cur_cfg["distribution_mode"]
-        if "distribution_mode" in cur_tg and "distribution_mode" not in config_data.get("telegram", {}):
-            config_data.setdefault("telegram", {})["distribution_mode"] = cur_tg["distribution_mode"]
+        if "distribution_mode" in cur_tg and "distribution_mode" not in config_data["telegram"]:
+            config_data["telegram"]["distribution_mode"] = cur_tg["distribution_mode"]
 
-        active_accs = list(config_data.get("accounts", {}).keys())
+        accounts_dict = config_data.get("accounts") if isinstance(config_data.get("accounts"), dict) else {}
+        config_data["accounts"] = accounts_dict
+        active_accs = list(accounts_dict.keys())
         save_config(config_data, get_config_path())
 
         # Synchronize accounts_state in SQLite under DB_WRITE_LOCK
@@ -569,11 +596,11 @@ async def api_save_config(config_data: Dict[str, Any]):
         try:
             root_cfg_path = PROJECT_ROOT / "config.yaml"
             if root_cfg_path.exists():
-                with open(root_cfg_path, "r", encoding="utf-8") as f:
-                    root_data = yaml.safe_load(f) or {}
-                root_data["accounts"] = config_data.get("accounts", {})
-                with open(root_cfg_path, "w", encoding="utf-8") as f:
-                    yaml.safe_dump(root_data, f, allow_unicode=True, sort_keys=False)
+                root_data = load_config(root_cfg_path)
+                if not isinstance(root_data, dict):
+                    root_data = {}
+                root_data["accounts"] = accounts_dict
+                save_config(root_data, root_cfg_path)
         except Exception:
             pass
 
@@ -586,27 +613,27 @@ async def api_save_config(config_data: Dict[str, Any]):
 @app.delete("/api/accounts/{account_name}")
 def api_delete_account(account_name: str):
     """Deletes an account from config.yaml, data/config.yaml, and SQLite accounts_state."""
-    from modules.database import delete_account, get_db_connection
+    from modules.database import delete_account
     cfg_path = get_config_path()
     cfg = load_config(cfg_path)
-    if "accounts" in cfg and account_name in cfg["accounts"]:
-        del cfg["accounts"][account_name]
+    accs = cfg.get("accounts") if isinstance(cfg, dict) and isinstance(cfg.get("accounts"), dict) else {}
+    if account_name in accs:
+        del accs[account_name]
         save_config(cfg, cfg_path)
 
     try:
         root_path = PROJECT_ROOT / "config.yaml"
         if root_path.exists():
-            with open(root_path, "r", encoding="utf-8") as f:
-                root_data = yaml.safe_load(f) or {}
-            if "accounts" in root_data and account_name in root_data["accounts"]:
-                del root_data["accounts"][account_name]
-                with open(root_path, "w", encoding="utf-8") as f:
-                    yaml.safe_dump(root_data, f, allow_unicode=True, sort_keys=False)
+            root_data = load_config(root_path)
+            root_accs = root_data.get("accounts") if isinstance(root_data, dict) and isinstance(root_data.get("accounts"), dict) else {}
+            if account_name in root_accs:
+                del root_accs[account_name]
+                save_config(root_data, root_path)
     except Exception as e:
         logger.warning(f"Failed deleting account from root config: {e}")
 
     delete_account(account_name)
-    return {"status": "ok", "deleted": account_name, "accounts": list(cfg.get("accounts", {}).keys())}
+    return {"status": "ok", "deleted": account_name, "accounts": list(accs.keys())}
 
 
 @app.post("/api/history/clear")
@@ -654,62 +681,29 @@ def api_get_env():
 
 def _persist_env_updates(raw_updates: Dict[str, Any]) -> Dict[str, str]:
     """Sanitizes and atomically persists key=value pairs into data/.env and os.environ."""
-    incoming: Dict[str, str] = {}
-    for k, v in raw_updates.items():
-        key_str = str(k or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_]+", key_str):
-            continue
-        val_str = str(v if v is not None else "").replace("\r", "").replace("\n", "")
-        incoming[key_str] = val_str
-
-    existing_lines = []
-    source_env = ENV_PATH if ENV_PATH.exists() else (PROJECT_ROOT / ".env")
-    if source_env.exists():
-        with open(source_env, "r", encoding="utf-8") as f:
-            existing_lines = f.readlines()
-
-    written_keys = set()
-    new_lines = []
-    for line in existing_lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            k, _ = stripped.split("=", 1)
-            k = k.strip()
-            if k in incoming:
-                val = incoming[k]
-                new_lines.append(f"{k}={val}\n")
-                os.environ[k] = val
-                written_keys.add(k)
-                continue
-        new_lines.append(line)
-
-    for k, v in incoming.items():
-        if k not in written_keys:
-            new_lines.append(f"{k}={v}\n")
-            os.environ[k] = v
-
-    ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(ENV_PATH, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
-    return incoming
+    return update_env_file(raw_updates, env_path=ENV_PATH, strip_values=False)
 
 
 @app.post("/api/env")
 async def api_save_env(data: Dict[str, Any]):
     """Saves updated environment variables to data/.env file and updates os.environ."""
     try:
-        incoming = _persist_env_updates(data.get("env", {}))
+        raw_env = data.get("env") if isinstance(data, dict) and isinstance(data.get("env"), dict) else {}
+        incoming = _persist_env_updates(raw_env)
 
-        # Persist Instagram tokens into accounts_state (VK/YT accounts are synced cleanly by /api/config)
+        # Persist or clear Instagram tokens in accounts_state (VK/YT accounts are synced cleanly by /api/config)
         cfg_accounts = (load_config().get("accounts") or {})
         san_to_acc = {str(a).upper().replace(".", "_").replace("-", "_"): a for a in cfg_accounts.keys()}
         for k, v in incoming.items():
-            if k.startswith("IG_") and k.endswith("_ACCESS_TOKEN") and v:
+            if k.startswith("IG_") and k.endswith("_ACCESS_TOKEN"):
                 raw_san = k[3:-13].upper()
                 acc_name = san_to_acc.get(raw_san, raw_san.lower())
-                now_str = datetime.now(timezone.utc).isoformat()
-                init_account(acc_name, access_token=v)
-                update_account_state(acc_name, access_token=v, token_updated_at=now_str)
+                if v:
+                    now_str = datetime.now(timezone.utc).isoformat()
+                    init_account(acc_name, access_token=v)
+                    update_account_state(acc_name, access_token=v, token_updated_at=now_str)
+                elif get_account_state(acc_name):
+                    update_account_state(acc_name, access_token="", token_updated_at="")
 
         return {"status": "ok", "message": "Секреты успешно сохранены в data/.env и базе данных"}
     except Exception as e:
@@ -811,7 +805,9 @@ def api_get_video_thumb(video_id: int):
         raise HTTPException(status_code=404, detail="No media available for thumbnail")
 
     frame = get_cached_frame(source_path, timestamp=1.5, is_alpha=False)
-    return FileResponse(frame, media_type="image/jpeg")
+    f_ext = frame.suffix.lower()
+    m_type = "image/png" if f_ext == ".png" else ("image/webp" if f_ext == ".webp" else "image/jpeg")
+    return FileResponse(frame, media_type=m_type)
 
 
 @app.post("/api/collector/scan")
@@ -832,6 +828,7 @@ async def api_collector_backfill(limit: int = Query(10)):
 
 @app.get("/api/logs")
 def api_get_logs(lines: int = 40):
+    lines = max(1, min(lines, 1000))
     log_file = PROJECT_ROOT / "data" / "logs" / "farm.log"
     if not log_file.exists():
         return {"logs": ["Лог-файл ещё не создан. Запустите ферму."]}
@@ -847,8 +844,8 @@ def api_get_logs(lines: int = 40):
 @app.get("/api/autopilot")
 def api_get_autopilot():
     cfg = load_config(CONFIG_PATH)
-    tg_cfg = cfg.get("telegram", {})
-    ap = bool(cfg.get("autopilot", False) or tg_cfg.get("autopilot", False))
+    tg_cfg = (cfg.get("telegram") or {}) if isinstance(cfg, dict) and isinstance(cfg.get("telegram"), dict) else {}
+    ap = bool((cfg or {}).get("autopilot", False) or tg_cfg.get("autopilot", False))
     col = bool(tg_cfg.get("channel_collection_enabled", False))
     return {"autopilot": ap, "channel_collection_enabled": col}
 
@@ -857,8 +854,12 @@ def api_get_autopilot():
 async def api_set_autopilot(data: Dict[str, Any]):
     val = bool(data.get("autopilot", False))
     cfg = load_config(CONFIG_PATH)
+    if not isinstance(cfg, dict):
+        cfg = {}
     cfg["autopilot"] = val
-    tg_cfg = cfg.setdefault("telegram", {})
+    if not isinstance(cfg.get("telegram"), dict):
+        cfg["telegram"] = {}
+    tg_cfg = cfg["telegram"]
     tg_cfg["autopilot"] = val
     if val:
         tg_cfg["channel_collection_enabled"] = True
@@ -886,7 +887,11 @@ async def api_set_autopilot(data: Dict[str, Any]):
 async def api_toggle_channel_collection(data: Dict[str, Any]):
     val = bool(data.get("enabled", False))
     cfg = load_config(CONFIG_PATH)
-    tg_cfg = cfg.setdefault("telegram", {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if not isinstance(cfg.get("telegram"), dict):
+        cfg["telegram"] = {}
+    tg_cfg = cfg["telegram"]
     tg_cfg["channel_collection_enabled"] = val
     tg_cfg["channel_collection_manual_off"] = not val
     save_config(cfg, CONFIG_PATH)
@@ -1314,8 +1319,10 @@ async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = 
 
     if set_as_default:
         cfg = load_config(CONFIG_PATH)
+        if not isinstance(cfg, dict):
+            cfg = {}
         cfg["default_cover"] = rel_path
-        if "paths" not in cfg:
+        if not isinstance(cfg.get("paths"), dict):
             cfg["paths"] = {}
         cfg["paths"]["default_cover"] = rel_path
         save_config(cfg, CONFIG_PATH)
@@ -1324,8 +1331,10 @@ async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = 
         if root_cfg.exists() and root_cfg != CONFIG_PATH:
             try:
                 rcfg = load_config(root_cfg)
+                if not isinstance(rcfg, dict):
+                    rcfg = {}
                 rcfg["default_cover"] = rel_path
-                if "paths" not in rcfg:
+                if not isinstance(rcfg.get("paths"), dict):
                     rcfg["paths"] = {}
                 rcfg["paths"]["default_cover"] = rel_path
                 save_config(rcfg, root_cfg)
@@ -1341,13 +1350,36 @@ async def api_upload_cover(file: UploadFile = File(...), set_as_default: bool = 
     }
 
 
+def _validate_cover_path_in_project(raw_path: str) -> str:
+    """Validates a cover path stays within allowed cover roots and returns normalized relative path or raises 400."""
+    raw_clean = raw_path.strip().replace("\\", "/")
+    p = Path(raw_clean)
+    if ".." in p.parts:
+        raise HTTPException(status_code=400, detail="Недопустимый путь обложки")
+    resolved = p.resolve() if p.is_absolute() else (PROJECT_ROOT / p).resolve()
+    allowed_roots = [
+        (PROJECT_ROOT / "data" / "uploads" / "covers").resolve(),
+        (PROJECT_ROOT / "assets" / "covers").resolve(),
+        (PROJECT_ROOT / "assets").resolve(),
+        (PROJECT_ROOT / "data").resolve(),
+    ]
+    if not resolved.is_relative_to(PROJECT_ROOT.resolve()) or not any(
+        resolved.is_relative_to(root) for root in allowed_roots
+    ):
+        raise HTTPException(status_code=400, detail="Недопустимый путь обложки")
+    return str(resolved.relative_to(PROJECT_ROOT.resolve())).replace("\\", "/")
+
+
 @app.post("/api/settings/default-cover")
 def api_set_default_cover(payload: SetDefaultCoverRequest):
     """Sets or clears global default cover for all published Reels."""
-    cover_path = payload.cover_path.strip() if payload.cover_path else ""
+    raw_cover = payload.cover_path.strip() if payload.cover_path else ""
+    cover_path = _validate_cover_path_in_project(raw_cover) if raw_cover else ""
     cfg = load_config(CONFIG_PATH)
+    if not isinstance(cfg, dict):
+        cfg = {}
     cfg["default_cover"] = cover_path
-    if "paths" not in cfg:
+    if not isinstance(cfg.get("paths"), dict):
         cfg["paths"] = {}
     cfg["paths"]["default_cover"] = cover_path
     save_config(cfg, CONFIG_PATH)
@@ -1356,8 +1388,10 @@ def api_set_default_cover(payload: SetDefaultCoverRequest):
     if root_cfg.exists() and root_cfg != CONFIG_PATH:
         try:
             rcfg = load_config(root_cfg)
+            if not isinstance(rcfg, dict):
+                rcfg = {}
             rcfg["default_cover"] = cover_path
-            if "paths" not in rcfg:
+            if not isinstance(rcfg.get("paths"), dict):
                 rcfg["paths"] = {}
             rcfg["paths"]["default_cover"] = cover_path
             save_config(rcfg, root_cfg)
@@ -1472,18 +1506,27 @@ def api_delete_cover(filename: str):
 
     # If it was default_cover, clear it
     cfg = load_config(CONFIG_PATH)
-    default_cover = cfg.get("default_cover", "")
-    if filename in default_cover:
+    if not isinstance(cfg, dict):
+        cfg = {}
+    default_cover = str(cfg.get("default_cover") or "")
+    paths_dict = cfg.get("paths") if isinstance(cfg.get("paths"), dict) else {}
+    paths_def_cover = str(paths_dict.get("default_cover") or "")
+    if (default_cover and Path(default_cover).name == safe_name) or (
+        paths_def_cover and Path(paths_def_cover).name == safe_name
+    ):
         cfg["default_cover"] = ""
-        if "paths" in cfg and "default_cover" in cfg["paths"]:
+        if isinstance(cfg.get("paths"), dict) and "default_cover" in cfg["paths"]:
             cfg["paths"]["default_cover"] = ""
         save_config(cfg, CONFIG_PATH)
         root_cfg = PROJECT_ROOT / "config.yaml"
         if root_cfg.exists() and root_cfg != CONFIG_PATH:
             try:
                 rcfg = load_config(root_cfg)
-                rcfg["default_cover"] = ""
-                save_config(rcfg, root_cfg)
+                if isinstance(rcfg, dict):
+                    rcfg["default_cover"] = ""
+                    if isinstance(rcfg.get("paths"), dict) and "default_cover" in rcfg["paths"]:
+                        rcfg["paths"]["default_cover"] = ""
+                    save_config(rcfg, root_cfg)
             except Exception:
                 pass
 
@@ -1496,7 +1539,8 @@ def api_set_video_cover(video_id: int, payload: SetVideoCoverRequest):
     video = get_video_by_id(video_id)
     if not video:
         raise HTTPException(status_code=404, detail="Video not found")
-    cpath = payload.cover_path.strip() if payload.cover_path else None
+    raw_cpath = payload.cover_path.strip() if payload.cover_path else ""
+    cpath = _validate_cover_path_in_project(raw_cpath) if raw_cpath else None
     update_video(video_id=video_id, cover_path=cpath)
     return {"status": "ok", "video_id": video_id, "cover_path": cpath}
 
@@ -1546,7 +1590,7 @@ def api_verify_instagram_token(payload: VerifyTokenRequest):
     ig_user_id = payload.ig_user_id.strip() if payload.ig_user_id else ""
 
     cfg = load_config(CONFIG_PATH)
-    acc_cfg = cfg.get("accounts", {}).get(acc, {})
+    acc_cfg = ((cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}).get(acc) or {}
 
     if not token:
         # Load from DB or env or config
@@ -1572,6 +1616,8 @@ def api_verify_instagram_token(payload: VerifyTokenRequest):
 
             # Case A: ig_user_id is provided
             if ig_user_id:
+                if not ig_user_id.isdigit():
+                    return {"status": "error", "message": "Некорректный Instagram User ID: ожидается числовой ID."}
                 resp = requests.get(
                     f"{fb_base}/{ig_user_id}",
                     params={
@@ -1751,8 +1797,14 @@ def api_verify_vk_token(data: Dict[str, Any]):
                     "status": "error",
                     "message": f"Пользователь проверен ({owner_label}), но ошибка group_id={group_id}: [{err.get('error_code')}] {err.get('error_msg')}",
                 }
-            glist = (gres.get("response") or {}).get("groups") or gres.get("response") or []
-            if glist and isinstance(glist, list):
+            resp_obj = gres.get("response")
+            if isinstance(resp_obj, dict):
+                glist = resp_obj.get("groups") or []
+            elif isinstance(resp_obj, list):
+                glist = resp_obj
+            else:
+                glist = []
+            if glist and isinstance(glist, list) and isinstance(glist[0], dict):
                 group_label = glist[0].get("name") or f"club{gid_clean}"
 
         msg = f"VK токен валиден! Профиль: {owner_label}."
@@ -2011,9 +2063,11 @@ def api_preview_circle_frame():
         if circle_path.exists():
             frame = get_cached_frame(circle_path, timestamp=1.5, is_alpha=False)
             if frame.exists() and frame.suffix.lower() in [".jpg", ".jpeg", ".png", ".webp"] and frame.stat().st_size > 1000:
+                f_ext = frame.suffix.lower()
+                m_type = "image/png" if f_ext == ".png" else ("image/webp" if f_ext == ".webp" else "image/jpeg")
                 return FileResponse(
                     frame,
-                    media_type="image/jpeg",
+                    media_type=m_type,
                     headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
                 )
     except Exception as e:
@@ -2144,7 +2198,9 @@ def api_preview_background(account: str, filename: str):
         bg_path = d / safe_name
         if bg_path.exists():
             frame = get_cached_frame(bg_path, timestamp=2.0, is_alpha=False)
-            return FileResponse(frame, media_type="image/jpeg")
+            f_ext = frame.suffix.lower()
+            m_type = "image/png" if f_ext == ".png" else ("image/webp" if f_ext == ".webp" else "image/jpeg")
+            return FileResponse(frame, media_type=m_type)
     raise HTTPException(status_code=404, detail="Background file not found")
 
 
@@ -2189,10 +2245,12 @@ async def api_render_preview(account: str = Query("acc1")):
     """Executes a real test render with the current configuration of the account profile."""
     from scripts.test_render import run_test_render
     from modules.renderer import RENDER_LOCK
+    safe_acc = _safe_filename(account)
+    rendered_path: Optional[Path] = None
     try:
         cleanup_old_test_renders(PROJECT_ROOT / "data" / "rendered", keep_count=3)
         async with RENDER_LOCK:
-            rendered_path = await asyncio.to_thread(run_test_render, account)
+            rendered_path = await asyncio.to_thread(run_test_render, safe_acc)
         if not rendered_path or not rendered_path.exists():
             raise HTTPException(status_code=500, detail="Render produced no output file")
 
@@ -2205,7 +2263,14 @@ async def api_render_preview(account: str = Query("acc1")):
             "filename": rendered_path.name,
             "qa": qa,
         }
+    except HTTPException:
+        raise
     except Exception as e:
+        if rendered_path and rendered_path.exists():
+            try:
+                rendered_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         logger.error(f"Render preview error: {e}")
         raise HTTPException(status_code=500, detail=f"Render error: {e}")
 
@@ -3556,6 +3621,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         min-height: 44px;
       }
 
+      .acc-grid-2,
+      .acc-grid-3 {
+        grid-template-columns: 1fr !important;
+      }
+
       .btn-toggle-eye {
         min-width: 44px;
         min-height: 44px;
@@ -4148,7 +4218,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button type="button" class="btn-secondary" style="font-size: 12px; padding: 6px 12px;" onclick="addTelegramChannelUI()">+ Добавить канал</button>
           </div>
 
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+          <div class="acc-grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
             <div class="input-group">
               <div class="input-label">Буфер очереди (макс. роликов)</div>
               <input type="number" id="cfg_tg_max_queue_buffer" class="text-input" min="1" max="500" value="10" onchange="if(!config.telegram)config.telegram={}; config.telegram.max_queue_buffer = parseInt(this.value)||10;">
@@ -4574,6 +4644,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       if (tabId === "farm") {
         refreshFarmData();
+      } else if (tabId === "config") {
+        renderTelegramChannelsUI();
+        renderInstagramAccountsConfig();
+        loadCoversUI();
       }
     }
 
@@ -4603,8 +4677,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function loadAppConfig() {
       try {
-        const res = await fetch("/api/config");
-        config = await res.json();
+        const res = await fetch("/api/config", { credentials: "same-origin" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const loaded = await readJsonSafe(res);
+        if (!loaded || typeof loaded !== "object" || !loaded.accounts) {
+          throw new Error("Некорректный ответ /api/config");
+        }
+        config = loaded;
         if (!config.accounts || Object.keys(config.accounts).length === 0) {
           config.accounts = { acc1: { name: "acc1" } };
         }
@@ -4616,17 +4695,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       } catch (e) {
         console.error("Failed to load config:", e);
+        showToast("⚠️ Не удалось загрузить config.yaml");
       }
     }
 
     async function loadAppEnv() {
       try {
-        const res = await fetch("/api/env");
-        const data = await res.json();
-        envVars = data.env || {};
+        const res = await fetch("/api/env", { credentials: "same-origin" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await readJsonSafe(res);
+        envVars = (data && data.env) || {};
         populateEnvFields();
       } catch (e) {
         console.error("Failed to load env:", e);
+        showToast("⚠️ Не удалось загрузить переменные .env");
       }
     }
 
@@ -4663,6 +4745,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function loadCoversUI() {
       try {
         const res = await fetch("/api/assets/covers", { credentials: "same-origin" });
+        if (!res.ok) return;
         const data = await readJsonSafe(res);
         const defCover = data.default_cover || "";
         const imgEl = document.getElementById("defaultCoverImg");
@@ -4896,13 +4979,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           credentials: "same-origin",
         });
         const data = await readJsonSafe(res);
-        if (data.status === "ok") {
+        if (res.ok && data.status === "ok") {
           showToast("Обложка по умолчанию отключена");
           if (typeof config !== "undefined" && config) {
             config.default_cover = "";
             if (config.paths) config.paths.default_cover = "";
           }
           await loadCoversUI();
+        } else {
+          showToast(`Ошибка: ${(data && data.detail) || res.status}`);
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
@@ -4927,9 +5012,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ cover_path: choice.trim() }),
         });
+        const data = await readJsonSafe(res);
         if (res.ok) {
           showToast(choice.trim() ? `Обложка видео #${videoId} обновлена` : `Видео #${videoId} использует общую обложку`);
           refreshFarmData();
+        } else {
+          showToast(`Ошибка обложки: ${(data && data.detail) || res.status}`);
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
@@ -5636,8 +5724,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       loader.style.display = "flex";
 
       try {
-        const res = await fetch(`/api/render-preview?account=${currentAccount}`, { method: "POST" });
-        const data = await res.json();
+        const res = await fetch(`/api/render-preview?account=${encodeURIComponent(currentAccount)}`, { method: "POST" });
+        const data = await readJsonSafe(res);
 
         if (res.ok && data.status === "ok") {
           loader.style.display = "none";
@@ -5649,11 +5737,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             dlBtn.href = data.video_url + (data.video_url.includes("?") ? "&" : "?") + "download=1";
             dlBtn.style.display = "inline-flex";
           }
-          player.play();
+          const playPromise = player.play();
+          if (playPromise && typeof playPromise.catch === "function") playPromise.catch(() => {});
           showToast("Рендер готов! Воспроизведение...");
         } else {
           loader.style.display = "none";
-          alert(`Ошибка рендера: ${data.detail || "Неизвестная ошибка"}`);
+          alert(`Ошибка рендера: ${(data && data.detail) || `HTTP ${res.status}`}`);
         }
       } catch (e) {
         loader.style.display = "none";
@@ -5692,7 +5781,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (res.ok) {
           showToast("Настройки дизайна сохранены");
         } else {
-          showToast("Ошибка сохранения");
+          const errData = await readJsonSafe(res);
+          showToast(`Ошибка сохранения: ${(errData && errData.detail) || res.status}`);
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
@@ -5701,11 +5791,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function saveConfigSilently() {
       try {
-        await fetch("/api/config", {
+        const res = await fetch("/api/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(config),
         });
+        if (!res.ok) {
+          console.warn("Silent save failed with status", res.status);
+        }
       } catch (e) {}
     }
 
@@ -5779,7 +5872,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           envVars = newEnv;
           showToast("Токены и настройки аккаунтов сохранены!");
         } else {
-          showToast("Ошибка сохранения настроек");
+          const eCfg = !rCfg.ok ? await readJsonSafe(rCfg) : null;
+          const eEnv = !rEnv.ok ? await readJsonSafe(rEnv) : null;
+          const msg = (eCfg && eCfg.detail) || (eEnv && eEnv.detail) || `HTTP ${rCfg.ok ? rEnv.status : rCfg.status}`;
+          showToast(`Ошибка сохранения: ${msg}`);
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
@@ -5803,13 +5899,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       try {
         const res = await fetch("/api/r2/test", { method: "POST" });
-        const data = await res.json();
-        if (data.success) {
+        const data = await readJsonSafe(res);
+        if (res.ok && data.success) {
           msg.style.color = "var(--success)";
           msg.textContent = `✅ ${data.message}`;
         } else {
           msg.style.color = "var(--danger)";
-          msg.textContent = `❌ ${data.message}`;
+          msg.textContent = `❌ ${(data && (data.message || data.detail)) || `HTTP ${res.status}`}`;
         }
       } catch (e) {
         msg.style.color = "var(--danger)";
@@ -5883,10 +5979,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return "instagram";
     }
 
+    function _syncAccountCardInputsToMemory() {
+      const container = document.getElementById("igAccountsContainer");
+      if (!container) return;
+      container.querySelectorAll("[data-env-key]").forEach(el => {
+        const k = el.getAttribute("data-env-key");
+        if (k) envVars[k] = el.value.trim();
+      });
+      container.querySelectorAll(".ig-acc-card").forEach(card => {
+        const accKey = card.dataset.accKey;
+        if (!accKey || !config || !config.accounts || !config.accounts[accKey]) return;
+        const capEl = card.querySelector(".js-defcap-input");
+        if (capEl) config.accounts[accKey].default_caption = capEl.value;
+        const uidEl = card.querySelector(".js-uid-input");
+        if (uidEl) config.accounts[accKey].instagram_account_id = uidEl.value.trim();
+        const gidEl = card.querySelector(".js-vk-gid-input");
+        if (gidEl) config.accounts[accKey].vk_group_id = gidEl.value.trim();
+      });
+    }
+
     // --- Multi-Platform Accounts UI in Config Tab ---
     function renderInstagramAccountsConfig() {
       const container = document.getElementById("igAccountsContainer");
       if (!container) return;
+      _syncAccountCardInputsToMemory();
       container.innerHTML = "";
 
       const accEntries = Object.entries(config.accounts || {});
@@ -5909,6 +6025,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const safeAccHtml = escapeHtml(accKey);
         const card = document.createElement("div");
         card.className = "ig-acc-card";
+        card.dataset.accKey = accKey;
 
         if (platform === "vk") {
           const vkTokKey = `VK_${sanAcc}_ACCESS_TOKEN`;
@@ -5937,7 +6054,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               </div>
             </div>
 
-            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div class="acc-grid-3" style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
               <div class="input-group">
                 <div class="input-label">Режим VK</div>
                 <select class="text-input js-vk-mode-select">
@@ -6049,7 +6166,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               4) Вставьте <b>Client ID</b> и <b>Client Secret</b> ниже и нажмите <b>«🔑 Войти через Google и получить токен»</b> — токен сохранится автоматически!
             </div>
 
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div class="acc-grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
               <div class="input-group">
                 <div class="input-label">Видимость Shorts</div>
                 <select class="text-input js-yt-priv-select">
@@ -6064,7 +6181,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               </div>
             </div>
 
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div class="acc-grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
               <div class="input-group">
                 <div class="input-label">OAuth2 Client ID</div>
                 <input type="text" id="yt_cid_${safeAccHtml}" class="text-input js-yt-cid-input" data-env-key="${escapeHtml(ytCidKey)}" placeholder="123456-abc.apps.googleusercontent.com">
@@ -6149,7 +6266,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button class="btn-secondary js-del-acc" style="color: var(--danger); font-size: 11px; padding: 4px 8px;">✕ Удалить профиль</button>
           </div>
 
-          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+          <div class="acc-grid-3" style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
             <div class="input-group">
               <div class="input-label">Instagram User ID (числовой)</div>
               <input type="text" id="ig_userid_${safeAccHtml}" class="text-input js-uid-input" data-env-key="${escapeHtml(uidKey)}" placeholder="Заполнится автоматически при проверке">
@@ -6279,11 +6396,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             origin: window.location.origin,
           }),
         });
-        const data = await res.json();
-        if (data.status === "ok" && data.auth_url) {
+        const data = await readJsonSafe(res);
+        if (res.ok && data.status === "ok" && data.auth_url) {
           window.location.href = data.auth_url;
         } else {
-          if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">❌ ${escapeHtml(data.message || "Ошибка запуска OAuth")}</span>`;
+          if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">❌ ${escapeHtml((data && (data.message || data.detail)) || `HTTP ${res.status}`)}</span>`;
         }
       } catch (e) {
         if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${escapeHtml(e)}</span>`;
@@ -6310,12 +6427,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ account: accKey, token: tokenVal, group_id: gidVal }),
         });
-        const res = await resp.json();
-        if (res.status === "ok") {
+        const res = await readJsonSafe(resp);
+        if (resp.ok && res.status === "ok") {
           statusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">✅ ${escapeHtml(res.message)}</span>`;
           showToast(`VK токен ${accKey} подтверждён`);
         } else {
-          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml(res.message)}</span>`;
+          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml((res && (res.message || res.detail)) || `HTTP ${resp.status}`)}</span>`;
         }
       } catch (e) {
         if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${escapeHtml(e)}</span>`;
@@ -6346,12 +6463,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ account: accKey, client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken }),
         });
-        const res = await resp.json();
-        if (res.status === "ok") {
+        const res = await readJsonSafe(resp);
+        if (resp.ok && res.status === "ok") {
           statusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">✅ ${escapeHtml(res.message)}</span>`;
           showToast(`YouTube канал ${res.channel_title || accKey} подтверждён`);
         } else {
-          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml(res.message)}</span>`;
+          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml((res && (res.message || res.detail)) || `HTTP ${resp.status}`)}</span>`;
         }
       } catch (e) {
         if (statusEl) statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${escapeHtml(e)}</span>`;
@@ -6383,9 +6500,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ account: accKey, token: tokenVal, ig_user_id: uidVal }),
         });
-        const res = await resp.json();
+        const res = await readJsonSafe(resp);
 
-        if (res.status === "ok") {
+        if (resp.ok && res.status === "ok") {
           let warnHtml = res.warning ? `<div style="color: var(--warning); margin-top: 3px;">⚠️ ${escapeHtml(res.warning)}</div>` : '';
           const daysText = (typeof res.days_left === 'number') ? `⏳ До автообновления: <b>${res.days_left} дн.</b>` : `⏳ Срок действия: <b>${escapeHtml(res.days_left)}</b>`;
           statusEl.innerHTML = `
@@ -6407,7 +6524,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
           showToast(`Токен ${accKey} подтверждён: @${res.username}`);
         } else {
-          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml(res.message)}</span>`;
+          statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml((res && (res.message || res.detail)) || `HTTP ${resp.status}`)}</span>`;
         }
       } catch (e) {
         statusEl.innerHTML = `<span style="color: var(--danger);">❌ Ошибка сети: ${escapeHtml(e)}</span>`;
@@ -6458,7 +6575,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function deleteInstagramAccountUI(accKey) {
       if (!confirm(`Удалить профиль ${accKey}?`)) return;
       try {
-        await fetch(`/api/accounts/${encodeURIComponent(accKey)}`, { method: "DELETE" });
+        const res = await fetch(`/api/accounts/${encodeURIComponent(accKey)}`, { method: "DELETE" });
+        if (!res.ok) {
+          const errData = await readJsonSafe(res);
+          showToast(`Ошибка удаления: ${(errData && errData.detail) || res.status}`);
+          return;
+        }
         delete config.accounts[accKey];
         if (currentAccount === accKey) {
           currentAccount = Object.keys(config.accounts)[0] || "";
@@ -6480,8 +6602,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       showToast("Запущен сбор кружков из Telegram...");
       try {
         const resp = await fetch("/api/collector/run", { method: "POST" });
-        const res = await resp.json();
-        showToast(`Сбор завершён: получено ${res.collected} новых кружков`);
+        const res = await readJsonSafe(resp);
+        if (!resp.ok) {
+          showToast(`Ошибка сбора: ${(res && res.detail) || resp.status}`);
+          return;
+        }
+        showToast(`Сбор завершён: получено ${res.collected || 0} новых кружков`);
         await refreshFarmData();
       } catch (e) {
         showToast(`Ошибка сбора: ${e}`);
@@ -6492,8 +6618,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!confirm("Очистить старые тестовые превью, временные кэши и отклоненные/ошибочные файлы?")) return;
       try {
         const resp = await fetch("/api/cleanup-temp-files", { method: "POST" });
-        const res = await resp.json();
-        showToast(`Очищено: ${res.cleaned_count} файлов (освобождено ${res.freed_mb} МБ)`);
+        const res = await readJsonSafe(resp);
+        if (!resp.ok) {
+          showToast(`Ошибка очистки: ${(res && res.detail) || resp.status}`);
+          return;
+        }
+        showToast(`Очищено: ${res.cleaned_count || 0} файлов (освобождено ${res.freed_mb || 0} МБ)`);
         await refreshFarmData();
       } catch (e) {
         showToast(`Ошибка очистки: ${e}`);
@@ -6501,15 +6631,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     async function refreshFarmData() {
       try {
-        const [rStats, rQueue, rLogs] = await Promise.all([
+        const [rStats, rQueue, rLogs, rAuto] = await Promise.all([
           fetch("/api/stats"),
           fetch("/api/queue?limit=20"),
           fetch("/api/logs?lines=35"),
+          fetch("/api/autopilot"),
         ]);
 
-        const stats = await rStats.json();
-        const queue = await rQueue.json();
-        const logs = await rLogs.json();
+        const stats = rStats.ok ? await readJsonSafe(rStats) : {};
+        const queue = rQueue.ok ? await readJsonSafe(rQueue) : {};
+        const logs = rLogs.ok ? await readJsonSafe(rLogs) : {};
+        if (rAuto.ok) {
+          const apData = await readJsonSafe(rAuto);
+          const apEl = document.getElementById("autopilotToggle");
+          if (apEl && typeof apData.autopilot === "boolean") apEl.checked = apData.autopilot;
+          const colEl = document.getElementById("channelCollectToggle");
+          if (colEl && typeof apData.channel_collection_enabled === "boolean") {
+            colEl.checked = apData.channel_collection_enabled;
+          }
+        }
 
         // Update counts
         document.getElementById("cnt_new").textContent = stats.NEW || 0;
@@ -6521,13 +6661,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         // Update Volume storage stats
         try {
           const rVol = await fetch("/api/volume-disk-usage");
-          const volData = await rVol.json();
+          if (!rVol.ok) throw new Error(`HTTP ${rVol.status}`);
+          const volData = await readJsonSafe(rVol);
+          const usedMb = Number(volData && volData.used_mb);
+          const limitMb = Number(volData && volData.limit_mb);
+          const pctVal = Number(volData && volData.percent);
+          if (!Number.isFinite(usedMb) || !Number.isFinite(limitMb) || !Number.isFinite(pctVal)) {
+            throw new Error("Invalid volume stats");
+          }
           const elVol = document.getElementById("cnt_volume");
-          if (elVol && volData) {
-            elVol.textContent = `${volData.used_mb} / ${volData.limit_mb} МБ (${volData.percent}%)`;
-            if (volData.percent >= 80) {
+          if (elVol) {
+            elVol.textContent = `${usedMb} / ${limitMb} МБ (${pctVal}%)`;
+            if (pctVal >= 80) {
               elVol.style.color = "var(--danger)";
-            } else if (volData.percent >= 60) {
+            } else if (pctVal >= 60) {
               elVol.style.color = "var(--warning)";
             } else {
               elVol.style.color = "var(--accent)";
@@ -6575,8 +6722,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         window._queueVideosMap[v.id] = v;
         const tr = document.createElement("tr");
         const statusClass = `badge-${escapeHtml(v.status)}`;
-        const durText = v.duration ? `${v.duration.toFixed(1)}с` : "—";
-        const scoreText = v.qa_score ? `${v.qa_score.toFixed(1)} / 10` : "OK";
+        const durNum = Number(v.duration);
+        const durText = Number.isFinite(durNum) && durNum > 0 ? `${durNum.toFixed(1)}с` : "—";
+        const scoreNum = Number(v.qa_score);
+        const scoreText = Number.isFinite(scoreNum) && scoreNum > 0 ? `${scoreNum.toFixed(1)} / 10` : "OK";
         const timeText = v.scheduled_at ? new Date(v.scheduled_at).toLocaleTimeString() : (v.created_at ? new Date(v.created_at).toLocaleTimeString() : "—");
         const hasCover = !!v.cover_path;
 
@@ -6613,6 +6762,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (res.ok) {
           showToast(`Видео #${id} одобрено и запланировано!`);
           refreshFarmData();
+        } else {
+          const err = await readJsonSafe(res);
+          showToast(`Ошибка одобрения: ${(err && err.detail) || res.status}`);
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
@@ -6626,6 +6778,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (res.ok) {
           showToast(`Видео #${id} удалено`);
           refreshFarmData();
+        } else {
+          const err = await readJsonSafe(res);
+          showToast(`Ошибка удаления: ${(err && err.detail) || res.status}`);
         }
       } catch (e) {
         showToast(`Ошибка: ${e}`);
@@ -6638,7 +6793,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       showToast("🧹 Очистка диска Volume от тяжелых файлов...");
       try {
         const res = await fetch("/api/debug/volume/clean", { method: "POST" });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
+        if (!res.ok) {
+          showToast(`❌ Ошибка очистки: ${(data && data.detail) || res.status}`);
+          return;
+        }
         showToast(`✅ Диск очищен! Освобождено ${data.freed_mb || 0} MB`);
         refreshFarmData();
       } catch (e) {
@@ -6659,13 +6818,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
       const filename = renderedPath.split(/[\\/]/).pop();
+      const videoUrl = `/api/video/rendered/${encodeURIComponent(filename)}`;
       const player = document.getElementById("renderedPlayer");
-      player.src = `/api/video/rendered/${encodeURIComponent(filename)}`;
+      player.src = videoUrl;
       const studioTabBtn = document.querySelectorAll(".nav-tab")[0];
       switchMainTab('studio', studioTabBtn);
       player.style.display = "block";
       document.getElementById("exitVideoBtn").style.display = "inline-flex";
-      player.play();
+      const dlBtn = document.getElementById("downloadVideoBtn");
+      if (dlBtn) {
+        dlBtn.href = videoUrl + "?download=1";
+        dlBtn.style.display = "inline-flex";
+      }
+      const playPromise = player.play();
+      if (playPromise && typeof playPromise.catch === "function") playPromise.catch(() => {});
     }
 
     async function toggleAutopilot(enabled) {
@@ -6732,7 +6898,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       showToast(`Запуск сбора ${limit} кружков из Telegram...`);
       try {
         const res = await fetch(`/api/collector/backfill?limit=${encodeURIComponent(limit)}`, { method: "POST" });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
+        if (!res.ok) {
+          showToast(`Ошибка: ${(data && data.detail) || res.status}`);
+          return;
+        }
         showToast(data.message || "Сбор запущен");
         refreshFarmData();
       } catch (e) {
@@ -6744,7 +6914,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       showToast("Сканирование data/input_local/...");
       try {
         const res = await fetch("/api/collector/scan", { method: "POST" });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
+        if (!res.ok) {
+          showToast(`Ошибка: ${(data && data.detail) || res.status}`);
+          return;
+        }
         showToast(data.message || "Сканирование завершено");
         refreshFarmData();
       } catch (e) {
