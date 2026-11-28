@@ -701,9 +701,12 @@ async def api_save_env(data: Dict[str, Any]):
         incoming = _persist_env_updates(data.get("env", {}))
 
         # Persist Instagram tokens into accounts_state (VK/YT accounts are synced cleanly by /api/config)
+        cfg_accounts = (load_config().get("accounts") or {})
+        san_to_acc = {str(a).upper().replace(".", "_").replace("-", "_"): a for a in cfg_accounts.keys()}
         for k, v in incoming.items():
             if k.startswith("IG_") and k.endswith("_ACCESS_TOKEN") and v:
-                acc_name = k[3:-13].lower()
+                raw_san = k[3:-13].upper()
+                acc_name = san_to_acc.get(raw_san, raw_san.lower())
                 now_str = datetime.now(timezone.utc).isoformat()
                 init_account(acc_name, access_token=v)
                 update_account_state(acc_name, access_token=v, token_updated_at=now_str)
@@ -4058,14 +4061,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <!-- Section: Uniquify -->
         <div class="section-card">
           <div class="section-title">
-            <span>Уникализация Reels</span>
-            <span class="section-badge">Anti-shadowban</span>
+            <span>Уникализация и анти-дубль</span>
+            <span class="section-badge">Цифровой отпечаток</span>
           </div>
 
           <div class="form-row">
             <div>
               <div class="form-label">Затухание в конце</div>
-              <div class="form-desc">Плавный фейд видео и аудио</div>
+              <div class="form-desc">Плавный уход картинки и звука в самом конце ролика</div>
             </div>
             <div class="segmented" id="fadeSelector">
               <button class="seg-item" onclick="setFade(0.0, this)">0.0с</button>
@@ -4076,8 +4079,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <div class="form-row">
             <div>
-              <div class="form-label">Генератор уникальности</div>
-              <div class="form-desc">Микро-джиттер скорости (±1.5%), кроп, шум</div>
+              <div class="form-label">Генератор уникальности (рекомендуется ВКЛ)</div>
+              <div class="form-desc">Для каждого рендера незаметно меняет скорость (±1.5%), микро-зум и оттенок кружка, случайный кусок фона и удаляет все метаданные файла</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="uniquify_enabled" onchange="updateParam('uniquify_enabled', this.checked);">
@@ -4087,11 +4090,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <div class="form-row">
             <div>
-              <div class="form-label">Отзеркалить кружок по горизонтали (hflip)</div>
-              <div class="form-desc">Осторожно: надписи внутри кружка станут зеркальными (баннер остаётся читаемым)</div>
+              <div class="form-label">Отзеркалить только кружок (hflip)</div>
+              <div class="form-desc">Переворачивает изображение внутри кружка (текст верхнего баннера остаётся ровным). Осторожно: текст внутри самого кружка станет зеркальным</div>
             </div>
             <label class="switch">
-              <input type="checkbox" id="mirror_circle" onchange="updateParam('mirror_circle', this.checked);">
+              <input type="checkbox" id="mirror_circle" onchange="updateParam('mirror_circle', this.checked); updatePreview();">
               <span class="slider"></span>
             </label>
           </div>
@@ -4116,10 +4119,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5; background: rgba(255,255,255,0.03); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);">
-          • <b>Instagram Reels</b> — нужен <code>IG User ID</code> + <code>Access Token</code> (и настроенный Cloudflare R2 ниже).<br>
-          • <b>VK Видео / VK Клипы</b> — нужен <b>VK Access Token</b> (прямая загрузка MP4, Cloudflare R2 не требуется).<br>
-          • <b>YouTube Shorts</b> — подключение прямо с сайта в 1 клик через Google OAuth2 (Cloudflare R2 не требуется).
+        <div id="platformCountsSummary" style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; font-size: 13px;"></div>
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5; background: rgba(255,255,255,0.03); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--card-border);">
+          • <b>📸 Instagram Reels</b> — нужен <code>IG User ID</code> + <code>Access Token</code> (и публичный URL Railway или Cloudflare R2). Внутри карточки можно включить <b>Пробный режим (Trial Reels)</b>.<br>
+          • <b>💙 VK Видео / VK Клипы</b> — нужен <b>VK Access Token</b> (прямая загрузка MP4, Cloudflare R2 не требуется).<br>
+          • <b>▶️ YouTube Shorts</b> — подключение прямо с сайта в 1 клик через Google OAuth2 (Cloudflare R2 не требуется).
         </div>
 
         <div id="igAccountsContainer"></div>
@@ -4302,11 +4306,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <div class="form-row">
             <div>
-              <div class="form-label">Включить AI-контроль качества</div>
-              <div class="form-desc">Проверка артефактов и генерация подписи</div>
+              <div class="form-label">Включить AI-контроль качества и SEO-подписи</div>
+              <div class="form-desc">Слушает речь из кружка и смотрит 4 кадра → пишет 1–2 строки с ключевыми словами для поиска Reels/Shorts, призыв к пересылке и 3–4 точных хештега (без спама)</div>
             </div>
             <label class="switch">
-              <input type="checkbox" id="cfg_ai_enabled" onchange="config.ai_reviewer.enabled = this.checked;">
+              <input type="checkbox" id="cfg_ai_enabled" onchange="if(!config.ai_reviewer) config.ai_reviewer = {}; config.ai_reviewer.enabled = this.checked;">
               <span class="slider"></span>
             </label>
           </div>
@@ -4339,7 +4343,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <div id="defaultCoverPreviewWrap" style="display: flex; gap: 20px; align-items: flex-start;">
-          <div id="defaultCoverImgContainer" style="width: 120px; height: 213px; background: rgba(0,0,0,0.35); border-radius: 12px; border: 1px dashed var(--border); display: flex; align-items: center; justify-content: center; overflow: hidden; flex-shrink: 0; box-shadow: 0 4px 12px rgba(0,0,0,0.2);">
+          <div id="defaultCoverImgContainer" style="width: 120px; height: 213px; background: rgba(0,0,0,0.35); border-radius: 12px; border: 1px dashed var(--card-border); display: flex; align-items: center; justify-content: center; overflow: hidden; flex-shrink: 0; box-shadow: 0 4px 12px rgba(0,0,0,0.2);">
             <span id="defaultCoverEmptyText" style="font-size: 11px; color: var(--text-muted); text-align: center; padding: 10px;">Нет активной обложки</span>
             <img id="defaultCoverImg" src="" style="width: 100%; height: 100%; object-fit: cover; display: none;">
           </div>
@@ -4370,7 +4374,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <!-- Available covers gallery -->
-        <div id="coversGalleryWrap" style="margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; display: none;">
+        <div id="coversGalleryWrap" style="margin-top: 14px; border-top: 1px solid var(--card-border); padding-top: 12px; display: none;">
           <div style="font-size: 12px; font-weight: 600; color: var(--text-muted); margin-bottom: 8px;">
             Доступные обложки на сервере (<span id="coversCountText">0</span>):
           </div>
@@ -4715,7 +4719,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             covers.forEach(c => {
               const isActive = (defCover === c.rel_path || defCover.endsWith("/" + c.name) || defCover === c.name);
               const card = document.createElement("div");
-              card.style.cssText = `width: 100px; flex-shrink: 0; background: rgba(0,0,0,0.3); border-radius: 8px; border: 1px solid ${isActive ? 'var(--accent)' : 'var(--border)'}; padding: 6px; display: flex; flex-direction: column; align-items: center; gap: 4px; position: relative;`;
+              card.style.cssText = `width: 100px; flex-shrink: 0; background: rgba(0,0,0,0.3); border-radius: 8px; border: 1px solid ${isActive ? 'var(--accent)' : 'var(--card-border)'}; padding: 6px; display: flex; flex-direction: column; align-items: center; gap: 4px; position: relative;`;
 
               const img = document.createElement("img");
               img.src = `${c.url}?t=${Date.now()}`;
@@ -5136,7 +5140,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       // Shadow
       const shadowEl = document.getElementById("prevShadow");
-      if (p.circle_shadow) {
+      if (p.circle_shadow ?? true) {
         shadowEl.style.display = "block";
         shadowEl.style.width = `${circleSize}px`;
         shadowEl.style.height = `${circleSize}px`;
@@ -5362,6 +5366,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           document.getElementById("prevBg").src = data.backgrounds[0].url;
         } else {
           grid.innerHTML = '<div style="font-size: 11px; color: var(--text-muted); padding: 8px;">Нет видео-фонов в папке аккаунта</div>';
+          const prevBgEl = document.getElementById("prevBg");
+          if (prevBgEl) prevBgEl.removeAttribute("src");
         }
       } catch (e) {
         console.error("Failed to load backgrounds:", e);
@@ -5725,6 +5731,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (!val && vkCount <= 1 && k.startsWith("VK_") && k.endsWith("_ACCESS_TOKEN")) newEnv["VK_ACCESS_TOKEN"] = "";
           if (!val && vkCount <= 1 && k.startsWith("VK_") && k.endsWith("_GROUP_ID")) newEnv["VK_GROUP_ID"] = "";
           if (!val && ytCount <= 1 && k.startsWith("YT_") && k.endsWith("_REFRESH_TOKEN")) newEnv["YT_REFRESH_TOKEN"] = "";
+          if (!val && ytCount <= 1 && k.startsWith("YT_") && k.endsWith("_CLIENT_ID")) newEnv["YT_CLIENT_ID"] = "";
+          if (!val && ytCount <= 1 && k.startsWith("YT_") && k.endsWith("_CLIENT_SECRET")) newEnv["YT_CLIENT_SECRET"] = "";
         }
       });
 
@@ -5882,8 +5890,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       container.innerHTML = "";
 
       const accEntries = Object.entries(config.accounts || {});
+      const igCount = accEntries.filter(([k, a]) => _inferAccountPlatform(k, a) === "instagram").length;
       const vkCount = accEntries.filter(([k, a]) => _inferAccountPlatform(k, a) === "vk").length;
       const ytCount = accEntries.filter(([k, a]) => _inferAccountPlatform(k, a) === "youtube").length;
+      const summaryEl = document.getElementById("platformCountsSummary");
+      if (summaryEl) {
+        summaryEl.innerHTML = `
+          <span class="section-badge" style="padding: 5px 10px;">Всего аккаунтов: <b>${accEntries.length}</b></span>
+          <span class="section-badge" style="padding: 5px 10px; background: rgba(10,132,255,0.14); color: var(--accent);">📸 Instagram: <b>${igCount}</b></span>
+          <span class="section-badge" style="padding: 5px 10px; background: rgba(0,119,255,0.15); color: #4da3ff;">💙 VK Видео/Клипы: <b>${vkCount}</b></span>
+          <span class="section-badge" style="padding: 5px 10px; background: rgba(255,59,48,0.15); color: #ff6961;">▶️ YouTube Shorts: <b>${ytCount}</b></span>
+        `;
+      }
 
       accEntries.forEach(([accKey, acc]) => {
         const sanAcc = _sanitizeEnvAccName(accKey);
@@ -6004,8 +6022,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const ytCidKey = `YT_${sanAcc}_CLIENT_ID`;
           const ytCsecKey = `YT_${sanAcc}_CLIENT_SECRET`;
           const ytRtokKey = `YT_${sanAcc}_REFRESH_TOKEN`;
-          const curCid = envVars[ytCidKey] || envVars["YT_CLIENT_ID"] || "";
-          const curCsec = envVars[ytCsecKey] || envVars["YT_CLIENT_SECRET"] || "";
+          const curCid = envVars[ytCidKey] || (ytCount <= 1 ? (envVars["YT_CLIENT_ID"] || "") : "");
+          const curCsec = envVars[ytCsecKey] || (ytCount <= 1 ? (envVars["YT_CLIENT_SECRET"] || "") : "");
           const curRtok = envVars[ytRtokKey] || (ytCount <= 1 ? (envVars["YT_REFRESH_TOKEN"] || "") : "");
           const ytPriv = (acc.yt_privacy || "public").toLowerCase();
 
@@ -6163,11 +6181,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <textarea class="text-input js-defcap-input" rows="2" style="resize: vertical; font-family: inherit;" placeholder="Например: Подписывайся на @${safeAccHtml}! 🔥 Ставь лайк и сохраняй 📌"></textarea>
           </div>
 
-          <div style="display: flex; align-items: center; gap: 10px; margin-top: 8px;">
+          <div style="display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap;">
             <button type="button" class="btn-secondary js-verify-btn" id="btn_verify_${safeAccHtml}" style="font-weight: 600;">
               <span>🧪 Проверить токен</span>
             </button>
             <div id="ig_verify_status_${safeAccHtml}" style="font-size: 12px;"></div>
+          </div>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 8px; line-height: 1.4;">
+            💡 <b>Пробный режим (Trial Reels):</b> сначала показывает ролик только не-подписчикам. Если аккаунт ещё без Trial у Meta, система автоматически выложит ролик как обычный Reel без ошибки.
           </div>
         `;
         const igModeEl = card.querySelector(".js-ig-mode-select");

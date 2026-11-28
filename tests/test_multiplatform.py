@@ -712,6 +712,208 @@ class TestMultiplatformAndDedup(unittest.TestCase):
         self.assertEqual(r_no_ref.status_code, 400)
         self.assertNotIn("ya29.SECRET_LEAK_TOKEN", r_no_ref.text)
 
+    def test_beginner_ux_platform_counts_account_card_guides_and_circle_uniquify(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from modules.bot_control import (
+            cb_account_card_action,
+            cb_toggle_ai_reviewer,
+            get_account_card_view,
+            get_growth_guide_view,
+            get_guide_view,
+            get_platforms_view,
+            get_settings_view,
+            get_status_view,
+        )
+        from modules.renderer import render_reel
+        from modules.studio_ui import HTML_TEMPLATE
+
+        cfg = {
+            "ai_reviewer": {"enabled": False},
+            "accounts": {
+                "acc1": {"platform": "instagram", "ig_reel_mode": "trial_auto", "posts_per_day": 5, "uniquify_enabled": True, "mirror_circle": False},
+                "vk1": {"platform": "vk", "vk_upload_mode": "clips", "posts_per_day": 3, "uniquify_enabled": True},
+                "yt1": {"platform": "youtube", "yt_privacy": "public", "posts_per_day": 3, "uniquify_enabled": False},
+            },
+        }
+        fake_accounts = [
+            {"name": "acc1", "platform": "instagram", "badge": "📸 IG", "is_paused": False, "pause_reason": "", "posts_per_day": 5, "default_caption": "", "ig_reel_mode": "trial_auto", "uniquify_enabled": True, "mirror_circle": False},
+            {"name": "vk1", "platform": "vk", "badge": "💙 VK", "is_paused": False, "pause_reason": "", "posts_per_day": 3, "default_caption": "", "vk_upload_mode": "clips", "uniquify_enabled": True, "mirror_circle": False},
+            {"name": "yt1", "platform": "youtube", "badge": "▶️ YT", "is_paused": False, "pause_reason": "", "posts_per_day": 3, "default_caption": "", "yt_privacy": "public", "uniquify_enabled": False, "mirror_circle": False},
+        ]
+
+        temp_db = self._make_temp_db()
+        try:
+            from modules.database import get_db_connection as real_conn, init_db
+            init_db(temp_db)
+            with patch("modules.bot_control.load_config", return_value=cfg), patch(
+                "modules.bot_control.sync_and_get_accounts", return_value=fake_accounts
+            ), patch(
+                "modules.bot_control.get_db_connection", side_effect=lambda *a, **kw: real_conn(temp_db)
+            ), patch("modules.bot_control.get_daily_posted_count", return_value=0), patch(
+                "modules.collector.is_account_configured", return_value=True
+            ):
+                st_txt, st_kb = get_status_view(cfg)
+                self.assertIn("📸 IG: <b>1</b> · 💙 VK: <b>1</b> · ▶️ YT: <b>1</b>", st_txt)
+                self.assertIn("open_guide", [b.callback_data for row in st_kb.inline_keyboard for b in row])
+
+                pl_txt, pl_kb = get_platforms_view(cfg)
+                self.assertIn("📸 Instagram: <b>1</b> · 💙 VK: <b>1</b> · ▶️ YouTube: <b>1</b>", pl_txt)
+                pl_cbs = [b.callback_data for row in pl_kb.inline_keyboard for b in row]
+                self.assertIn("acc_card_acc1", pl_cbs)
+                self.assertIn("open_growth_guide", pl_cbs)
+
+                set_txt, set_kb = get_settings_view(cfg)
+                self.assertIn("Панель управления Reels Factory", set_txt)
+                set_cbs = [b.callback_data for row in set_kb.inline_keyboard for b in row]
+                self.assertIn("toggle_ai_reviewer", set_cbs)
+                self.assertIn("open_guide", set_cbs)
+
+                card_txt, card_kb = get_account_card_view("acc1", cfg)
+                self.assertIn("acc1", card_txt)
+                self.assertIn("SS_PERFORMANCE", card_txt)
+                card_cbs = [b.callback_data for row in card_kb.inline_keyboard for b in row]
+                self.assertIn("card_uniq_acc1", card_cbs)
+                self.assertIn("card_mirror_acc1", card_cbs)
+                self.assertIn("card_ig_mode_acc1", card_cbs)
+        finally:
+            self._cleanup_db(temp_db)
+
+        # Guides render cleanly
+        g_txt, g_kb = get_guide_view()
+        self.assertIn("Автопилот", g_txt)
+        self.assertIsNotNone(g_kb)
+        gg_txt, _ = get_growth_guide_view()
+        self.assertIn("Trial Reels", gg_txt)
+        self.assertIn("хештег", gg_txt.lower())
+
+        # Card actions mutate account settings safely
+        cb_make = lambda data: SimpleNamespace(
+            from_user=SimpleNamespace(id=1),
+            data=data,
+            answer=AsyncMock(),
+            message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock()),
+        )
+        with patch("modules.bot_control.is_admin", return_value=True), patch(
+            "modules.bot_control.load_config", return_value=cfg
+        ), patch("modules.bot_control.save_config"), patch(
+            "modules.bot_control.get_account_card_view", return_value=("ok", None)
+        ), patch("modules.bot_control.get_settings_view", return_value=("ok", None)):
+            asyncio.run(cb_account_card_action(cb_make("card_mirror_acc1")))
+            self.assertTrue(cfg["accounts"]["acc1"]["mirror_circle"])
+            asyncio.run(cb_account_card_action(cb_make("card_uniq_acc1")))
+            self.assertFalse(cfg["accounts"]["acc1"]["uniquify_enabled"])
+            asyncio.run(cb_account_card_action(cb_make("card_vk_mode_vk1")))
+            self.assertEqual(cfg["accounts"]["vk1"]["vk_upload_mode"], "video")
+            asyncio.run(cb_account_card_action(cb_make("card_yt_priv_yt1")))
+            self.assertEqual(cfg["accounts"]["yt1"]["yt_privacy"], "unlisted")
+            asyncio.run(cb_toggle_ai_reviewer(cb_make("toggle_ai_reviewer")))
+            self.assertTrue(cfg["ai_reviewer"]["enabled"])
+
+        # Renderer uniquify_enabled=True applies circle zoom crop & color eq while keeping low-RAM flags
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            c, b, ban, out, m = tmp / "c.mp4", tmp / "b.mp4", tmp / "ban.mov", tmp / "o.mp4", tmp / "m.png"
+            for f in (c, b, ban):
+                f.write_bytes(b"0")
+            captured = []
+            with patch("modules.renderer.get_duration", return_value=10.0), patch(
+                "modules.renderer.has_audio_stream", return_value=True
+            ), patch("modules.renderer.ensure_mask"), patch("modules.renderer.ensure_circle_shadow"), patch(
+                "modules.renderer.ensure_circle_border"
+            ), patch(
+                "modules.renderer.subprocess.run",
+                side_effect=lambda cmd, **kw: (captured.append(cmd), SimpleNamespace(returncode=0, stderr=""))[1],
+            ):
+                render_reel(c, b, ban, output_path=out, mask_path=m, uniquify_enabled=True)
+            cmd = captured[0]
+            fc = cmd[cmd.index("-filter_complex") + 1]
+            self.assertIn("[1:v]setsar=1,crop='min(iw,ih)*0.", fc)
+            self.assertIn("[c_vid]", fc)
+            self.assertIn("-map_metadata", cmd)
+            self.assertIn("-threads", cmd)
+            self.assertIn("ultrafast", cmd)
+
+        # Studio UI contains platform summary container
+        self.assertIn('id="platformCountsSummary"', HTML_TEMPLATE)
+
+    def test_post_audit_resilience_guards(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from modules.bot_control import _fit_tg_html_escaped, cb_account_card_action, cb_reject, sync_and_get_accounts
+        from modules.config import load_config, save_config
+        from modules.database import add_video, get_db_connection as real_conn, get_video_by_id, init_account, init_db
+
+        # 1) _fit_tg_html_escaped stays within escaped length and keeps entities intact
+        escaped = _fit_tg_html_escaped("<script>&" * 50, 25)
+        self.assertLessEqual(len(escaped), 25)
+        self.assertFalse(escaped.endswith("&"))
+
+        # 2) sync_and_get_accounts handles null YAML values and does NOT purge live DB rows on explicit partial cfg
+        temp_db = self._make_temp_db()
+        try:
+            init_db(temp_db)
+            init_account("keep_me", db_path=temp_db)
+            rows = sync_and_get_accounts(
+                {"accounts": {"acc_null": {"posts_per_day": None, "default_caption": None}}},
+                db_path=temp_db,
+            )
+            self.assertEqual(rows[0]["posts_per_day"], 3)
+            self.assertEqual(rows[0]["default_caption"], "")
+            # Calling with partial cfg and db_path=None must NOT wipe state.db (patched default)
+            with patch("modules.bot_control.get_db_connection", side_effect=lambda *a, **kw: real_conn(temp_db)), patch(
+                "modules.bot_control.init_db"
+            ):
+                init_account("other_live_acc", db_path=temp_db)
+                sync_and_get_accounts({"accounts": {"only_one": {}}})
+                with real_conn(temp_db) as conn:
+                    names = {r["account_name"] for r in conn.execute("SELECT account_name FROM accounts_state").fetchall()}
+                self.assertIn("other_live_acc", names)
+        finally:
+            self._cleanup_db(temp_db)
+
+        # 3) Empty dict account {} is accepted by card action
+        empty_cfg = {"accounts": {"empty_acc": {}}}
+        cb_empty = SimpleNamespace(
+            from_user=SimpleNamespace(id=1),
+            data="card_uniq_empty_acc",
+            answer=AsyncMock(),
+            message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock()),
+        )
+        with patch("modules.bot_control.is_admin", return_value=True), patch(
+            "modules.bot_control.load_config", return_value=empty_cfg
+        ), patch("modules.bot_control.save_config"), patch(
+            "modules.bot_control.get_account_card_view", return_value=("ok", None)
+        ):
+            asyncio.run(cb_account_card_action(cb_empty))
+        self.assertFalse(empty_cfg["accounts"]["empty_acc"]["uniquify_enabled"])
+
+        # 4) cb_reject blocks deleting POSTED video
+        temp_db2 = self._make_temp_db()
+        try:
+            init_db(temp_db2)
+            vid = add_video("posted_guard_1", raw_path="r.mp4", status="POSTED", db_path=temp_db2)
+            cb_rej = SimpleNamespace(
+                from_user=SimpleNamespace(id=1),
+                data=f"reject_{vid}",
+                answer=AsyncMock(),
+                message=None,
+            )
+            with patch("modules.bot_control.is_admin", return_value=True), patch(
+                "modules.bot_control.get_video_by_id", side_effect=lambda i: get_video_by_id(i, db_path=temp_db2)
+            ), patch("modules.bot_control.update_video") as mock_upd:
+                asyncio.run(cb_reject(cb_rej))
+            mock_upd.assert_not_called()
+        finally:
+            self._cleanup_db(temp_db2)
+
+        # 5) Atomic save_config roundtrip
+        with tempfile.TemporaryDirectory() as td:
+            cpath = Path(td) / "config.yaml"
+            save_config({"accounts": {"a1": {"posts_per_day": 4}}}, cpath)
+            loaded = load_config(cpath)
+            self.assertEqual(loaded["accounts"]["a1"]["posts_per_day"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

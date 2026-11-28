@@ -1,6 +1,8 @@
 import logging
 import os
 import shutil
+import tempfile
+import threading
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -10,6 +12,7 @@ from dotenv import load_dotenv
 
 # Root directory of the reels_factory project
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_CONFIG_WRITE_LOCK = threading.Lock()
 
 
 def resolve_project_path(path_str: Optional[str]) -> Optional[Path]:
@@ -633,13 +636,23 @@ def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def save_config(config: Dict[str, Any], config_path: Optional[Path] = None) -> Path:
-    """Saves updated configuration dictionary to data/config.yaml (or specified path)."""
+    """Saves updated configuration dictionary atomically to data/config.yaml (or specified path)."""
     if config_path is None:
         config_path = get_config_path()
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(config_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(config, f, allow_unicode=True, sort_keys=False)
+    with _CONFIG_WRITE_LOCK:
+        fd, tmp_name = tempfile.mkstemp(dir=str(config_path.parent), prefix=".cfg_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                yaml.safe_dump(config, f, allow_unicode=True, sort_keys=False)
+            os.replace(tmp_name, config_path)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     return config_path
 

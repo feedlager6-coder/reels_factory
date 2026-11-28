@@ -304,7 +304,7 @@ def crop_white_borders_if_needed(circle_path: Path, temp_dir: Optional[Path] = N
             cy = by + bh // 2
             x1 = max(0, cx - side // 2)
             y1 = max(0, cy - side // 2)
-            side = min(side, w - x1, h - y1)
+            side = (min(side, w - x1, h - y1) // 2) * 2
 
             if side > 100:
                 out_dir = temp_dir or circle_path.parent
@@ -373,6 +373,12 @@ def render_reel(
         brightness = random.uniform(-0.02, 0.02) - bg_dim
         contrast = random.uniform(1.01, 1.05)
         saturation = random.uniform(1.02, 1.07)
+        c_zoom = random.uniform(0.965, 0.988)
+        c_brightness = random.uniform(-0.015, 0.015)
+        c_contrast = random.uniform(1.01, 1.04)
+        c_saturation = random.uniform(1.01, 1.05)
+        c_crop_expr = f"crop='min(iw,ih)*{c_zoom:.3f}':'min(iw,ih)*{c_zoom:.3f}'"
+        c_eq_filter = f"eq=brightness={c_brightness:.3f}:contrast={c_contrast:.3f}:saturation={c_saturation:.3f},"
         noise_filter = ""
     else:
         speed = 1.0
@@ -381,6 +387,8 @@ def render_reel(
         brightness = -bg_dim
         contrast = 1.0
         saturation = 1.0
+        c_crop_expr = "crop='min(iw,ih)':'min(iw,ih)'"
+        c_eq_filter = ""
         noise_filter = ""
 
     pts_mult = 1.0 / speed
@@ -484,8 +492,9 @@ def render_reel(
 
     # 2. Circle video with alpha mask in yuva420p with strict SAR=1 and PTS zero-alignment
     hflip_filter = "hflip," if mirror_circle else ""
+    circle_size_even = max(2, (int(circle_size) // 2) * 2)
     c_vid_chain = (
-        f"[1:v]setsar=1,{hflip_filter}crop='min(iw,ih)':'min(iw,ih)',scale={circle_size}:{circle_size}:flags=lanczos,"
+        f"[1:v]setsar=1,{hflip_filter}{c_crop_expr},{c_eq_filter}scale={circle_size_even}:{circle_size_even}:flags=lanczos,"
         f"setpts={pts_mult:.5f}*(PTS-STARTPTS),fps=30,format=yuva420p,setsar=1[c_vid];"
         f"[2:v]format=gray[mask];"
         f"[c_vid][mask]alphamerge[c_raw];"
