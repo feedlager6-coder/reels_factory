@@ -301,8 +301,24 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
 
         # 6. Safety catch: remove large temporary files (> 25 MB) on volume
         # NEVER delete active rendered videos, raw queue circles, databases, user assets, or fresh files (< 10 min)!
+        # Active uniquifier job directories are cleaned by worker finally blocks; reap stale (>30m) orphans here.
+        uniq_tmp_dir = resolved / "uniquifier_tmp"
+        if uniq_tmp_dir.exists():
+            for uj in uniq_tmp_dir.iterdir():
+                try:
+                    age_s = now_ts - uj.stat().st_mtime
+                    if age_s > 1800:
+                        if uj.is_dir():
+                            shutil.rmtree(uj, ignore_errors=True)
+                        elif uj.is_file():
+                            sz = uj.stat().st_size
+                            uj.unlink(missing_ok=True)
+                            freed_bytes += sz
+                except Exception:
+                    pass
+
         try:
-            protected_dirs = {"backgrounds", "music", "fonts", "covers", "assets", "uploads", "input_local", "rendered", "raw"}
+            protected_dirs = {"backgrounds", "music", "fonts", "covers", "assets", "uploads", "input_local", "rendered", "raw", "uniquifier_tmp"}
             for f in resolved.rglob("*"):
                 if f.is_file():
                     res_path = f.resolve()
@@ -947,7 +963,7 @@ def cleanup_temporary_files() -> Dict[str, Any]:
     except Exception:
         pass
 
-    # 3. Purge studio_cache
+    # 3. Purge studio_cache (and stale >30m uniquifier temp jobs)
     cache_dir = PROJECT_ROOT / "data" / "studio_cache"
     if cache_dir.exists():
         for f in cache_dir.glob("*.*"):
@@ -956,6 +972,19 @@ def cleanup_temporary_files() -> Dict[str, Any]:
                 f.unlink()
                 freed_bytes += sz
                 cleaned_items.append(f.name)
+            except Exception:
+                pass
+    uniq_dir = PROJECT_ROOT / "data" / "uniquifier_tmp"
+    if uniq_dir.exists():
+        now_t = time.time()
+        for uj in uniq_dir.iterdir():
+            try:
+                if (now_t - uj.stat().st_mtime) > 1800:
+                    if uj.is_dir():
+                        shutil.rmtree(uj, ignore_errors=True)
+                    elif uj.is_file():
+                        uj.unlink(missing_ok=True)
+                    cleaned_items.append(uj.name)
             except Exception:
                 pass
 

@@ -5,8 +5,9 @@ import html
 import os
 import re
 import subprocess
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.exceptions import TelegramBadRequest
@@ -69,6 +70,13 @@ from modules.publisher import (
     get_now_msk,
     schedule_video_time,
 )
+from modules.uniquifier import (
+    TG_MAX_DOWNLOAD_BYTES,
+    TG_MAX_UPLOAD_BYTES,
+    UNIQUIFIER_TMP_DIR,
+    cleanup_uniquifier_job_dir,
+    uniquify_video,
+)
 
 logger = get_logger("bot_control")
 dp = Dispatcher()
@@ -79,6 +87,8 @@ user_waiting_caption: Dict[int, int] = {}       # user_id -> video_id (editing s
 user_waiting_base_caption: Dict[int, str] = {}  # user_id -> account_name (editing default caption)
 user_waiting_channel: Dict[int, bool] = {}      # user_id -> True (awaiting channel username/link)
 user_waiting_vk_token: Dict[int, str] = {}      # user_id -> account_name (awaiting VK access token / URL)
+user_uniquifier_mode: Dict[int, bool] = {}      # user_id -> True (standalone Uniquifier mode active)
+_UNIQUIFIER_BG_TASKS: Set[asyncio.Task] = set()
 _PENDING_REFORWARD: Dict[int, Dict[str, Any]] = {}  # old_video_id -> {file_id, is_video_note, duration, caption}
 
 _bot_instance: Optional[Bot] = None
@@ -331,6 +341,15 @@ def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def _get_uniquifier_reply_keyboard() -> ReplyKeyboardMarkup:
+    """Returns minimal 1-button reply keyboard for exiting Uniquifier mode."""
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="❌ Выйти из режима")]],
+        resize_keyboard=True,
+        is_persistent=False,
+    )
+
+
 def get_settings_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKeyboardMarkup]:
     """Generates clean settings panel with 1-click toggles and plain-language explanations."""
     if cfg is None:
@@ -385,6 +404,7 @@ def get_settings_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inline
             InlineKeyboardButton(text="💾 Диск и очистка", callback_data="menu_disk"),
             InlineKeyboardButton(text="📖 Как всё работает?", callback_data="open_guide"),
         ],
+        [InlineKeyboardButton(text="🧬 Уникализатор", callback_data="open_uniquifier")],
         [InlineKeyboardButton(text="📊 Назад к статусу", callback_data="refresh_status")],
     ]
     return text, InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -853,7 +873,8 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         InlineKeyboardButton(text="⚙️ Все настройки", callback_data="open_settings"),
     ])
     buttons.append([
-        InlineKeyboardButton(text="📖 Как тут всё работает (Гайд)", callback_data="open_guide"),
+        InlineKeyboardButton(text="🧬 Уникализатор", callback_data="open_uniquifier"),
+        InlineKeyboardButton(text="📖 Гайд", callback_data="open_guide"),
     ])
     if counts.get("FAILED", 0) > 0:
         buttons.append([
@@ -1300,6 +1321,7 @@ async def cmd_start_help(message: types.Message):
         await message.answer("⛔ Доступ запрещён.")
         return
     _clear_waiting_inputs(message.from_user.id)
+    user_uniquifier_mode.pop(message.from_user.id, None)
     await message.answer(HELP_TEXT, reply_markup=get_main_reply_keyboard(), parse_mode="HTML")
     start_kb = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -1308,9 +1330,12 @@ async def cmd_start_help(message: types.Message):
         ],
         [
             InlineKeyboardButton(text="⚙️ Настройки и Автопилот", callback_data="open_settings"),
-            InlineKeyboardButton(text="📖 Подробный гайд", callback_data="open_guide"),
+            InlineKeyboardButton(text="🧬 Уникализатор", callback_data="open_uniquifier"),
         ],
-        [InlineKeyboardButton(text="🧪 Как увеличить просмотры (Trial / Уник.)", callback_data="open_growth_guide")],
+        [
+            InlineKeyboardButton(text="📖 Подробный гайд", callback_data="open_guide"),
+            InlineKeyboardButton(text="🧪 Как увеличить просмотры", callback_data="open_growth_guide"),
+        ],
     ])
     await message.answer("🚀 <b>Быстрый переход:</b>", reply_markup=start_kb, parse_mode="HTML")
 
@@ -2938,15 +2963,198 @@ async def _handle_forwarded_media(message: types.Message, media_obj: Any, is_vid
     )
 
 
+_UNIQUIFIER_VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp")
+
+
+def _spawn_uniquifier_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _UNIQUIFIER_BG_TASKS.add(task)
+
+    def _on_done(t: asyncio.Task) -> None:
+        _UNIQUIFIER_BG_TASKS.discard(t)
+        if not t.cancelled():
+            exc = t.exception()
+            if exc:
+                logger.error(f"Unhandled uniquifier task error: {exc}", exc_info=exc)
+
+    task.add_done_callback(_on_done)
+    return task
+
+
+def _is_uniquifier_video_document(message: types.Message) -> bool:
+    """Matches video files sent as documents when the user is in Uniquifier mode."""
+    if not message.from_user or not is_admin(message.from_user.id):
+        return False
+    if not user_uniquifier_mode.get(message.from_user.id):
+        return False
+    if message.document is None:
+        return False
+    mime = (getattr(message.document, "mime_type", None) or "").lower()
+    name = (getattr(message.document, "file_name", None) or "").lower()
+    ext = Path(name).suffix.lower() if name else ""
+    return mime.startswith("video/") or ext in _UNIQUIFIER_VIDEO_EXTS
+
+
+async def _run_uniquifier_job(
+    bot: Bot,
+    chat_id: int,
+    reply_to_message_id: Optional[int],
+    media_obj: Any,
+    orig_suffix: str,
+) -> None:
+    """Downloads video, runs FFmpeg uniquification off the event loop, sends MP4 back, and cleans temp dir."""
+    job_dir = UNIQUIFIER_TMP_DIR / f"job_{uuid.uuid4().hex[:12]}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    in_path = job_dir / f"input{orig_suffix}"
+    out_path = job_dir / f"unique_{uuid.uuid4().hex[:8]}.mp4"
+    live_bot = _ensure_live_bot(bot) or bot
+
+    try:
+        await live_bot.download(media_obj, destination=in_path, timeout=180)
+        if not in_path.exists() or in_path.stat().st_size == 0:
+            raise RuntimeError("Не удалось скачать файл из Telegram или файл пуст.")
+
+        from modules.renderer import RENDER_LOCK
+        async with RENDER_LOCK:
+            res = await asyncio.to_thread(uniquify_video, in_path, out_path)
+
+        out_size = int(res.get("size_bytes") or out_path.stat().st_size)
+        if out_size > TG_MAX_UPLOAD_BYTES:
+            raise ValueError("Готовый файл превышает лимит Telegram 50 МБ — отправьте видео поменьше.")
+
+        out_dur = int(round(float(res.get("output_duration") or 0))) or None
+        out_w = int(res.get("width") or 0) or None
+        out_h = int(res.get("height") or 0) or None
+
+        await live_bot.send_video(
+            chat_id=chat_id,
+            video=FSInputFile(str(out_path)),
+            caption="✅ Готово! Видео уникализировано.",
+            duration=out_dur,
+            width=out_w,
+            height=out_h,
+            supports_streaming=True,
+            reply_to_message_id=reply_to_message_id,
+            request_timeout=180,
+        )
+    except Exception as e:
+        logger.error(f"Uniquifier job failed for chat={chat_id}: {e}", exc_info=True)
+        err_str = str(e)
+        if "file is too big" in err_str.lower():
+            user_msg = (
+                "⚠️ Файл превышает ограничение Telegram Bot API на скачивание (20 МБ). "
+                "Сожмите или укоротите ролик перед отправкой."
+            )
+        else:
+            user_msg = f"❌ Не удалось уникализировать видео:\n<code>{html.escape(err_str[:250])}</code>"
+        try:
+            await live_bot.send_message(
+                chat_id=chat_id,
+                text=user_msg,
+                reply_to_message_id=reply_to_message_id,
+                parse_mode="HTML",
+            )
+        except Exception as notify_err:
+            logger.warning(f"Failed notifying user about uniquifier error: {notify_err}")
+    finally:
+        cleanup_uniquifier_job_dir(job_dir)
+
+
+async def _handle_uniquifier_media(message: types.Message, media_obj: Any) -> None:
+    """Validates incoming media in Uniquifier mode, sends immediate ack, and launches background job."""
+    if not message.from_user or not is_admin(message.from_user.id) or not media_obj:
+        return
+
+    file_size = int(getattr(media_obj, "file_size", 0) or 0)
+    if file_size > TG_MAX_DOWNLOAD_BYTES:
+        size_mb = round(file_size / (1024 * 1024), 1)
+        await message.reply(
+            f"⚠️ Файл слишком большой ({size_mb} МБ). Telegram Bot API позволяет боту скачивать файлы до <b>20 МБ</b>.\n"
+            f"Сожмите или укоротите ролик перед отправкой.",
+            parse_mode="HTML",
+        )
+        return
+
+    raw_name = getattr(media_obj, "file_name", None) or ""
+    ext = Path(raw_name).suffix.lower() if raw_name else ".mp4"
+    if not re.fullmatch(r"\.[a-z0-9]{2,5}", ext):
+        ext = ".mp4"
+
+    await message.reply("🧬 Принял видео, начал уникализацию — скоро пришлю результат.")
+    _spawn_uniquifier_task(
+        _run_uniquifier_job(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            reply_to_message_id=message.message_id,
+            media_obj=media_obj,
+            orig_suffix=ext,
+        )
+    )
+
+
+@dp.message(Command("uniquify"))
+@dp.message(F.text == "🧬 Уникализатор")
+@dp.callback_query(F.data == "open_uniquifier")
+async def cmd_enter_uniquifier(target: types.Message | types.CallbackQuery):
+    if not target.from_user or not is_admin(target.from_user.id):
+        return
+    uid = target.from_user.id
+    _clear_waiting_inputs(uid)
+    user_uniquifier_mode[uid] = True
+    text = (
+        "🧬 <b>Режим «Уникализатор» включён!</b>\n\n"
+        "Просто отправьте или перешлите сюда видео, кружок или видеофайл (MP4/MOV, до 20 МБ).\n"
+        "Бот автоматически:\n"
+        "• подрежет мёртвую тишину на старте и в конце,\n"
+        "• применит мягкую рандомизированную уникализацию (кроп/масштаб, цвет, микро-шум, темп, питч, нормализация звука),\n"
+        "• очистит метаданные и вернёт готовый MP4.\n\n"
+        "Чтобы вернуться в обычное управление фермой — нажмите <b>«❌ Выйти из режима»</b>."
+    )
+    if isinstance(target, types.CallbackQuery):
+        await target.answer("Режим «Уникализатор» включён")
+        if target.message:
+            await target.message.answer(text, reply_markup=_get_uniquifier_reply_keyboard(), parse_mode="HTML")
+    else:
+        await target.answer(text, reply_markup=_get_uniquifier_reply_keyboard(), parse_mode="HTML")
+
+
+@dp.message(Command("exit_uniquify"))
+@dp.message(F.text == "❌ Выйти из режима")
+@dp.callback_query(F.data == "exit_uniquifier")
+async def cmd_exit_uniquifier(target: types.Message | types.CallbackQuery):
+    if not target.from_user or not is_admin(target.from_user.id):
+        return
+    user_uniquifier_mode.pop(target.from_user.id, None)
+    text = "✅ Вышли из режима «🧬 Уникализатор». Снова активна основная панель управления."
+    if isinstance(target, types.CallbackQuery):
+        await target.answer("Режим уникализатора выключен")
+        if target.message:
+            await target.message.answer(text, reply_markup=get_main_reply_keyboard(), parse_mode="HTML")
+    else:
+        await target.answer(text, reply_markup=get_main_reply_keyboard(), parse_mode="HTML")
+
+
+@dp.message(_is_uniquifier_video_document)
+async def handle_uniquifier_document(message: types.Message):
+    """Handles video files sent as uncompressed Telegram documents in Uniquifier mode."""
+    await _handle_uniquifier_media(message, message.document)
+
+
 @dp.message(F.video_note)
 async def handle_forwarded_circle(message: types.Message):
     """Handles forwarded or sent Telegram round video notes (video_note)."""
+    if message.from_user and is_admin(message.from_user.id) and user_uniquifier_mode.get(message.from_user.id):
+        await _handle_uniquifier_media(message, message.video_note)
+        return
     await _handle_forwarded_media(message, message.video_note, is_video_note=True)
 
 
 @dp.message(F.video)
 async def handle_forwarded_video(message: types.Message):
     """Handles forwarded short videos (e.g. cropped square clips)."""
+    if message.from_user and is_admin(message.from_user.id) and user_uniquifier_mode.get(message.from_user.id):
+        await _handle_uniquifier_media(message, message.video)
+        return
     await _handle_forwarded_media(message, message.video, is_video_note=False)
 
 
@@ -3832,6 +4040,15 @@ async def handle_user_text(message: types.Message):
             f"✅ Описание для ролика <b>#{target_vid_id}</b> сохранено:\n\n"
             f"<i>{_fit_tg_html_escaped(new_caption, 3500)}</i>\n\n"
             f"Нажмите «✅ В очередь» на сообщении с роликом для публикации.",
+            parse_mode="HTML",
+        )
+        return
+
+    if user_uniquifier_mode.get(user_id):
+        await message.reply(
+            "🧬 Сейчас активен режим <b>«Уникализатор»</b>.\n"
+            "Пришлите видео, кружок или видеофайл (MP4/MOV), либо нажмите <b>«❌ Выйти из режима»</b>.",
+            reply_markup=_get_uniquifier_reply_keyboard(),
             parse_mode="HTML",
         )
 
