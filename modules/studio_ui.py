@@ -558,6 +558,9 @@ async def api_save_config(config_data: Dict[str, Any]):
         for tg_flag in ("channel_collection_enabled", "channel_collection_manual_off"):
             if tg_flag in cur_tg:
                 config_data["telegram"][tg_flag] = cur_tg[tg_flag]
+        for tg_acl in ("allowed_users", "resolved_admin_ids"):
+            if tg_acl in cur_tg and tg_acl not in config_data["telegram"]:
+                config_data["telegram"][tg_acl] = cur_tg[tg_acl]
         if "hidden_assets" in cur_cfg and "hidden_assets" not in config_data:
             config_data["hidden_assets"] = cur_cfg["hidden_assets"]
         if "distribution_mode" not in config_data and "distribution_mode" in cur_cfg:

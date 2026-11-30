@@ -1071,27 +1071,34 @@ def reschedule_overdue_videos(
 
 
 async def send_telegram_alert(message: str, parse_mode: Optional[str] = "HTML", is_alert: bool = False) -> bool:
-    """Sends alert or notification message to admin if bot_token and admin_id are configured."""
+    """Sends alert or notification message to all configured/resolved admins if bot_token and admin IDs are set."""
     bot_token = os.getenv("BOT_TOKEN", "").strip()
-    admin_id = os.getenv("ADMIN_CHAT_ID", "").strip()
-    if not (bot_token and admin_id):
+    if not bot_token:
+        return False
+
+    from modules.config import get_admin_chat_ids
+    admin_ids = get_admin_chat_ids()
+    if not admin_ids:
         return False
 
     text = f"🚨 [Reels Factory Alert]\n{message}" if is_alert else message
-    payload: Dict[str, Any] = {"chat_id": admin_id, "text": text}
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
-
-    try:
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        resp = await asyncio.to_thread(requests.post, url, json=payload, timeout=10)
-        if not getattr(resp, "ok", False):
-            logger.warning(f"Failed sending alert HTTP {getattr(resp, 'status_code', '?')}: {getattr(resp, 'text', '')[:200]}")
-            return False
-        return True
-    except Exception as e:
-        logger.warning(f"Failed sending alert: {e}")
-        return False
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    any_ok = False
+    for chat_id in admin_ids:
+        payload: Dict[str, Any] = {"chat_id": str(chat_id), "text": text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        try:
+            resp = await asyncio.to_thread(requests.post, url, json=payload, timeout=10)
+            if getattr(resp, "ok", False):
+                any_ok = True
+            else:
+                logger.warning(
+                    f"Failed sending alert to {chat_id} HTTP {getattr(resp, 'status_code', '?')}: {getattr(resp, 'text', '')[:200]}"
+                )
+        except Exception as e:
+            logger.warning(f"Failed sending alert to {chat_id}: {e}")
+    return any_ok
 
 
 @contextmanager

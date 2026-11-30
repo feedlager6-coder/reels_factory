@@ -308,6 +308,76 @@ class TestUniquifier(unittest.TestCase):
         finally:
             user_uniquifier_mode.pop(uid, None)
 
+    def test_multi_admin_config_and_notifications(self):
+        from modules.bot_control import _is_tg_admin, is_admin, send_autopilot_forward_notice
+        from modules.config import (
+            _RESOLVED_TG_ADMIN_IDS,
+            get_admin_chat_ids,
+            get_allowed_tg_usernames,
+            load_config,
+            register_resolved_admin_username,
+        )
+        from modules.publisher import send_telegram_alert
+
+        cfg = load_config()
+        self.assertIn(1505144588, get_admin_chat_ids(cfg))
+        self.assertIn("abdula141", get_allowed_tg_usernames(cfg))
+        self.assertTrue(is_admin(1505144588))
+        with patch.dict(_RESOLVED_TG_ADMIN_IDS, {}, clear=True):
+            self.assertTrue(_is_tg_admin(SimpleNamespace(id=1505144588, username=None)))
+            with patch("modules.bot_control.register_resolved_admin_username") as mock_reg:
+                self.assertTrue(_is_tg_admin(SimpleNamespace(id=999111222, username="Abdula141")))
+                mock_reg.assert_called_once_with("abdula141", 999111222)
+            self.assertFalse(_is_tg_admin(SimpleNamespace(id=999111222, username="stranger")))
+
+            # register_resolved_admin_username persists safely without touching real workspace config
+            with tempfile.TemporaryDirectory() as td:
+                tmp_cfg_path = Path(td) / "config.yaml"
+                with patch("modules.config.get_config_path", return_value=tmp_cfg_path):
+                    register_resolved_admin_username("@TestUser", 777888999)
+                saved_cfg = load_config(tmp_cfg_path)
+                self.assertEqual(saved_cfg["telegram"]["resolved_admin_ids"]["testuser"], 777888999)
+
+        # Comma-separated ADMIN_CHAT_ID must never crash and must merge cleanly
+        with patch.dict(
+            os.environ,
+            {"ADMIN_CHAT_ID": "111,222", "ADMIN_CHAT_IDS": "333", "ALLOWED_TG_USERS": "extra_user,444"},
+            clear=False,
+        ):
+            ids = get_admin_chat_ids(cfg)
+            self.assertEqual(ids[:4], [111, 222, 333, 444])
+            self.assertIn(1505144588, ids)
+            self.assertIn("extra_user", get_allowed_tg_usernames(cfg))
+
+        # send_telegram_alert iterates all admin IDs via requests.post and survives partial failure
+        with patch("modules.config.get_admin_chat_ids", return_value=[111, 1505144588]), patch.dict(
+            os.environ, {"BOT_TOKEN": "123456:TESTTOKEN"}, clear=False
+        ), patch(
+            "modules.publisher.requests.post",
+            side_effect=[SimpleNamespace(ok=False, status_code=403, text="blocked"), SimpleNamespace(ok=True)],
+        ) as mock_post:
+            res = asyncio.run(send_telegram_alert("test multi-admin alert"))
+        self.assertTrue(res)
+        self.assertEqual(mock_post.call_count, 2)
+        sent_chats = [c[1]["json"]["chat_id"] for c in mock_post.call_args_list]
+        self.assertEqual(sent_chats, ["111", "1505144588"])
+
+        # send_autopilot_forward_notice dispatches to all admin IDs
+        fake_bot_fwd = SimpleNamespace(
+            session=SimpleNamespace(closed=False),
+            send_message=AsyncMock(side_effect=[None, RuntimeError("forbidden")]),
+        )
+        with patch("modules.bot_control.get_admin_chat_ids", return_value=[111, 1505144588]), patch(
+            "modules.bot_control.load_config", return_value=cfg
+        ):
+            asyncio.run(
+                send_autopilot_forward_notice(
+                    fake_bot_fwd,
+                    {"id": 42, "account_name": "acc1", "scheduled_at": "2026-12-01T12:00:00", "caption": "hello"},
+                )
+            )
+        self.assertEqual(fake_bot_fwd.send_message.await_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

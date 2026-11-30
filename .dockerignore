@@ -1,0 +1,38 @@
+# Version control & local environments
+.git/
+.venv/
+venv/
+env/
+bin/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Local secrets & runtime state (persisted on Railway Volume /data)
+.env
+.env.*
+data/.env
+data/.env.*
+data/raw/
+data/rendered/
+data/logs/
+data/uploads/
+data/studio_cache/
+data/state.db
+data/state.db*
+data/config.yaml
+data/banner_alpha.*
+*.session
+*.session-journal
+instances/
+
+# Generated / temporary media and local helper files
+assets/banner_alpha.*
+assets/banner_green.mov
+assets/masks/
+*.mov
+*.bat
+тестовый кружок
+tests/

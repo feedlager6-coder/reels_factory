@@ -23,8 +23,11 @@ from aiogram.types import (
 
 from modules.config import (
     PROJECT_ROOT,
+    add_allowed_tg_user,
     add_telegram_channel,
     get_account_platform,
+    get_admin_chat_ids,
+    get_allowed_tg_usernames,
     get_config_path,
     get_distribution_mode,
     get_ffmpeg_bin,
@@ -34,6 +37,8 @@ from modules.config import (
     get_volume_breakdown,
     get_volume_stats,
     load_config,
+    register_resolved_admin_username,
+    remove_allowed_tg_user,
     remove_telegram_channel,
     resolve_project_path,
     save_config,
@@ -176,16 +181,37 @@ async def _launch_immediate_publish(
 
 
 def is_admin(user_id: int) -> bool:
-    admin_id_str = os.getenv("ADMIN_CHAT_ID", "").strip()
-    if not admin_id_str or not admin_id_str.isdigit():
+    if not isinstance(user_id, int) or user_id == 0:
         return False
-    return user_id == int(admin_id_str)
+    return user_id in get_admin_chat_ids()
+
+
+def _is_tg_admin(from_user: Any) -> bool:
+    """Checks both numeric admin IDs (via is_admin) and allowed @usernames (caching resolved user_id)."""
+    if not from_user:
+        return False
+    uid = getattr(from_user, "id", None)
+    if uid is None:
+        return False
+    try:
+        uid_int = int(uid)
+    except (TypeError, ValueError):
+        return False
+    try:
+        if is_admin(uid_int):
+            return True
+    except Exception:
+        pass
+    uname = (getattr(from_user, "username", None) or "").strip().lstrip("@").lower()
+    if uname and uname in get_allowed_tg_usernames():
+        register_resolved_admin_username(uname, uid_int)
+        return True
+    return False
 
 
 def is_bot_configured() -> bool:
     token = os.getenv("BOT_TOKEN", "").strip()
-    admin_id = os.getenv("ADMIN_CHAT_ID", "").strip()
-    return bool(token and admin_id)
+    return bool(token and (get_admin_chat_ids() or get_allowed_tg_usernames()))
 
 
 def get_bot() -> Optional[Bot]:
@@ -1317,7 +1343,7 @@ def get_growth_guide_view() -> Tuple[str, InlineKeyboardMarkup]:
 async def cmd_start_help(message: types.Message):
     if not message.from_user:
         return
-    if not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         await message.answer("⛔ Доступ запрещён.")
         return
     _clear_waiting_inputs(message.from_user.id)
@@ -1342,7 +1368,7 @@ async def cmd_start_help(message: types.Message):
 
 @dp.callback_query(F.data == "open_guide")
 async def cb_open_guide(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     text, kb = get_guide_view()
     try:
@@ -1354,7 +1380,7 @@ async def cb_open_guide(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "open_growth_guide")
 async def cb_open_growth_guide(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     text, kb = get_growth_guide_view()
     try:
@@ -1366,7 +1392,7 @@ async def cb_open_growth_guide(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "toggle_ai_reviewer")
 async def cb_toggle_ai_reviewer(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -1395,7 +1421,7 @@ async def cb_toggle_ai_reviewer(callback: types.CallbackQuery):
 @dp.message(F.text == "⚙️ Управление")
 @dp.callback_query(F.data == "open_settings")
 async def cmd_settings(target: types.Message | types.CallbackQuery):
-    if not target.from_user or not is_admin(target.from_user.id):
+    if not _is_tg_admin(target.from_user):
         return
     _clear_waiting_inputs(target.from_user.id)
     text, kb = get_settings_view()
@@ -1410,7 +1436,7 @@ async def cmd_settings(target: types.Message | types.CallbackQuery):
 
 @dp.callback_query(F.data == "toggle_distribution_mode")
 async def cb_toggle_distribution_mode(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -1508,7 +1534,7 @@ def _apply_autopilot_toggle(enabled: bool) -> Dict[str, Any]:
 
 @dp.callback_query(F.data == "toggle_autopilot_quick")
 async def cb_toggle_autopilot_quick(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -1535,7 +1561,7 @@ async def cb_toggle_autopilot_quick(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "refresh_status")
 async def cb_refresh_status(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     try:
         msg, kb = get_status_view()
@@ -1551,7 +1577,7 @@ async def cb_refresh_status(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "noop")
 async def cb_noop(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     await callback.answer()
 
@@ -1561,7 +1587,7 @@ async def cb_noop(callback: types.CallbackQuery):
 @dp.message(Command("status"))
 @dp.message(F.text == "📊 Статус")
 async def cmd_status(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     try:
@@ -1576,7 +1602,7 @@ async def cmd_status(message: types.Message):
 @dp.message(Command("today"))
 @dp.message(F.text == "📊 Отчёт дня")
 async def cmd_report(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     try:
@@ -1589,7 +1615,7 @@ async def cmd_report(message: types.Message):
 
 @dp.callback_query(F.data == "view_report")
 async def cb_view_report(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     try:
         report_text = get_daily_summary_text()
@@ -1605,7 +1631,7 @@ async def cb_view_report(callback: types.CallbackQuery):
 @dp.message(F.text == "📋 На проверке")
 @dp.message(F.text == "🎬 На проверке")
 async def cmd_reviews(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     try:
@@ -1617,7 +1643,7 @@ async def cmd_reviews(message: types.Message):
 
 @dp.callback_query(F.data == "view_reviews")
 async def cb_view_reviews(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     try:
         await show_needs_review_list(callback)
@@ -1628,7 +1654,7 @@ async def cb_view_reviews(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "approve_all_pending")
 async def cb_approve_all_pending(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -1687,7 +1713,7 @@ async def cb_approve_all_pending(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "reject_all_pending")
 async def cb_reject_all_pending(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     try:
         cnt = reject_all_pending()
@@ -1703,7 +1729,7 @@ async def cb_reject_all_pending(callback: types.CallbackQuery):
 @dp.message(F.text == "📅 Очередь")
 @dp.callback_query(F.data == "view_approved_queue")
 async def cmd_queue(target: types.Message | types.CallbackQuery):
-    if not target.from_user or not is_admin(target.from_user.id):
+    if not _is_tg_admin(target.from_user):
         return
     _clear_waiting_inputs(target.from_user.id)
     await show_approved_queue_list(target)
@@ -1711,7 +1737,7 @@ async def cmd_queue(target: types.Message | types.CallbackQuery):
 
 @dp.message(Command("publish_now"))
 async def cmd_publish_now(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     parts = (message.text or "").strip().split()
@@ -1749,7 +1775,7 @@ async def cmd_publish_now(message: types.Message):
 
 @dp.callback_query(F.data == "toggle_channel_collect")
 async def cb_toggle_channel_collect(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -1794,7 +1820,7 @@ async def cb_toggle_channel_collect(callback: types.CallbackQuery):
 @dp.message(Command("clear_history"))
 @dp.message(Command("reset_stats"))
 async def cmd_clear_history(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     try:
@@ -1814,7 +1840,7 @@ async def cmd_clear_history(message: types.Message):
 
 @dp.callback_query(F.data == "clear_history")
 async def cb_clear_history(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -1839,7 +1865,7 @@ async def cb_clear_history(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "menu_disk")
 async def cb_menu_disk(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     try:
         text, kb = get_disk_view()
@@ -1855,7 +1881,7 @@ async def cb_menu_disk(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "clean_disk_garbage")
 async def cb_clean_disk_garbage(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -1877,7 +1903,7 @@ async def cb_clean_disk_garbage(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "clean_disk_all_queue")
 async def cb_clean_disk_all_queue(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -1931,7 +1957,7 @@ async def cb_clean_disk_all_queue(callback: types.CallbackQuery):
 @dp.message(Command("errors"))
 @dp.callback_query(F.data == "view_failed_errors")
 async def cmd_view_errors(target: types.Message | types.CallbackQuery):
-    if not target.from_user or not is_admin(target.from_user.id):
+    if not _is_tg_admin(target.from_user):
         return
     if isinstance(target, types.Message):
         _clear_waiting_inputs(target.from_user.id)
@@ -1989,7 +2015,7 @@ async def cmd_view_errors(target: types.Message | types.CallbackQuery):
 @dp.message(Command("posts"))
 @dp.message(F.text == "⚙️ Постов в день")
 async def cmd_posts_menu(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     await show_posts_menu(message)
@@ -1997,14 +2023,14 @@ async def cmd_posts_menu(message: types.Message):
 
 @dp.callback_query(F.data == "menu_posts")
 async def cb_menu_posts(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     await show_posts_menu(callback)
 
 
 @dp.callback_query(F.data.startswith("ppd_"))
 async def cb_set_ppd(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -2030,7 +2056,7 @@ async def cb_set_ppd(callback: types.CallbackQuery):
 @dp.message(Command("set_posts"))
 async def cmd_set_posts(message: types.Message):
     """Sets posts per day via command: /set_posts <acc> <count>"""
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     parts = (message.text or "").strip().split()
@@ -2058,7 +2084,7 @@ async def cmd_set_posts(message: types.Message):
 @dp.message(Command("base_caption"))
 @dp.message(F.text == "✏️ Базовое описание")
 async def cmd_base_caption_menu(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     await show_base_caption_menu(message)
@@ -2066,14 +2092,14 @@ async def cmd_base_caption_menu(message: types.Message):
 
 @dp.callback_query(F.data == "menu_base_caption")
 async def cb_menu_base_caption(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     await show_base_caption_menu(callback)
 
 
 @dp.callback_query(F.data.startswith("set_base_cap_"))
 async def cb_set_base_cap_prompt(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     acc = callback.data.removeprefix("set_base_cap_")
     _clear_waiting_inputs(callback.from_user.id)
@@ -2092,7 +2118,7 @@ async def cb_set_base_cap_prompt(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("clear_base_cap_"))
 async def cb_clear_base_cap(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     acc = callback.data.removeprefix("clear_base_cap_")
     cfg = load_config()
@@ -2105,7 +2131,7 @@ async def cb_clear_base_cap(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "cancel_base_cap")
 async def cb_cancel_base_cap(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     user_waiting_base_caption.pop(callback.from_user.id, None)
     try:
@@ -2118,7 +2144,7 @@ async def cb_cancel_base_cap(callback: types.CallbackQuery):
 @dp.message(Command("set_default_caption"))
 async def cmd_set_default_caption(message: types.Message):
     """Sets default caption via command: /set_default_caption <acc> <text>"""
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     parts = (message.text or "").strip().split(maxsplit=2)
@@ -2148,7 +2174,7 @@ async def cmd_set_default_caption(message: types.Message):
 
 @dp.message(F.text == "⚡ Автопилот")
 async def cmd_autopilot_button(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     await show_autopilot_menu(message)
@@ -2156,14 +2182,14 @@ async def cmd_autopilot_button(message: types.Message):
 
 @dp.callback_query(F.data == "menu_autopilot")
 async def cb_menu_autopilot(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     await show_autopilot_menu(callback)
 
 
 @dp.callback_query(F.data == "set_autopilot_on")
 async def cb_set_autopilot_on(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     cfg = _apply_autopilot_toggle(True)
     fb_text, fb_kb = _build_autopilot_toggle_feedback(True, cfg)
@@ -2173,7 +2199,7 @@ async def cb_set_autopilot_on(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "set_autopilot_off")
 async def cb_set_autopilot_off(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     cfg = _apply_autopilot_toggle(False)
     fb_text, fb_kb = _build_autopilot_toggle_feedback(False, cfg)
@@ -2183,7 +2209,7 @@ async def cb_set_autopilot_off(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "demote_approved_to_review")
 async def cb_demote_approved_to_review(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     try:
         cnt = demote_approved_to_review()
@@ -2208,7 +2234,7 @@ async def cb_demote_approved_to_review(callback: types.CallbackQuery):
 
 @dp.message(Command("autopilot"))
 async def cmd_autopilot(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     parts = (message.text or "").strip().split()
@@ -2227,7 +2253,7 @@ async def cmd_autopilot(message: types.Message):
 @dp.message(F.text == "⏸️ Пауза / Пуск")
 @dp.callback_query(F.data.in_({"menu_pause", "menu_pause_resume"}))
 async def cmd_pause_menu_btn(target: types.Message | types.CallbackQuery):
-    if not target.from_user or not is_admin(target.from_user.id):
+    if not _is_tg_admin(target.from_user):
         return
     _clear_waiting_inputs(target.from_user.id)
     await show_pause_menu(target)
@@ -2235,7 +2261,7 @@ async def cmd_pause_menu_btn(target: types.Message | types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("pause_acc_"))
 async def cb_pause_acc(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     acc = callback.data.removeprefix("pause_acc_")
     init_account(acc)
@@ -2246,7 +2272,7 @@ async def cb_pause_acc(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("resume_acc_"))
 async def cb_resume_acc(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     acc = callback.data.removeprefix("resume_acc_")
     init_account(acc)
@@ -2268,7 +2294,7 @@ async def cb_resume_acc(callback: types.CallbackQuery):
 
 @dp.message(Command("pause"))
 async def cmd_pause(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     parts = (message.text or "").strip().split()
@@ -2283,7 +2309,7 @@ async def cmd_pause(message: types.Message):
 
 @dp.message(Command("resume"))
 async def cmd_resume(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     parts = (message.text or "").strip().split()
@@ -2313,7 +2339,7 @@ async def cmd_resume(message: types.Message):
 @dp.message(Command("channels"))
 @dp.message(F.text == "📢 Каналы")
 async def cmd_channels(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     try:
@@ -2326,7 +2352,7 @@ async def cmd_channels(message: types.Message):
 
 @dp.callback_query(F.data == "menu_channels")
 async def cb_menu_channels(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     try:
         text, kb = get_channels_view()
@@ -2341,7 +2367,7 @@ async def cb_menu_channels(callback: types.CallbackQuery):
 @dp.message(Command("platforms"))
 @dp.message(F.text == "🌐 Площадки")
 async def cmd_platforms(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     text, kb = get_platforms_view()
@@ -2350,7 +2376,7 @@ async def cmd_platforms(message: types.Message):
 
 @dp.callback_query(F.data == "menu_platforms")
 async def cb_menu_platforms(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     try:
         text, kb = get_platforms_view()
@@ -2366,7 +2392,7 @@ async def cb_menu_platforms(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.in_({"add_plat_vk", "add_plat_youtube", "add_plat_instagram"}))
 async def cb_add_platform_account(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     try:
         plat = callback.data.split("_")[-1]
@@ -2459,7 +2485,7 @@ async def cb_add_platform_account(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("set_vk_tok_"))
 async def cb_set_vk_token_prompt(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     acc = callback.data.split("set_vk_tok_", 1)[1]
     uid = callback.from_user.id
@@ -2484,7 +2510,7 @@ async def cb_set_vk_token_prompt(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "cancel_vk_input")
 async def cb_cancel_vk_input(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     user_waiting_vk_token.pop(callback.from_user.id, None)
     await callback.answer("Отменено")
@@ -2494,7 +2520,7 @@ async def cb_cancel_vk_input(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("ig_mode_"))
 async def cb_toggle_ig_trial_mode(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -2530,7 +2556,7 @@ async def cb_toggle_ig_trial_mode(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("acc_card_"))
 async def cb_account_card(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     acc = callback.data.removeprefix("acc_card_")
     text, kb = get_account_card_view(acc)
@@ -2543,7 +2569,7 @@ async def cb_account_card(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("card_"))
 async def cb_account_card_action(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -2655,7 +2681,7 @@ async def cb_account_card_action(callback: types.CallbackQuery):
 
 @dp.message(Command("add_channel"))
 async def cmd_add_channel(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     parts = (message.text or "").strip().split()
@@ -2672,7 +2698,7 @@ async def cmd_add_channel(message: types.Message):
 
 @dp.message(Command("del_channel"))
 async def cmd_del_channel(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     parts = (message.text or "").strip().split()
@@ -2687,9 +2713,62 @@ async def cmd_del_channel(message: types.Message):
         await message.answer(f"ℹ️ Канал <b>@{html.escape(ch.lstrip('@'))}</b> не найден в списке.", parse_mode="HTML")
 
 
+@dp.message(Command("add_admin"))
+async def cmd_add_admin(message: types.Message):
+    if not _is_tg_admin(message.from_user):
+        return
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split()
+    if len(parts) < 2:
+        await message.answer(
+            "ℹ️ Использование: <code>/add_admin &lt;@username или ID&gt;</code>\n"
+            "Пример: <code>/add_admin 1505144588</code> или <code>/add_admin @Abdula141</code>",
+            parse_mode="HTML",
+        )
+        return
+    target = parts[1].strip()
+    added = add_allowed_tg_user(target)
+    if added:
+        await message.answer(
+            f"✅ Пользователь <code>{html.escape(added)}</code> добавлен в список администраторов бота.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer(
+            f"ℹ️ Пользователь <code>{html.escape(target.lstrip('@'))}</code> уже в списке или указан некорректно.",
+            parse_mode="HTML",
+        )
+
+
+@dp.message(Command("del_admin"))
+async def cmd_del_admin(message: types.Message):
+    if not _is_tg_admin(message.from_user):
+        return
+    _clear_waiting_inputs(message.from_user.id)
+    parts = (message.text or "").strip().split()
+    if len(parts) < 2:
+        await message.answer(
+            "ℹ️ Использование: <code>/del_admin &lt;@username или ID&gt;</code>",
+            parse_mode="HTML",
+        )
+        return
+    target = parts[1].strip()
+    removed = remove_allowed_tg_user(target)
+    if removed:
+        await message.answer(
+            f"🗑️ Пользователь <code>{html.escape(target.lstrip('@'))}</code> удалён из списка администраторов.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer(
+            f"ℹ️ Пользователь <code>{html.escape(target.lstrip('@'))}</code> не найден в конфиге администраторов.",
+            parse_mode="HTML",
+        )
+
+
 @dp.callback_query(F.data.startswith("delch_"))
 async def cb_delch(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     ch = callback.data.split("_", 1)[1]
     removed = remove_telegram_channel(ch)
@@ -2709,7 +2788,7 @@ async def cb_delch(callback: types.CallbackQuery):
 @dp.message(Command("collect"))
 @dp.message(F.text == "📥 Скачать кружки")
 async def cmd_collect(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     try:
@@ -2724,7 +2803,7 @@ async def cmd_collect(message: types.Message):
 
 @dp.callback_query(F.data == "trigger_collect")
 async def cb_trigger_collect(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -2743,7 +2822,7 @@ async def cb_trigger_collect(callback: types.CallbackQuery):
 
 @dp.message(Command("backfill"))
 async def cmd_backfill(message: types.Message):
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
     try:
@@ -2795,7 +2874,7 @@ def _existing_forward_actions_kb(vid: Dict[str, Any], allow_repost: bool = False
 
 async def _handle_forwarded_media(message: types.Message, media_obj: Any, is_video_note: bool) -> None:
     """Shared handler for forwarded Telegram round circles (video_note) and short clips (video)."""
-    if not message.from_user or not is_admin(message.from_user.id) or not media_obj:
+    if not _is_tg_admin(message.from_user) or not media_obj:
         return
 
     dur = int(getattr(media_obj, "duration", 0) or 0)
@@ -2983,7 +3062,7 @@ def _spawn_uniquifier_task(coro) -> asyncio.Task:
 
 def _is_uniquifier_video_document(message: types.Message) -> bool:
     """Matches video files sent as documents when the user is in Uniquifier mode."""
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return False
     if not user_uniquifier_mode.get(message.from_user.id):
         return False
@@ -3062,7 +3141,7 @@ async def _run_uniquifier_job(
 
 async def _handle_uniquifier_media(message: types.Message, media_obj: Any) -> None:
     """Validates incoming media in Uniquifier mode, sends immediate ack, and launches background job."""
-    if not message.from_user or not is_admin(message.from_user.id) or not media_obj:
+    if not _is_tg_admin(message.from_user) or not media_obj:
         return
 
     file_size = int(getattr(media_obj, "file_size", 0) or 0)
@@ -3096,7 +3175,7 @@ async def _handle_uniquifier_media(message: types.Message, media_obj: Any) -> No
 @dp.message(F.text == "🧬 Уникализатор")
 @dp.callback_query(F.data == "open_uniquifier")
 async def cmd_enter_uniquifier(target: types.Message | types.CallbackQuery):
-    if not target.from_user or not is_admin(target.from_user.id):
+    if not _is_tg_admin(target.from_user):
         return
     uid = target.from_user.id
     _clear_waiting_inputs(uid)
@@ -3122,7 +3201,7 @@ async def cmd_enter_uniquifier(target: types.Message | types.CallbackQuery):
 @dp.message(F.text == "❌ Выйти из режима")
 @dp.callback_query(F.data == "exit_uniquifier")
 async def cmd_exit_uniquifier(target: types.Message | types.CallbackQuery):
-    if not target.from_user or not is_admin(target.from_user.id):
+    if not _is_tg_admin(target.from_user):
         return
     user_uniquifier_mode.pop(target.from_user.id, None)
     text = "✅ Вышли из режима «🧬 Уникализатор». Снова активна основная панель управления."
@@ -3143,7 +3222,7 @@ async def handle_uniquifier_document(message: types.Message):
 @dp.message(F.video_note)
 async def handle_forwarded_circle(message: types.Message):
     """Handles forwarded or sent Telegram round video notes (video_note)."""
-    if message.from_user and is_admin(message.from_user.id) and user_uniquifier_mode.get(message.from_user.id):
+    if _is_tg_admin(message.from_user) and user_uniquifier_mode.get(message.from_user.id):
         await _handle_uniquifier_media(message, message.video_note)
         return
     await _handle_forwarded_media(message, message.video_note, is_video_note=True)
@@ -3152,7 +3231,7 @@ async def handle_forwarded_circle(message: types.Message):
 @dp.message(F.video)
 async def handle_forwarded_video(message: types.Message):
     """Handles forwarded short videos (e.g. cropped square clips)."""
-    if message.from_user and is_admin(message.from_user.id) and user_uniquifier_mode.get(message.from_user.id):
+    if _is_tg_admin(message.from_user) and user_uniquifier_mode.get(message.from_user.id):
         await _handle_uniquifier_media(message, message.video)
         return
     await _handle_forwarded_media(message, message.video, is_video_note=False)
@@ -3160,7 +3239,7 @@ async def handle_forwarded_video(message: types.Message):
 
 @dp.callback_query(F.data.startswith("repost_fwd_"))
 async def cb_repost_forwarded(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     dest: Optional[Path] = None
@@ -3233,7 +3312,7 @@ async def cb_repost_forwarded(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("sendfile_"))
 async def cb_send_rendered_file(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -3295,7 +3374,7 @@ async def cb_send_rendered_file(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("to_review_"))
 async def cb_move_to_review(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -3349,7 +3428,7 @@ def _is_music_message(message: types.Message) -> bool:
 @dp.message(_is_music_message)
 async def handle_uploaded_music(message: types.Message):
     """Allows admin on mobile to upload or forward audio tracks directly into background music library."""
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
 
     media_obj = message.audio or message.document
@@ -3428,7 +3507,7 @@ async def handle_uploaded_music(message: types.Message):
 
 @dp.callback_query(F.data.startswith("approve_"))
 async def cb_approve(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
 
     answered = False
@@ -3519,7 +3598,7 @@ async def cb_approve(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("pubnow_"))
 async def cb_publish_now(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -3566,7 +3645,7 @@ async def cb_publish_now(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("reject_"))
 async def cb_reject(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
 
     try:
@@ -3623,7 +3702,7 @@ async def cb_reject(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("rerender_"))
 async def cb_rerender(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
 
     try:
@@ -3670,7 +3749,7 @@ async def cb_rerender(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("edit_cap_"))
 async def cb_edit_caption(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
 
     try:
@@ -3696,7 +3775,7 @@ async def cb_edit_caption(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("cancel_cap_"))
 async def cb_cancel_caption(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     user_waiting_caption.pop(callback.from_user.id, None)
     try:
@@ -3709,7 +3788,7 @@ async def cb_cancel_caption(callback: types.CallbackQuery):
 @dp.message(Command("set_caption"))
 async def cmd_set_caption(message: types.Message):
     """Allows setting caption via command: /set_caption <id> <text>"""
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
     _clear_waiting_inputs(message.from_user.id)
 
@@ -3740,7 +3819,7 @@ async def cmd_set_caption(message: types.Message):
 
 @dp.callback_query(F.data == "add_channel_prompt")
 async def cb_add_channel_prompt(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     uid = callback.from_user.id
     _clear_waiting_inputs(uid)
@@ -3769,7 +3848,7 @@ async def cb_add_channel_prompt(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "cancel_add_channel")
 async def cb_cancel_add_channel(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     user_waiting_channel.pop(callback.from_user.id, None)
     try:
@@ -3781,7 +3860,7 @@ async def cb_cancel_add_channel(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "send_all_pending_videos")
 async def cb_send_all_pending_videos(callback: types.CallbackQuery):
-    if not callback.from_user or not is_admin(callback.from_user.id):
+    if not _is_tg_admin(callback.from_user):
         return
     answered = False
     try:
@@ -3826,7 +3905,7 @@ async def handle_user_text(message: types.Message):
     2. If user is in user_waiting_caption -> saves specific video caption
     3. If user replied to a review message -> saves specific video caption
     """
-    if not message.from_user or not is_admin(message.from_user.id):
+    if not _is_tg_admin(message.from_user):
         return
 
     user_id = message.from_user.id
@@ -4057,9 +4136,9 @@ async def handle_user_text(message: types.Message):
 
 async def send_autopilot_forward_notice(bot: Bot, video_record: dict):
     """Notifies admin when a manually forwarded video finishes rendering under Autopilot."""
-    admin_id = int(os.getenv("ADMIN_CHAT_ID", "0"))
+    admin_ids = get_admin_chat_ids()
     bot = _ensure_live_bot(bot)
-    if not admin_id or not video_record or not bot:
+    if not admin_ids or not video_record or not bot:
         return
     vid_id = video_record["id"]
     acc = video_record.get("account_name") or "acc1"
@@ -4078,27 +4157,29 @@ async def send_autopilot_forward_notice(bot: Bot, video_record: dict):
             InlineKeyboardButton(text="❌ Удалить", callback_data=f"reject_{vid_id}"),
         ],
     ])
-    try:
-        await bot.send_message(
-            chat_id=admin_id,
-            text=(
-                f"⚡ <b>Ролик #{vid_id} отрендерен и поставлен в очередь!</b>\n"
-                f"Профиль: {badge} <code>{html.escape(str(acc))}</code>\n"
-                f"⏰ <b>Выйдет:</b> <code>{html.escape(human_t)}</code>\n"
-                f"Подпись: <i>{html.escape(caption)}</i>"
-            ),
-            reply_markup=kb,
-            parse_mode="HTML",
-        )
-    except Exception as e:
-        logger.warning(f"Failed sending autopilot forward notice for #{vid_id}: {e}")
+    msg_text = (
+        f"⚡ <b>Ролик #{vid_id} отрендерен и поставлен в очередь!</b>\n"
+        f"Профиль: {badge} <code>{html.escape(str(acc))}</code>\n"
+        f"⏰ <b>Выйдет:</b> <code>{html.escape(human_t)}</code>\n"
+        f"Подпись: <i>{html.escape(caption)}</i>"
+    )
+    for chat_id in admin_ids:
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=msg_text,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.warning(f"Failed sending autopilot forward notice for #{vid_id} to {chat_id}: {e}")
 
 
 async def send_video_for_review(bot: Bot, video_record: dict):
     """Sends rendered video note to admin with action buttons and Instagram Reels metadata."""
-    admin_id = int(os.getenv("ADMIN_CHAT_ID", "0"))
+    admin_ids = get_admin_chat_ids()
     bot = _ensure_live_bot(bot)
-    if not admin_id or not bot:
+    if not admin_ids or not bot:
         return
 
     rendered_path = resolve_project_path(video_record.get("rendered_path"))
@@ -4163,32 +4244,32 @@ async def send_video_for_review(bot: Bot, video_record: dict):
             except Exception as e:
                 logger.warning(f"Failed to generate thumbnail for {rendered_path}: {e}")
 
-    video_file = FSInputFile(str(rendered_path))
-    thumb_file = FSInputFile(str(thumb_path)) if thumb_path.exists() else None
-
-    try:
-        await bot.send_video(
-            chat_id=admin_id,
-            video=video_file,
-            caption=caption_text,
-            reply_markup=kb,
-            parse_mode="HTML",
-            width=1080,
-            height=1920,
-            supports_streaming=True,
-            thumbnail=thumb_file,
-        )
-    except Exception as e:
-        logger.error(f"Failed sending review video #{vid_id} to Telegram ({e}). Falling back to text alert.")
+    for chat_id in admin_ids:
+        video_file = FSInputFile(str(rendered_path))
+        thumb_file = FSInputFile(str(thumb_path)) if thumb_path.exists() else None
         try:
-            await bot.send_message(
-                chat_id=admin_id,
-                text=f"{caption_text}\n\n⚠️ <i>Превью видео не загрузилось в Telegram ({html.escape(str(e)[:80])}), но ролик готов к модерации.</i>",
+            await bot.send_video(
+                chat_id=chat_id,
+                video=video_file,
+                caption=caption_text,
                 reply_markup=kb,
                 parse_mode="HTML",
+                width=1080,
+                height=1920,
+                supports_streaming=True,
+                thumbnail=thumb_file,
             )
-        except Exception as e2:
-            logger.error(f"Fallback text alert also failed for #{vid_id}: {e2}")
+        except Exception as e:
+            logger.error(f"Failed sending review video #{vid_id} to Telegram {chat_id} ({e}). Falling back to text alert.")
+            try:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"{caption_text}\n\n⚠️ <i>Превью видео не загрузилось в Telegram ({html.escape(str(e)[:80])}), но ролик готов к модерации.</i>",
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
+            except Exception as e2:
+                logger.error(f"Fallback text alert also failed for #{vid_id} to {chat_id}: {e2}")
 
 
 # --- Bot Polling Lifecycle ---

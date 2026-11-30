@@ -57,6 +57,11 @@ accounts:
 telegram:
   channels:
   - krugodon
+  allowed_users:
+  - Abdula141
+  - '1505144588'
+  resolved_admin_ids:
+    abdula141: 1505144588
   channel_collection_enabled: false
   max_queue_buffer: 5
   min_duration: 6

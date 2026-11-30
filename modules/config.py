@@ -1195,3 +1195,170 @@ def update_env_file(
             raise
     return incoming
 
+
+_RESOLVED_TG_ADMIN_IDS: Dict[str, int] = {}
+
+
+def _split_tg_tokens(raw_val: str) -> List[str]:
+    import re
+    if not raw_val:
+        return []
+    return [t.strip() for t in re.split(r"[\s,;]+", str(raw_val)) if t and t.strip()]
+
+
+def get_admin_chat_ids(cfg: Optional[Dict[str, Any]] = None) -> List[int]:
+    """
+    Returns deduplicated numeric Telegram admin IDs from env vars
+    (ADMIN_CHAT_ID, ADMIN_CHAT_IDS, ALLOWED_TG_USERS) and config.yaml
+    (telegram.allowed_users, telegram.resolved_admin_ids).
+    """
+    ids: List[int] = []
+    seen = set()
+
+    def _add_id(val: Any) -> None:
+        s = str(val or "").strip()
+        if s.lstrip("-").isdigit():
+            uid = int(s)
+            if uid != 0 and uid not in seen:
+                seen.add(uid)
+                ids.append(uid)
+
+    for env_key in ("ADMIN_CHAT_ID", "ADMIN_CHAT_IDS", "ALLOWED_TG_USERS"):
+        for tok in _split_tg_tokens(os.getenv(env_key, "")):
+            _add_id(tok)
+
+    if cfg is None:
+        try:
+            cfg = load_config()
+        except Exception:
+            cfg = {}
+    tg_cfg = (cfg.get("telegram") or {}) if isinstance(cfg, dict) and isinstance(cfg.get("telegram"), dict) else {}
+
+    allowed_raw = tg_cfg.get("allowed_users")
+    if isinstance(allowed_raw, (list, tuple, set)):
+        for item in allowed_raw:
+            _add_id(item)
+
+    resolved_map = tg_cfg.get("resolved_admin_ids")
+    if isinstance(resolved_map, dict):
+        allowed_names = {
+            str(item).strip().lstrip("@").lower()
+            for item in (allowed_raw or [])
+            if str(item or "").strip() and not str(item).strip().lstrip("-").isdigit()
+        }
+        for env_tok in _split_tg_tokens(os.getenv("ALLOWED_TG_USERS", "")):
+            if not env_tok.lstrip("-").isdigit():
+                allowed_names.add(env_tok.lstrip("@").lower())
+        for uname, uid_val in resolved_map.items():
+            norm_u = str(uname or "").strip().lstrip("@").lower()
+            if not allowed_names or norm_u in allowed_names:
+                _add_id(uid_val)
+
+    for norm_u, uid_val in list(_RESOLVED_TG_ADMIN_IDS.items()):
+        _add_id(uid_val)
+
+    return ids
+
+
+def get_allowed_tg_usernames(cfg: Optional[Dict[str, Any]] = None) -> set:
+    """Returns normalized lowercase Telegram usernames (without '@') allowed to use the bot."""
+    names = set()
+    for tok in _split_tg_tokens(os.getenv("ALLOWED_TG_USERS", "")):
+        if not tok.lstrip("-").isdigit():
+            clean = tok.lstrip("@").lower()
+            if clean:
+                names.add(clean)
+
+    if cfg is None:
+        try:
+            cfg = load_config()
+        except Exception:
+            cfg = {}
+    tg_cfg = (cfg.get("telegram") or {}) if isinstance(cfg, dict) and isinstance(cfg.get("telegram"), dict) else {}
+    allowed_raw = tg_cfg.get("allowed_users")
+    if isinstance(allowed_raw, (list, tuple, set)):
+        for item in allowed_raw:
+            s = str(item or "").strip()
+            if s and not s.lstrip("-").isdigit():
+                names.add(s.lstrip("@").lower())
+    return names
+
+
+def register_resolved_admin_username(username: str, user_id: int) -> None:
+    """Caches and persists numeric user_id for an allowed @username upon first interaction."""
+    norm_u = str(username or "").strip().lstrip("@").lower()
+    if not norm_u or not isinstance(user_id, int) or user_id <= 0:
+        return
+    if _RESOLVED_TG_ADMIN_IDS.get(norm_u) == user_id:
+        return
+    _RESOLVED_TG_ADMIN_IDS[norm_u] = user_id
+    try:
+        cfg_path = get_config_path()
+        cfg = load_config(cfg_path)
+        if not isinstance(cfg, dict):
+            cfg = {}
+        if not isinstance(cfg.get("telegram"), dict):
+            cfg["telegram"] = {}
+        res_map = cfg["telegram"].get("resolved_admin_ids")
+        if not isinstance(res_map, dict):
+            res_map = {}
+            cfg["telegram"]["resolved_admin_ids"] = res_map
+        if res_map.get(norm_u) != user_id:
+            res_map[norm_u] = user_id
+            save_config(cfg, cfg_path)
+            logging.getLogger("reels_factory").info(
+                f"🔑 Resolved Telegram user @{norm_u} -> user_id={user_id}"
+            )
+    except Exception:
+        pass
+
+
+def add_allowed_tg_user(target: str, config_path: Optional[Path] = None) -> str:
+    """Adds a Telegram user ID or @username to telegram.allowed_users and returns normalized entry."""
+    clean = str(target or "").strip()
+    if not clean:
+        raise ValueError("Empty Telegram user")
+    norm = clean if clean.lstrip("-").isdigit() else clean.lstrip("@")
+    path = config_path or get_config_path()
+    cfg = load_config(path)
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if not isinstance(cfg.get("telegram"), dict):
+        cfg["telegram"] = {}
+    users = cfg["telegram"].get("allowed_users")
+    if not isinstance(users, list):
+        users = []
+    existing_norm = {str(u).strip().lstrip("@").lower() for u in users}
+    if norm.lstrip("@").lower() not in existing_norm:
+        users.append(norm)
+    cfg["telegram"]["allowed_users"] = users
+    save_config(cfg, path)
+    return norm
+
+
+def remove_allowed_tg_user(target: str, config_path: Optional[Path] = None) -> bool:
+    """Removes a Telegram user ID or @username from telegram.allowed_users and cached resolved IDs."""
+    norm_low = str(target or "").strip().lstrip("@").lower()
+    if not norm_low:
+        return False
+    _RESOLVED_TG_ADMIN_IDS.pop(norm_low, None)
+    path = config_path or get_config_path()
+    cfg = load_config(path)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("telegram"), dict):
+        return False
+    users = cfg["telegram"].get("allowed_users")
+    removed = False
+    if isinstance(users, list):
+        new_users = [u for u in users if str(u).strip().lstrip("@").lower() != norm_low]
+        if len(new_users) != len(users):
+            cfg["telegram"]["allowed_users"] = new_users
+            removed = True
+    res_map = cfg["telegram"].get("resolved_admin_ids")
+    if isinstance(res_map, dict) and norm_low in res_map:
+        del res_map[norm_low]
+        removed = True
+    if removed:
+        save_config(cfg, path)
+    return removed
+
+
