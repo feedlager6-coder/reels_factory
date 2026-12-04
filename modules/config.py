@@ -168,7 +168,7 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
                     from modules.database import get_db_connection
                     with get_db_connection() as conn:
                         rows = conn.execute(
-                            "SELECT status, rendered_path FROM videos WHERE status IN ('PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')"
+                            "SELECT status, rendered_path FROM videos WHERE status IN ('RENDERED', 'PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')"
                         ).fetchall()
                         for r in rows:
                             try:
@@ -397,10 +397,17 @@ def get_volume_breakdown() -> Dict[str, Any]:
         if not path.exists():
             return 0.0
         total_bytes = 0
+        seen_inodes = set()
         try:
             for p in path.rglob("*"):
                 if p.is_file():
-                    total_bytes += p.stat().st_size
+                    st = p.stat()
+                    if st.st_ino:
+                        inode_key = (st.st_dev, st.st_ino)
+                        if inode_key in seen_inodes:
+                            continue
+                        seen_inodes.add(inode_key)
+                    total_bytes += st.st_size
         except Exception:
             pass
         return round(total_bytes / (1024 * 1024), 1)

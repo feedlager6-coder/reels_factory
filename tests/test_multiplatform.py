@@ -555,6 +555,140 @@ class TestMultiplatformAndDedup(unittest.TestCase):
         finally:
             self._cleanup_db(temp_db)
 
+    def test_collector_paused_exclusion_starved_clone_and_scoped_purge(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        import modules.collector as col
+        from modules.bot_control import cb_ask_clear_queue, cb_clone_account_videos, cb_do_clear_queue, cb_trigger_collect
+        from modules.database import (
+            add_video,
+            clone_ready_videos_to_account,
+            compute_file_sha256,
+            get_db_connection as real_conn,
+            get_paused_account_names,
+            get_queue_counts_by_account,
+            get_video_by_id,
+            init_db,
+            purge_queue_scope,
+            set_account_paused,
+            update_video,
+        )
+
+        temp_db = self._make_temp_db()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            try:
+                init_db(temp_db)
+                rendered_mp4 = tmp / "ig_ready_1.mp4"
+                rendered_mp4.write_bytes(b"rendered-reel-mp4-data-12345")
+                raw_hash = compute_file_sha256(rendered_mp4)
+
+                # Simulate acc1 having 6 queued videos (collected earlier under round_robin -> hash:all)
+                v_ids = []
+                for idx in range(6):
+                    vid = add_video(
+                        source_key=f"tg_ch_{idx}",
+                        raw_path="",
+                        account_name="acc1",
+                        caption=f"Clip {idx}",
+                        status="APPROVED",
+                        content_hash=f"{raw_hash}_{idx}",
+                        platform="all",
+                        db_path=temp_db,
+                    )
+                    if idx == 0:
+                        update_video(vid, rendered_path=str(rendered_mp4), scheduled_at="2026-12-06T10:00:00+00:00", db_path=temp_db)
+                    v_ids.append(vid)
+
+                cfg = {
+                    "distribution_mode": "crosspost_platforms",
+                    "telegram": {"channels": ["ch_a"], "max_queue_buffer": 5},
+                    "accounts": {
+                        "acc1": {"platform": "instagram", "posts_per_day": 3},
+                        "yt1": {"platform": "youtube", "yt_privacy": "public", "posts_per_day": 3},
+                    },
+                }
+
+                # 1) Clone ready video from acc1 (which had platform='all' hash) -> yt1 must SUCCEED once & dedup twice
+                with patch("modules.database.PROJECT_ROOT", tmp), patch("modules.config.PROJECT_ROOT", tmp):
+                    res1 = clone_ready_videos_to_account("acc1", "yt1", cfg=cfg, limit=5, db_path=temp_db)
+                    self.assertEqual(res1["cloned"], 1)
+                    yt_id = res1["items"][0]["id"]
+                    yt_row = get_video_by_id(yt_id, db_path=temp_db)
+                    self.assertEqual(yt_row["account_name"], "yt1")
+                    self.assertEqual(yt_row["status"], "APPROVED")
+                    yt_file = Path(yt_row["rendered_path"])
+                    self.assertTrue(yt_file.exists())
+
+                    # Second clone attempt skips cleanly
+                    res2 = clone_ready_videos_to_account("acc1", "yt1", cfg=cfg, limit=5, db_path=temp_db)
+                    self.assertEqual(res2["cloned"], 0)
+                    self.assertEqual(res2["skipped"], 6)
+
+                    # 2) Purge ONLY acc1 queue: acc1 cleared + ig_ready_1.mp4 removed, while yt1 video + file stay intact!
+                    purge_res = purge_queue_scope(account_name="acc1", cfg=cfg, db_path=temp_db)
+                    self.assertEqual(purge_res["cleared"], 6)
+                    self.assertFalse(rendered_mp4.exists())
+                    self.assertTrue(yt_file.exists())
+                    self.assertEqual(get_video_by_id(yt_id, db_path=temp_db)["status"], "APPROVED")
+
+                # 3) Collector excludes paused account videos from blocking active accounts
+                set_account_paused("acc1", True, reason="off", db_path=temp_db)
+                for j in range(6):
+                    add_video(source_key=f"tg_paused_{j}", raw_path="", account_name="acc1", status="APPROVED", db_path=temp_db)
+
+                col_calls = []
+                with patch.object(col, "init_db"), patch.object(col, "load_config", return_value=cfg), patch(
+                    "modules.config.get_volume_breakdown", return_value={"total_mb": 500, "used_mb": 100, "free_mb": 400, "used_pct": 20}
+                ), patch.object(col, "count_active_queue", side_effect=lambda: col.count_active_queue.__wrapped__() if hasattr(col.count_active_queue, "__wrapped__") else 7), patch.object(
+                    col, "get_queue_counts_by_account", side_effect=lambda: get_queue_counts_by_account(db_path=temp_db)
+                ), patch.object(
+                    col, "get_paused_account_names", side_effect=lambda: get_paused_account_names(db_path=temp_db)
+                ), patch.object(
+                    col, "is_account_configured", side_effect=lambda acc, _c=None: acc == "yt1"
+                ), patch.object(
+                    col, "collect_from_channel", side_effect=lambda ch, _cfg, max_needed: col_calls.append((ch, max_needed)) or 1
+                ):
+                    got = col.collect_from_all_channels()
+                self.assertGreaterEqual(got, 1)
+                self.assertTrue(len(col_calls) >= 1)
+
+                # 4) Bot trigger_collect shows helpful buttons when buffer is full
+                cb_tc = SimpleNamespace(
+                    from_user=SimpleNamespace(id=1),
+                    data="trigger_collect",
+                    answer=AsyncMock(),
+                    message=SimpleNamespace(answer=AsyncMock()),
+                )
+                with patch("modules.bot_control._is_tg_admin", return_value=True), patch(
+                    "modules.collector.collect_from_all_channels",
+                    return_value=(0, "🛡️ <b>Буфер очереди полон (6 из 6)!</b>"),
+                ), patch("modules.bot_control.load_config", return_value=cfg), patch(
+                    "modules.bot_control.sync_and_get_accounts",
+                    return_value=[{"name": "yt1", "platform": "youtube", "is_paused": False, "posts_per_day": 3}],
+                ), patch("modules.bot_control._get_account_pipeline_stats", return_value={}), patch(
+                    "modules.bot_control._find_clone_source_for_account", return_value=None
+                ), patch("modules.collector.is_account_configured", return_value=True):
+                    asyncio.run(cb_trigger_collect(cb_tc))
+                tc_cbs = [b.callback_data for row in cb_tc.message.answer.call_args[1]["reply_markup"].inline_keyboard for b in row]
+                self.assertIn("ask_clr_all", tc_cbs)
+                self.assertIn("view_approved_queue", tc_cbs)
+
+                # 5) Confirmation screen & clear handler work without touching wrong scope
+                cb_ask = SimpleNamespace(
+                    from_user=SimpleNamespace(id=1),
+                    data="ask_clr_plat_youtube",
+                    answer=AsyncMock(),
+                    message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock()),
+                )
+                with patch("modules.bot_control._is_tg_admin", return_value=True):
+                    asyncio.run(cb_ask_clear_queue(cb_ask))
+                ask_cbs = [b.callback_data for row in cb_ask.message.edit_text.call_args[1]["reply_markup"].inline_keyboard for b in row]
+                self.assertIn("do_clr_plat_youtube", ask_cbs)
+                self.assertIn("queue_plat_youtube", ask_cbs)
+            finally:
+                self._cleanup_db(temp_db)
+
     def test_audit_regressions_pause_menu_immediate_publish_and_data_stats(self):
         import asyncio
         import shutil
@@ -1361,6 +1495,170 @@ class TestMultiplatformAndDedup(unittest.TestCase):
             m_upd2.assert_not_called()
         finally:
             self._cleanup_db(temp_db)
+
+    def test_audit_fixes_collector_clone_hardlink_and_bot_callbacks(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from aiogram.exceptions import TelegramBadRequest
+        import modules.collector as col
+        from modules.bot_control import cb_clone_account_videos, show_approved_queue_list
+        from modules.config import get_volume_breakdown
+        from modules.database import (
+            add_video,
+            clone_ready_videos_to_account,
+            compute_file_sha256,
+            get_db_connection as real_conn,
+            get_video_by_id,
+            init_db,
+            purge_queue_scope,
+            set_account_paused,
+            update_video,
+        )
+
+        temp_db = self._make_temp_db()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            try:
+                init_db(temp_db)
+                cfg = {
+                    "distribution_mode": "round_robin",
+                    "telegram": {"channels": ["ch_test"], "max_queue_buffer": 2},
+                    "accounts": {
+                        "ig__main": {"platform": "instagram", "posts_per_day": 3},
+                        "yt__alt": {"platform": "youtube", "yt_privacy": "public", "posts_per_day": 3},
+                    },
+                }
+
+                # 1) All accounts paused -> collector stops cleanly and collects 0
+                set_account_paused("ig__main", True, reason="off", db_path=temp_db)
+                set_account_paused("yt__alt", True, reason="off", db_path=temp_db)
+                with patch.object(col, "init_db"), patch.object(col, "load_config", return_value=cfg), patch(
+                    "modules.config.get_volume_breakdown",
+                    return_value={"total_mb": 500, "used_mb": 50, "free_mb": 450, "used_pct": 10},
+                ), patch.object(
+                    col, "get_active_queue_snapshot", return_value=(0, {}, {"ig__main", "yt__alt"})
+                ), patch.object(col, "collect_from_channel") as m_col_ch:
+                    cnt_paused, msg_paused = col.collect_from_all_channels(return_details=True)
+                self.assertEqual(cnt_paused, 0)
+                self.assertIn("на паузе", msg_paused)
+                m_col_ch.assert_not_called()
+
+                # 2) Starved yt__alt while ig__main is over max_queue_buffer -> targets ONLY yt__alt
+                set_account_paused("ig__main", False, db_path=temp_db)
+                set_account_paused("yt__alt", False, db_path=temp_db)
+                seen_overrides = []
+                with patch.object(col, "init_db"), patch.object(col, "load_config", return_value=cfg), patch(
+                    "modules.config.get_volume_breakdown",
+                    return_value={"total_mb": 500, "used_mb": 50, "free_mb": 450, "used_pct": 10},
+                ), patch.object(
+                    col, "get_active_queue_snapshot", return_value=(6, {"ig__main": 6}, set())
+                ), patch.object(
+                    col, "is_account_configured", return_value=True
+                ), patch.object(
+                    col,
+                    "collect_from_channel",
+                    side_effect=lambda ch, _c, max_needed=1, target_accounts_override=None: seen_overrides.append(target_accounts_override) or 1,
+                ):
+                    cnt_starved, _ = col.collect_from_all_channels(return_details=True)
+                self.assertGreaterEqual(cnt_starved, 1)
+                self.assertEqual(seen_overrides[0], ["yt__alt"])
+
+                # _queue_downloaded_raw with target_accounts_override writes ONLY to yt__alt under round_robin
+                sample_raw = tmp / "sample_raw.mp4"
+                sample_raw.write_bytes(b"unique-starved-raw-bytes-001")
+                with patch("modules.database.get_db_connection") as _:
+                    pass
+                with patch.object(col, "add_video", side_effect=lambda **kw: add_video(**kw, db_path=temp_db)) as _m_av, patch.object(
+                    col, "compute_file_sha256", side_effect=compute_file_sha256
+                ), patch.object(
+                    col, "mark_source_seen", side_effect=lambda sk: None
+                ), patch.object(
+                    col, "exists_content_hash", return_value=False
+                ):
+                    queued_rows = col._queue_downloaded_raw(
+                        dest=sample_raw,
+                        base_source_key="tg_ch__with_underscores_101",
+                        duration=12.0,
+                        cfg=cfg,
+                        tag="Test",
+                        label="ch #101",
+                        target_accounts_override=["yt__alt"],
+                    )
+                self.assertEqual(queued_rows, 1)
+                self.assertEqual(sample_raw.exists(), True)
+
+                # 3) Clone with '__' inside account names via '|' callback + re-clone after scoped purge
+                src_mp4 = tmp / "data" / "output" / "ig__main" / "src_clip.mp4"
+                src_mp4.parent.mkdir(parents=True, exist_ok=True)
+                src_mp4.write_bytes(b"A" * (128 * 1024))
+                v_src = add_video(
+                    source_key="tg_ch__cool_55__ig__main",
+                    raw_path="",
+                    account_name="ig__main",
+                    caption="Test clip",
+                    status="APPROVED",
+                    content_hash=compute_file_sha256(src_mp4),
+                    platform="instagram",
+                    db_path=temp_db,
+                )
+                update_video(v_src, rendered_path=str(src_mp4), scheduled_at="2026-12-06T12:00:00+00:00", db_path=temp_db)
+
+                with patch("modules.database.PROJECT_ROOT", tmp), patch("modules.config.PROJECT_ROOT", tmp):
+                    cb_cl = SimpleNamespace(
+                        from_user=SimpleNamespace(id=1),
+                        data="clone_acc_ig__main|yt__alt",
+                        answer=AsyncMock(),
+                        message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock()),
+                    )
+                    with patch("modules.bot_control._is_tg_admin", return_value=True), patch(
+                        "modules.bot_control.load_config", return_value=cfg
+                    ), patch(
+                        "modules.bot_control.clone_ready_videos_to_account",
+                        side_effect=lambda s, t, cfg=None, limit=10: clone_ready_videos_to_account(s, t, cfg=cfg, limit=limit, db_path=temp_db),
+                    ), patch(
+                        "modules.bot_control.show_approved_queue_list",
+                        new=AsyncMock(),
+                    ) as mock_show_q:
+                        asyncio.run(cb_clone_account_videos(cb_cl))
+                    cb_cl.answer.assert_awaited_once()
+                    mock_show_q.assert_awaited_once_with(cb_cl, account_filter="yt__alt", edit_in_place=True, answer_callback=False)
+
+                    # Hardlink size deduplication check in get_volume_breakdown
+                    vb = get_volume_breakdown()
+                    clones_found = list(src_mp4.parent.glob("*__to_yt__alt_*.mp4"))
+                    self.assertEqual(len(clones_found), 1)
+                    # Total data size must be ~128 KB (0.125 MB), never double-counted when hardlinked
+                    self.assertLess(vb["rendered_mb"], 0.22)
+
+                    # Purge ONLY yt__alt, then re-clone from ig__main succeeds!
+                    purge_res = purge_queue_scope(account_name="yt__alt", cfg=cfg, db_path=temp_db)
+                    self.assertGreaterEqual(purge_res["cleared"], 1)
+                    self.assertTrue(src_mp4.exists())
+                    reclone = clone_ready_videos_to_account("ig__main", "yt__alt", cfg=cfg, limit=5, db_path=temp_db)
+                    self.assertEqual(reclone["cloned"], 1)
+
+                # 4) show_approved_queue_list edit_in_place swallows "message is not modified" without duplicate answer()
+                from aiogram import types as _aiogram_types
+                cb_same = MagicMock(spec=_aiogram_types.CallbackQuery)
+                cb_same.from_user = SimpleNamespace(id=1)
+                cb_same.answer = AsyncMock()
+                cb_same.message = SimpleNamespace(
+                    edit_text=AsyncMock(side_effect=TelegramBadRequest(method=MagicMock(), message="Bad Request: message is not modified")),
+                    answer=AsyncMock(),
+                )
+                with patch("modules.bot_control.load_config", return_value=cfg), patch(
+                    "modules.bot_control.get_db_connection",
+                    side_effect=lambda *_a, **_kw: real_conn(temp_db),
+                ), patch(
+                    "modules.database.get_db_connection",
+                    side_effect=lambda *_a, **_kw: real_conn(temp_db),
+                ):
+                    asyncio.run(show_approved_queue_list(cb_same, platform_filter="youtube", edit_in_place=True, answer_callback=False))
+                cb_same.message.edit_text.assert_awaited_once()
+                cb_same.message.answer.assert_not_called()
+                cb_same.answer.assert_not_called()
+            finally:
+                self._cleanup_db(temp_db)
 
 
 if __name__ == "__main__":

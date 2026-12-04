@@ -615,10 +615,14 @@ async def api_save_config(config_data: Dict[str, Any]):
 
 @app.delete("/api/accounts/{account_name}")
 def api_delete_account(account_name: str):
-    """Deletes an account from config.yaml, data/config.yaml, and SQLite accounts_state."""
-    from modules.database import delete_account
+    """Deletes an account from config.yaml, data/config.yaml, and SQLite accounts_state, purging its pending files."""
+    from modules.database import delete_account, purge_queue_scope
     cfg_path = get_config_path()
     cfg = load_config(cfg_path)
+    try:
+        purge_queue_scope(account_name=account_name, cfg=cfg)
+    except Exception as purge_err:
+        logger.warning(f"Failed purging queue on delete_account({account_name}): {purge_err}")
     accs = cfg.get("accounts") if isinstance(cfg, dict) and isinstance(cfg.get("accounts"), dict) else {}
     if account_name in accs:
         del accs[account_name]

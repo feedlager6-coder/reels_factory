@@ -325,16 +325,61 @@ def claim_video_for_publishing(video_id: int, db_path: Optional[Path] = None) ->
             return cur.rowcount == 1
 
 
+ACTIVE_QUEUE_STATUSES = ("NEW", "PROCESSING", "RENDERED", "QA_PASSED", "NEEDS_REVIEW", "APPROVED", "PUBLISHING")
+
+
 def count_active_queue(db_path: Optional[Path] = None) -> int:
     """Returns count of active videos in queue ('NEW', 'PROCESSING', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')."""
+    placeholders = ",".join(["?"] * len(ACTIVE_QUEUE_STATUSES))
     with get_db_connection(db_path) as conn:
         row = conn.execute(
-            """
-            SELECT COUNT(*) as cnt FROM videos
-            WHERE status IN ('NEW', 'PROCESSING', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')
-            """
+            f"SELECT COUNT(*) as cnt FROM videos WHERE status IN ({placeholders})",
+            ACTIVE_QUEUE_STATUSES,
         ).fetchone()
         return int(row["cnt"]) if row else 0
+
+
+def get_queue_counts_by_account(db_path: Optional[Path] = None) -> Dict[str, int]:
+    """Returns active queue counts keyed by account_name."""
+    placeholders = ",".join(["?"] * len(ACTIVE_QUEUE_STATUSES))
+    try:
+        with get_db_connection(db_path) as conn:
+            rows = conn.execute(
+                f"SELECT COALESCE(NULLIF(account_name, ''), 'acc1') AS acc, COUNT(*) AS cnt "
+                f"FROM videos WHERE status IN ({placeholders}) GROUP BY acc",
+                ACTIVE_QUEUE_STATUSES,
+            ).fetchall()
+            return {str(r["acc"]): int(r["cnt"] or 0) for r in rows}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def get_paused_account_names(db_path: Optional[Path] = None) -> set:
+    """Returns set of account names currently paused in accounts_state."""
+    try:
+        with get_db_connection(db_path) as conn:
+            rows = conn.execute("SELECT account_name FROM accounts_state WHERE is_paused = 1").fetchall()
+            return {str(r["account_name"]) for r in rows if r["account_name"]}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def get_active_queue_snapshot(db_path: Optional[Path] = None) -> Tuple[int, Dict[str, int], set]:
+    """Atomically reads (total_active, by_account, paused_accounts) inside a single SQLite connection."""
+    placeholders = ",".join(["?"] * len(ACTIVE_QUEUE_STATUSES))
+    try:
+        with get_db_connection(db_path) as conn:
+            rows = conn.execute(
+                f"SELECT COALESCE(NULLIF(account_name, ''), 'acc1') AS acc, COUNT(*) AS cnt "
+                f"FROM videos WHERE status IN ({placeholders}) GROUP BY acc",
+                ACTIVE_QUEUE_STATUSES,
+            ).fetchall()
+            by_acc = {str(r["acc"]): int(r["cnt"] or 0) for r in rows}
+            p_rows = conn.execute("SELECT account_name FROM accounts_state WHERE is_paused = 1").fetchall()
+            paused = {str(r["account_name"]) for r in p_rows if r["account_name"]}
+            return sum(by_acc.values()), by_acc, paused
+    except sqlite3.OperationalError:
+        return 0, {}, set()
 
 
 def get_channel_cursor(channel: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
@@ -828,5 +873,296 @@ def clear_history(
                     pass
 
     return results
+
+
+def purge_queue_scope(
+    account_name: Optional[str] = None,
+    platform: Optional[str] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    statuses: Tuple[str, ...] = ("NEW", "PROCESSING", "RENDERED", "QA_PASSED", "NEEDS_REVIEW", "APPROVED"),
+    db_path: Optional[Path] = None,
+) -> Dict[str, int]:
+    """
+    Clears queued/pending videos (never interrupting an active PUBLISHING upload)
+    for a specific account, platform, or all accounts, deleting unreferenced files on disk
+    and preserving seen_sources so rejected items are not re-downloaded.
+    """
+    from modules.config import get_account_platform, load_config
+
+    if cfg is None and platform:
+        cfg = load_config()
+
+    norm_plat = str(platform or "").strip().lower() if platform else ""
+    now = datetime.now(timezone.utc).isoformat()
+    placeholders = ",".join(["?"] * len(statuses))
+    candidate_files: List[Path] = []
+    still_referenced: set = set()
+    cleared_ids: List[int] = []
+    cleared_clone_src_keys: List[str] = []
+    cleared_ids_and_clone_keys: List[Tuple[int, str]] = []
+    cleared_clone_id_suffixes: List[Tuple[int, str]] = []
+    cleared_plat_hashes: List[Tuple[str, str]] = []
+
+    def _norm_path_key(p: Optional[Path]) -> str:
+        if p is None:
+            return ""
+        try:
+            return str(p.resolve())
+        except Exception:
+            return str(p)
+
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            rows = conn.execute(
+                f"SELECT id, account_name, source_key, content_hash, raw_path, rendered_path FROM videos WHERE status IN ({placeholders})",
+                statuses,
+            ).fetchall()
+            for r in rows:
+                acc = str(r["account_name"] or "acc1")
+                if account_name and acc != account_name:
+                    continue
+                row_plat = get_account_platform(acc, cfg)
+                if norm_plat and row_plat != norm_plat:
+                    continue
+                vid_id = int(r["id"])
+                cleared_ids.append(vid_id)
+                sk = str(r["source_key"] or "")
+                if f"__to_{acc}" in sk:
+                    cleared_clone_src_keys.append(sk)
+                    cleared_ids_and_clone_keys.append((vid_id, sk))
+                cleared_clone_id_suffixes.append((vid_id, acc))
+                if (account_name or norm_plat) and r["content_hash"]:
+                    cleared_plat_hashes.append((row_plat, str(r["content_hash"])))
+                for p_col in (r["rendered_path"], r["raw_path"]):
+                    if p_col:
+                        rp = resolve_project_path(p_col)
+                        if rp:
+                            candidate_files.append(rp)
+
+            if cleared_ids:
+                id_ph = ",".join(["?"] * len(cleared_ids))
+                conn.execute(
+                    f"""
+                    UPDATE videos
+                    SET status = 'REJECTED', scheduled_at = NULL, rendered_path = NULL, raw_path = NULL, updated_at = ?
+                    WHERE id IN ({id_ph})
+                    """,
+                    [now, *cleared_ids],
+                )
+                # Rename source_key on purged clone rows so user can re-clone cleanly later if needed
+                for vid_id_cl, c_sk in cleared_ids_and_clone_keys:
+                    conn.execute(
+                        "UPDATE videos SET source_key = ? WHERE id = ?",
+                        (f"{c_sk}__purged_{vid_id_cl}", vid_id_cl),
+                    )
+                # Allow re-cloning explicitly purged clone rows if target queue was cleared
+                for c_sk in cleared_clone_src_keys:
+                    conn.execute("DELETE FROM seen_sources WHERE source_key = ?", (c_sk,))
+                for _, acc_k in cleared_clone_id_suffixes:
+                    conn.execute("DELETE FROM seen_sources WHERE source_key LIKE ?", (f"clone:%:{acc_k}",))
+                for p_plat, p_hash in cleared_plat_hashes:
+                    # Only clear platform hash if no POSTED or active row on THAT platform still uses it
+                    other_rows = conn.execute(
+                        "SELECT account_name FROM videos WHERE content_hash = ? AND status IN ('NEW','PROCESSING','RENDERED','QA_PASSED','NEEDS_REVIEW','APPROVED','PUBLISHING','POSTED')",
+                        (p_hash,),
+                    ).fetchall()
+                    same_plat_active = any(
+                        get_account_platform(str(rr["account_name"] or "acc1"), cfg) == p_plat
+                        for rr in other_rows
+                    )
+                    if not same_plat_active:
+                        conn.execute("DELETE FROM seen_sources WHERE source_key = ?", (f"hash:{p_plat}:{p_hash}",))
+                conn.commit()
+
+            ref_rows = conn.execute(
+                "SELECT raw_path, rendered_path FROM videos WHERE status NOT IN ('REJECTED', 'FAILED', 'POSTED')"
+            ).fetchall()
+            for rr in ref_rows:
+                for p_col in (rr["rendered_path"], rr["raw_path"]):
+                    if p_col:
+                        rp = resolve_project_path(p_col)
+                        if rp:
+                            still_referenced.add(_norm_path_key(rp))
+
+    files_removed = 0
+    for fp in candidate_files:
+        if _norm_path_key(fp) in still_referenced:
+            continue
+        try:
+            if fp.exists():
+                fp.unlink(missing_ok=True)
+                files_removed += 1
+            thumb = fp.with_suffix(".thumb.jpg")
+            if thumb.exists():
+                thumb.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    return {"cleared": len(cleared_ids), "files_removed": files_removed}
+
+
+def clone_ready_videos_to_account(
+    source_account: str,
+    target_account: str,
+    cfg: Optional[Dict[str, Any]] = None,
+    limit: int = 10,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Clones already-rendered vertical videos from source_account (APPROVED / NEEDS_REVIEW)
+    into target_account using hardlinks (0 extra Volume MB where supported) or copy fallback,
+    enforcing atomic target-platform deduplication and scheduling safely.
+    """
+    import os
+    import re
+    import shutil
+    import uuid
+    from modules.config import get_account_platform, load_config
+    from modules.publisher import schedule_video_time
+
+    if cfg is None:
+        cfg = load_config()
+    if source_account == target_account:
+        return {"cloned": 0, "skipped": 0, "items": []}
+
+    accounts = (cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}
+    target_cfg = accounts.get(target_account)
+    if not isinstance(target_cfg, dict):
+        return {"cloned": 0, "skipped": 0, "items": []}
+
+    target_plat = get_account_platform(target_account, cfg)
+    tg_cfg = (cfg.get("telegram") or {}) if isinstance(cfg, dict) else {}
+    autopilot = bool(cfg.get("autopilot", False) or tg_cfg.get("autopilot", False))
+    safe_tgt = re.sub(r"[^a-zA-Z0-9_-]+", "_", target_account).strip("_") or "acc"
+    known_accs_pattern = "|".join(re.escape(str(k)) for k in accounts.keys()) if accounts else ""
+
+    with get_db_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM videos
+            WHERE account_name = ? AND status IN ('APPROVED', 'NEEDS_REVIEW')
+            ORDER BY COALESCE(scheduled_at, created_at) ASC, id ASC
+            """,
+            (source_account,),
+        ).fetchall()
+
+    cloned_items: List[Dict[str, Any]] = []
+    skipped = 0
+
+    for r in rows:
+        if len(cloned_items) >= max(1, int(limit)):
+            break
+        orig = dict(r)
+        src_mp4 = resolve_project_path(orig.get("rendered_path"))
+        if not src_mp4 or not src_mp4.exists():
+            skipped += 1
+            continue
+
+        orig_id = int(orig["id"])
+        raw_sk = str(orig.get("source_key") or f"vid_{orig_id}")
+        base_src = re.sub(r"__to_[A-Za-z0-9_-]+$", "", raw_sk)
+        if known_accs_pattern:
+            base_src = re.sub(rf"__(?:{known_accs_pattern})$", "", base_src)
+        clone_src_key = f"{base_src}__to_{target_account}"
+        clone_id_key = f"clone:{orig_id}:{target_account}"
+        c_hash = orig.get("content_hash")
+
+        dst_mp4 = src_mp4.parent / f"{src_mp4.stem}__to_{safe_tgt}_{uuid.uuid4().hex[:6]}{src_mp4.suffix}"
+        try:
+            try:
+                os.link(src_mp4, dst_mp4)
+            except OSError:
+                shutil.copy2(src_mp4, dst_mp4)
+        except Exception:
+            dst_mp4.unlink(missing_ok=True)
+            skipped += 1
+            continue
+
+        caption = str(orig.get("caption") or "").strip() or str(target_cfg.get("default_caption") or "").strip()
+        target_status = "APPROVED" if (orig.get("status") == "APPROVED" or autopilot) else "NEEDS_REVIEW"
+        sched_at = schedule_video_time(target_account, cfg, db_path=db_path) if target_status == "APPROVED" else None
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        new_id: Optional[int] = None
+        dup_found = False
+        with DB_WRITE_LOCK:
+            with get_db_connection(db_path) as conn:
+                if conn.execute(
+                    "SELECT 1 FROM seen_sources WHERE source_key IN (?, ?) LIMIT 1",
+                    (clone_src_key, clone_id_key),
+                ).fetchone():
+                    dup_found = True
+                elif conn.execute(
+                    "SELECT 1 FROM videos WHERE source_key = ? AND status != 'REJECTED' LIMIT 1",
+                    (clone_src_key,),
+                ).fetchone():
+                    dup_found = True
+                elif c_hash:
+                    if conn.execute(
+                        "SELECT 1 FROM seen_sources WHERE source_key = ? LIMIT 1",
+                        (f"hash:{target_plat}:{c_hash}",),
+                    ).fetchone() or conn.execute(
+                        "SELECT 1 FROM videos WHERE account_name = ? AND content_hash = ? AND status != 'REJECTED' LIMIT 1",
+                        (target_account, c_hash),
+                    ).fetchone():
+                        dup_found = True
+
+                if not dup_found:
+                    try:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                            (clone_src_key, now_iso),
+                        )
+                        conn.execute(
+                            "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                            (clone_id_key, now_iso),
+                        )
+                        if c_hash:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                                (f"hash:{target_plat}:{c_hash}", now_iso),
+                            )
+                        cur = conn.execute(
+                            """
+                            INSERT INTO videos (
+                                source_key, account_name, raw_path, rendered_path, caption, status,
+                                scheduled_at, duration, qa_score, cover_path, content_hash, created_at, updated_at
+                            )
+                            VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                clone_src_key,
+                                target_account,
+                                str(dst_mp4),
+                                caption,
+                                target_status,
+                                sched_at,
+                                orig.get("duration"),
+                                orig.get("qa_score"),
+                                orig.get("cover_path"),
+                                c_hash,
+                                now_iso,
+                                now_iso,
+                            ),
+                        )
+                        conn.commit()
+                        new_id = cur.lastrowid
+                    except sqlite3.IntegrityError:
+                        new_id = None
+
+        if dup_found or not new_id:
+            dst_mp4.unlink(missing_ok=True)
+            skipped += 1
+            continue
+
+        cloned_items.append({
+            "id": new_id,
+            "source_id": orig_id,
+            "account_name": target_account,
+            "status": target_status,
+            "scheduled_at": sched_at,
+        })
+
+    return {"cloned": len(cloned_items), "skipped": skipped, "items": cloned_items}
 
 

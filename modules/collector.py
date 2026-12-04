@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import hashlib
+import html
 import logging
 import os
 import re
@@ -32,12 +33,17 @@ from modules.database import (
     exists_content_hash,
     exists_source_key,
     get_account_state,
+    get_active_queue_snapshot,
     get_channel_cursor,
+    get_paused_account_names,
+    get_queue_counts_by_account,
     init_db,
     mark_source_seen,
     update_channel_cursor,
 )
 from modules.renderer import crop_white_borders_if_needed
+
+_ORIG_COUNT_ACTIVE_QUEUE = count_active_queue
 
 logger = get_logger("collector")
 
@@ -335,6 +341,7 @@ def _queue_downloaded_raw(
     label: str,
     caption: Optional[str] = None,
     extra_hashes: Optional[List[str]] = None,
+    target_accounts_override: Optional[List[str]] = None,
 ) -> int:
     """
     Shared deduplicated ingestion pipeline for public scraper, Telethon, and local folder scanner.
@@ -348,12 +355,18 @@ def _queue_downloaded_raw(
     content_hash = compute_file_sha256(dest)
     hashes_to_check = [content_hash] + [h for h in (extra_hashes or []) if h and h != content_hash]
     mode = get_distribution_mode(cfg)
-    targets = pick_accounts_for_distribution(cfg)
+    if target_accounts_override is not None:
+        targets = [a for a in target_accounts_override if a]
+    else:
+        targets = pick_accounts_for_distribution(cfg)
+    if not targets:
+        dest.unlink(missing_ok=True)
+        return 0
     mark_source_seen(base_source_key)
 
-    if mode != "crosspost_platforms" or len(targets) <= 1:
+    if (mode != "crosspost_platforms" and not target_accounts_override) or len(targets) <= 1:
         acc = targets[0]
-        plat = get_account_platform(acc, cfg) if mode == "crosspost_platforms" else "all"
+        plat = get_account_platform(acc, cfg) if (mode == "crosspost_platforms" or target_accounts_override is not None) else "all"
         if any(exists_content_hash(h, platform=plat) for h in hashes_to_check):
             logger.info(f"♻️ [{tag}] Пропущен дубликат по SHA-256 ({content_hash[:10]}): {label}")
             dest.unlink(missing_ok=True)
@@ -426,7 +439,13 @@ def _queue_downloaded_raw(
     return created
 
 
-def _try_download_and_queue(item: Dict[str, Any], channel: str, cfg: Dict[str, Any], tag: str = "Collector") -> int:
+def _try_download_and_queue(
+    item: Dict[str, Any],
+    channel: str,
+    cfg: Dict[str, Any],
+    tag: str = "Collector",
+    target_accounts_override: Optional[List[str]] = None,
+) -> int:
     """Downloads a round video item and queues it via deduplicated ingestion pipeline."""
     dest = RAW_DIR / f"{item['source_key']}.mp4"
     dur = item.get("duration")
@@ -439,6 +458,7 @@ def _try_download_and_queue(item: Dict[str, Any], channel: str, cfg: Dict[str, A
             cfg=cfg,
             tag=tag,
             label=f"@{channel} #{item['msg_id']}",
+            target_accounts_override=target_accounts_override,
         )
     except Exception as e:
         logger.warning(f"Не удалось скачать кружок {item['source_key']}: {e}")
@@ -536,7 +556,12 @@ def probe_channel_access(channel: str) -> Dict[str, Any]:
     }
 
 
-def _collect_via_telethon(ch: str, cfg: Dict[str, Any], max_needed: int) -> int:
+def _collect_via_telethon(
+    ch: str,
+    cfg: Dict[str, Any],
+    max_needed: int,
+    target_accounts_override: Optional[List[str]] = None,
+) -> int:
     """Fallback collector for private channels using Telethon StringSession."""
     if not is_telethon_configured() or max_needed <= 0:
         return 0
@@ -603,6 +628,7 @@ def _collect_via_telethon(ch: str, cfg: Dict[str, Any], max_needed: int) -> int:
                             cfg=cfg,
                             tag="Telethon",
                             label=f"{ch} #{msg_id}",
+                            target_accounts_override=target_accounts_override,
                         )
                         if queued > 0:
                             downloaded_count += queued
@@ -643,7 +669,12 @@ def _collect_via_telethon(ch: str, cfg: Dict[str, Any], max_needed: int) -> int:
     return int(_run_coro_sync(_run) or 0)
 
 
-def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> int:
+def collect_from_channel(
+    channel: str,
+    cfg: Dict[str, Any],
+    max_needed: int,
+    target_accounts_override: Optional[List[str]] = None,
+) -> int:
     """
     Collects up to max_needed round videos from a specific public (t.me/s) or private (Telethon) channel:
     1. Checks latest page https://t.me/s/{channel}.
@@ -676,7 +707,12 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
 
     if res.get("empty"):
         if is_telethon_configured():
-            return _collect_via_telethon(ch, cfg, max_needed=max_needed)
+            return _collect_via_telethon(
+                ch,
+                cfg,
+                max_needed=max_needed,
+                target_accounts_override=target_accounts_override,
+            )
         if cursor.get("newest_id", 0) == 0:
             logger.warning(f"⚠️ Канал @{ch} закрытый (нет web-превью) — добавьте TG_SESSION_STRING или пересылайте кружки вручную.")
         update_channel_cursor(ch)
@@ -700,7 +736,7 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
             continue
         if exists_source_key(item["source_key"]):
             continue
-        added = int(_try_download_and_queue(item, ch, cfg, tag="Collector") or 0)
+        added = int(_try_download_and_queue(item, ch, cfg, tag="Collector", target_accounts_override=target_accounts_override) or 0)
         if added > 0:
             downloaded_count += added
 
@@ -743,7 +779,7 @@ def collect_from_channel(channel: str, cfg: Dict[str, Any], max_needed: int) -> 
                 continue
             if exists_source_key(item["source_key"]):
                 continue
-            added_hist = int(_try_download_and_queue(item, ch, cfg, tag="Collector Backfill") or 0)
+            added_hist = int(_try_download_and_queue(item, ch, cfg, tag="Collector Backfill", target_accounts_override=target_accounts_override) or 0)
             if added_hist > 0:
                 downloaded_count += added_hist
 
@@ -783,30 +819,81 @@ def _collect_from_all_channels_locked(limit_batch: Optional[int] = None, return_
         logger.warning(f"Disk protection triggered: used={used_mb}MB/{total_mb}MB, free={free_mb}MB. Stopping collect.")
         return (0, msg) if return_details else 0
 
+    if limit_batch is not None and limit_batch <= 0:
+        msg = "ℹ️ Лимит сбора равен 0 — сбор пропущен."
+        return (0, msg) if return_details else 0
+
     tg_cfg = (cfg.get("telegram") or {}) if isinstance(cfg, dict) else {}
     channels = tg_cfg.get("channels") or []
     configured_buffer = int(tg_cfg.get("max_queue_buffer") or 5)
     accounts = (cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}
-    total_ppd = sum(int((a or {}).get("posts_per_day") or 3) for a in accounts.values()) if accounts else 3
+
+    if count_active_queue is _ORIG_COUNT_ACTIVE_QUEUE:
+        raw_active_count, by_acc, paused_accs = get_active_queue_snapshot()
+    else:
+        paused_accs = get_paused_account_names()
+        by_acc = get_queue_counts_by_account()
+        raw_active_count = count_active_queue()
+
+    active_accs_cfg = {k: v for k, v in accounts.items() if k not in paused_accs} if accounts else {}
+    if accounts and not active_accs_cfg:
+        msg = (
+            "⏸️ <b>Все профили сейчас на паузе!</b>\n"
+            "Снимите с паузы хотя бы один аккаунт в разделе «🌐 Площадки», чтобы собирать кружки."
+        )
+        logger.info("⏸️ Все аккаунты на паузе — сбор кружков остановлен.")
+        return (0, msg) if return_details else 0
+
+    configured_active_accs = [a for a in active_accs_cfg.keys() if is_account_configured(a, cfg)]
+    effective_accs = configured_active_accs if configured_active_accs else list(active_accs_cfg.keys())
+    total_ppd = sum(int((accounts.get(a) or {}).get("posts_per_day") or 3) for a in effective_accs) if effective_accs else 3
     # Adaptive queue buffer: safe ceiling (12) on 500 MB Railway Volume, high ceiling (100) on full servers
     buffer_ceiling = 12 if total_mb <= 1000.0 else 100
     max_queue_buffer = max(configured_buffer, min(buffer_ceiling, total_ppd))
     min_dur = int(tg_cfg.get("min_duration") or 6)
     max_dur = int(tg_cfg.get("max_duration") or 58)
 
-    active_count = count_active_queue()
-    if active_count >= max_queue_buffer:
-        msg = (
-            f"🛡️ <b>Буфер очереди полон!</b>\n"
-            f"Сейчас в обработке <b>{active_count} из {max_queue_buffer}</b> роликов.\n"
-            f"Сбор приостановлен для защиты лимита диска (500 МБ Volume).\n"
-            f"Новые кружки скачаются автоматически по мере освобождения очереди после публикации."
-        )
-        logger.info(f"🛡️ Буфер очереди полон ({active_count}/{max_queue_buffer} активных роликов). Сбор пропущен.")
-        return (0, msg) if return_details else 0
+    paused_or_removed_count = sum(
+        cnt for acc_k, cnt in by_acc.items()
+        if acc_k in paused_accs or (accounts and acc_k not in accounts)
+    )
+    if sum(by_acc.values()) == raw_active_count:
+        active_count = max(0, raw_active_count - paused_or_removed_count)
+    else:
+        paused_or_removed_count = 0
+        active_count = raw_active_count
 
-    needed = max_queue_buffer - active_count
-    if limit_batch is not None and limit_batch > 0:
+    # Check if any active configured account still has 0 videos in queue (starved account, e.g. newly connected YouTube)
+    ready_active_accs = [a for a in active_accs_cfg.keys() if is_account_configured(a, cfg)]
+    starved_accs = [a for a in ready_active_accs if by_acc.get(a, 0) == 0]
+    hard_cap = max(max_queue_buffer + 6, 18) if total_mb <= 1000.0 else max(max_queue_buffer + 20, 120)
+    disk_ok_for_extra = (free_mb >= 100 and used_mb < 360) if total_mb <= 1000.0 else (used_pct < 85.0)
+    target_override: Optional[List[str]] = None
+
+    if active_count >= max_queue_buffer:
+        if starved_accs and disk_ok_for_extra and active_count < hard_cap:
+            needed = min(len(starved_accs) * 2, hard_cap - active_count, 3)
+            target_override = starved_accs
+            logger.info(
+                f"🌱 Обнаружены пустые активные профили ({', '.join(starved_accs)}): "
+                f"добираем {needed} кружков сверх обычного буфера ({active_count}/{max_queue_buffer})."
+            )
+        else:
+            paused_note = (
+                f"\n⏸️ Ещё <b>{paused_or_removed_count}</b> рол. лежат на отключённых/пауза профилях — их можно очистить."
+                if paused_or_removed_count > 0
+                else ""
+            )
+            msg = (
+                f"🛡️ <b>Буфер очереди полон ({active_count} из {max_queue_buffer})!</b>\n"
+                f"Сбор приостановлен для защиты места на диске ({used_mb:.0f} / {total_mb:.0f} МБ).{paused_note}\n\n"
+                f"<i>Можно перелить уже готовые ролики с другой площадки или очистить лишнюю очередь ниже.</i>"
+            )
+            logger.info(f"🛡️ Буфер очереди полон ({active_count}/{max_queue_buffer} активных роликов). Сбор пропущен.")
+            return (0, msg) if return_details else 0
+    else:
+        needed = max_queue_buffer - active_count
+    if limit_batch is not None:
         needed = min(needed, limit_batch)
 
     if not channels:
@@ -819,7 +906,7 @@ def _collect_from_all_channels_locked(limit_batch: Optional[int] = None, return_
         return (0, msg) if return_details else 0
 
     global _channel_rr_index
-    channels_display = ", ".join([f"@{normalize_channel(c)}" for c in channels])
+    channels_display = ", ".join([f"@{html.escape(normalize_channel(c))}" for c in channels])
     logger.info(f"🚀 Запуск сбора кружков по очереди из {len(channels)} каналов (нужно пополнить очередь на {needed} шт)...")
     start_idx = _channel_rr_index % len(channels)
     rotated_channels = channels[start_idx:] + channels[:start_idx]
@@ -831,13 +918,29 @@ def _collect_from_all_channels_locked(limit_batch: Optional[int] = None, return_
         for ch in rotated_channels:
             if total_downloaded >= needed:
                 break
-            downloaded = collect_from_channel(ch, cfg, max_needed=1)
+            if target_override is not None:
+                downloaded = collect_from_channel(
+                    ch,
+                    cfg,
+                    max_needed=1,
+                    target_accounts_override=target_override,
+                )
+            else:
+                downloaded = collect_from_channel(ch, cfg, max_needed=1)
             total_downloaded += downloaded
             downloaded_this_round += downloaded
         if downloaded_this_round == 0:
             break
 
-    current_queue = count_active_queue()
+    if count_active_queue is _ORIG_COUNT_ACTIVE_QUEUE:
+        _, post_by_acc, post_paused = get_active_queue_snapshot()
+        post_paused_or_removed = sum(
+            cnt for acc_k, cnt in post_by_acc.items()
+            if acc_k in post_paused or (accounts and acc_k not in accounts)
+        )
+        current_queue = max(0, sum(post_by_acc.values()) - post_paused_or_removed)
+    else:
+        current_queue = count_active_queue()
     logger.info(f"🎉 Сбор завершён: получено {total_downloaded} новых кружков (активная очередь: {current_queue}/{max_queue_buffer}).")
 
     if total_downloaded > 0:
