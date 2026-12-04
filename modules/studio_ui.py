@@ -639,6 +639,109 @@ def api_delete_account(account_name: str):
     return {"status": "ok", "deleted": account_name, "accounts": list(accs.keys())}
 
 
+_COPYABLE_ACCOUNT_KEYS = (
+    "banner_y",
+    "banner_x_offset",
+    "banner_scale",
+    "circle_size",
+    "circle_y",
+    "circle_x_offset",
+    "corner_radius",
+    "circle_border_px",
+    "shape",
+    "circle_shadow",
+    "bg_dim",
+    "bg_blur",
+    "music_volume",
+    "music_start_offset",
+    "auto_music_by_loudness",
+    "loudness_threshold_db",
+    "ducking_strength",
+    "end_fade_video",
+    "end_fade_audio",
+    "trim_start_silence",
+    "uniquify_enabled",
+    "mirror_circle",
+    "posts_per_day",
+    "active_hours",
+    "jitter_minutes",
+)
+
+
+@app.post("/api/accounts/{target_account}/copy-from/{source_account}")
+def api_copy_account_settings(target_account: str, source_account: str, data: Optional[Dict[str, Any]] = None):
+    """Copies visual, audio, uniquifier and schedule settings (and optionally backgrounds) from source to target without touching tokens/platform."""
+    import copy
+    import shutil
+
+    safe_target = _safe_filename(target_account)
+    safe_source = _safe_filename(source_account)
+    if safe_target == safe_source:
+        raise HTTPException(status_code=400, detail="Выберите другой профиль в качестве источника")
+
+    payload = data if isinstance(data, dict) else {}
+    copy_backgrounds = bool(payload.get("copy_backgrounds", False))
+    copy_caption = bool(payload.get("copy_caption", False))
+
+    cfg_path = get_config_path()
+    cfg = load_config(cfg_path)
+    accs = cfg.get("accounts") if isinstance(cfg, dict) and isinstance(cfg.get("accounts"), dict) else {}
+    if safe_source not in accs:
+        raise HTTPException(status_code=404, detail=f"Исходный профиль '{safe_source}' не найден")
+    if safe_target not in accs:
+        raise HTTPException(status_code=404, detail=f"Целевой профиль '{safe_target}' не найден")
+
+    src_cfg = accs[safe_source] if isinstance(accs[safe_source], dict) else {}
+    tgt_cfg = accs[safe_target] if isinstance(accs[safe_target], dict) else {}
+    for key in _COPYABLE_ACCOUNT_KEYS:
+        if key in src_cfg:
+            tgt_cfg[key] = copy.deepcopy(src_cfg[key])
+    if copy_caption or (not str(tgt_cfg.get("default_caption") or "").strip() and str(src_cfg.get("default_caption") or "").strip()):
+        tgt_cfg["default_caption"] = copy.deepcopy(src_cfg.get("default_caption", ""))
+
+    tgt_cfg["name"] = safe_target
+    accs[safe_target] = tgt_cfg
+    cfg["accounts"] = accs
+    save_config(cfg, cfg_path)
+
+    # Keep root config.yaml in sync if present
+    try:
+        root_cfg_path = PROJECT_ROOT / "config.yaml"
+        if root_cfg_path.exists():
+            root_data = load_config(root_cfg_path)
+            if not isinstance(root_data, dict):
+                root_data = {}
+            root_data["accounts"] = accs
+            save_config(root_data, root_cfg_path)
+    except Exception:
+        pass
+
+    copied_bg_names: List[str] = []
+    if copy_backgrounds:
+        src_bgs = get_available_backgrounds(safe_source, cfg)
+        target_upload_dir = PROJECT_ROOT / "data" / "uploads" / "backgrounds" / safe_target
+        target_upload_dir.mkdir(parents=True, exist_ok=True)
+        for bg_file in src_bgs:
+            if not bg_file.exists():
+                continue
+            dst_file = target_upload_dir / bg_file.name
+            if not dst_file.exists():
+                try:
+                    shutil.copy2(bg_file, dst_file)
+                    unhide_asset("backgrounds", dst_file.name, account_name=safe_target)
+                    copied_bg_names.append(dst_file.name)
+                except Exception as copy_err:
+                    logger.warning(f"Failed copying background {bg_file} -> {dst_file}: {copy_err}")
+
+    return {
+        "status": "ok",
+        "source": safe_source,
+        "target": safe_target,
+        "account_config": tgt_cfg,
+        "copied_backgrounds": copied_bg_names,
+    }
+
+
 @app.post("/api/history/clear")
 def api_clear_history():
     """Purges historical test video records (REJECTED, FAILED, POSTED) from SQLite and disk."""
@@ -914,12 +1017,16 @@ async def api_toggle_channel_collection(data: Dict[str, Any]):
 def api_get_backgrounds(account: str):
     """Returns available backgrounds for account, excluding hidden_assets."""
     safe_acc = _safe_filename(account)
-    bg_list = get_available_backgrounds(safe_acc)
+    cfg = load_config()
+    bg_list = get_available_backgrounds(safe_acc, cfg)
     files = []
     for p in bg_list:
+        src_acc = p.parent.name if p.parent else safe_acc
         files.append({
             "name": p.name,
             "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+            "source_account": src_acc,
+            "is_fallback": src_acc != safe_acc,
             "url": f"/api/preview/background/{quote(safe_acc)}/{quote(p.name)}",
         })
     return {"backgrounds": files}
@@ -2193,14 +2300,28 @@ def api_debug_volume_clean():
 def api_preview_background(account: str, filename: str):
     safe_acc = _safe_filename(account)
     safe_name = _safe_filename(filename)
+    cfg = load_config()
+    accs_dict = cfg.get("accounts") if isinstance(cfg, dict) and isinstance(cfg.get("accounts"), dict) else {}
+    acc_cfg = accs_dict.get(safe_acc) if isinstance(accs_dict.get(safe_acc), dict) else {}
     dirs = [
         PROJECT_ROOT / "data" / "uploads" / "backgrounds" / safe_acc,
+        PROJECT_ROOT / (acc_cfg.get("bg_dir") or f"assets/backgrounds/{safe_acc}"),
         PROJECT_ROOT / "assets" / "backgrounds" / safe_acc,
     ]
+    bg_path: Optional[Path] = None
     for d in dirs:
-        bg_path = d / safe_name
-        if bg_path.exists():
-            frame = get_cached_frame(bg_path, timestamp=2.0, is_alpha=False)
+        candidate = d / safe_name
+        if candidate.exists():
+            bg_path = candidate
+            break
+    if bg_path is None:
+        for fallback_p in get_available_backgrounds(safe_acc, cfg):
+            if fallback_p.name == safe_name and fallback_p.exists():
+                bg_path = fallback_p
+                break
+    if bg_path is not None and bg_path.exists():
+        frame = get_cached_frame(bg_path, timestamp=2.0, is_alpha=False)
+        if frame.exists():
             f_ext = frame.suffix.lower()
             m_type = "image/png" if f_ext == ".png" else ("image/webp" if f_ext == ".webp" else "image/jpeg")
             return FileResponse(frame, media_type=m_type)
@@ -3839,9 +3960,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="settings-col">
 
         <!-- Account Profile Selector -->
-        <div class="acc-selector-bar">
-          <div class="acc-tabs" id="accTabs"></div>
-          <span class="section-badge" id="bgDirLabel">assets/backgrounds/acc1</span>
+        <div class="acc-selector-bar" style="flex-direction: column; align-items: stretch; gap: 10px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <div class="acc-tabs" id="accTabs"></div>
+            <span class="section-badge" id="bgDirLabel">assets/backgrounds/acc1</span>
+          </div>
+          <div id="copySettingsBar" style="display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.06); font-size: 12px;">
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <span style="color: var(--text-muted);">📋 Перенести дизайн, звук и график в <b id="copyTargetLabel">acc1</b> из:</span>
+              <select id="copySourceSelect" class="text-input" style="width: auto; min-width: 150px; padding: 5px 10px; font-size: 12px;"></select>
+              <label style="display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); cursor: pointer;">
+                <input type="checkbox" id="copyBgFilesChk">
+                <span>+ копировать файлы фонов</span>
+              </label>
+            </div>
+            <button type="button" class="btn-secondary" id="btnCopyFromAccount" onclick="copySettingsFromAccount()" style="font-size: 12px; padding: 6px 12px; font-weight: 600;">
+              📋 Перенести всё
+            </button>
+          </div>
         </div>
 
         <!-- Section: Backgrounds -->
@@ -5049,6 +5185,82 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       addBtn.textContent = "+ Профиль";
       addBtn.onclick = createProfile;
       container.appendChild(addBtn);
+
+      renderCopySettingsBar();
+    }
+
+    function renderCopySettingsBar() {
+      const bar = document.getElementById("copySettingsBar");
+      const sel = document.getElementById("copySourceSelect");
+      const tgtLbl = document.getElementById("copyTargetLabel");
+      if (!bar || !sel) return;
+
+      const others = Object.keys(config.accounts || {}).filter(k => k !== currentAccount);
+      if (others.length === 0) {
+        bar.style.display = "none";
+        return;
+      }
+
+      const prevVal = sel.value;
+      sel.innerHTML = "";
+      others.forEach(src => {
+        const plat = _inferAccountPlatform(src, config.accounts[src]);
+        const platLabel = plat === "youtube" ? "YouTube" : (plat === "vk" ? "VK" : "Instagram");
+        const opt = document.createElement("option");
+        opt.value = src;
+        opt.textContent = `${src} (${platLabel})`;
+        sel.appendChild(opt);
+      });
+      if (prevVal && others.includes(prevVal)) {
+        sel.value = prevVal;
+      }
+      if (tgtLbl) tgtLbl.textContent = currentAccount;
+      bar.style.display = "flex";
+    }
+
+    async function copySettingsFromAccount() {
+      const sel = document.getElementById("copySourceSelect");
+      const bgChk = document.getElementById("copyBgFilesChk");
+      const btn = document.getElementById("btnCopyFromAccount");
+      const srcAcc = sel ? sel.value : "";
+      if (!srcAcc || srcAcc === currentAccount) {
+        showToast("Выберите другой профиль для переноса настроек");
+        return;
+      }
+      const copyBgs = Boolean(bgChk && bgChk.checked);
+      if (btn) btn.disabled = true;
+      try {
+        // Save any unsaved local slider tweaks before copying on backend
+        await saveConfigSilently();
+        const res = await fetch(
+          `/api/accounts/${encodeURIComponent(currentAccount)}/copy-from/${encodeURIComponent(srcAcc)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            body: JSON.stringify({ copy_backgrounds: copyBgs, copy_caption: false }),
+          }
+        );
+        const data = await readJsonSafe(res);
+        if (!res.ok || data.status !== "ok") {
+          showToast(`Ошибка переноса: ${(data && (data.detail || data.message)) || res.status}`);
+          return;
+        }
+        if (data.account_config) {
+          config.accounts[currentAccount] = data.account_config;
+        }
+        loadAccount(currentAccount);
+        await loadBackgrounds();
+        renderInstagramAccountsConfig();
+        const bgNote = (data.copied_backgrounds && data.copied_backgrounds.length)
+          ? ` (+ ${data.copied_backgrounds.length} фонов)`
+          : "";
+        showToast(`✅ Настройки из ${srcAcc} перенесены в ${currentAccount}${bgNote}!`);
+      } catch (e) {
+        showToast(`Ошибка переноса: ${e}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     function createProfile() {
@@ -5430,12 +5642,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         grid.innerHTML = "";
 
         if (data.backgrounds && data.backgrounds.length > 0) {
+          const fallbackAcc = (data.backgrounds.find(b => b.is_fallback && b.source_account) || {}).source_account;
+          const dirLbl = document.getElementById("bgDirLabel");
+          if (dirLbl) {
+            const basePath = (config.accounts && config.accounts[currentAccount] && config.accounts[currentAccount].bg_dir) || `assets/backgrounds/${currentAccount}`;
+            dirLbl.textContent = fallbackAcc ? `${basePath} (общие от ${fallbackAcc})` : basePath;
+          }
           data.backgrounds.forEach((bg, idx) => {
             const thumb = document.createElement("div");
             thumb.className = `bg-thumb ${idx === 0 ? "active" : ""}`;
             const img = document.createElement("img");
             img.src = bg.url;
-            img.alt = bg.name;
+            img.alt = "";
+            img.title = bg.name;
+            img.loading = "lazy";
+            img.onerror = () => { img.style.opacity = "0.2"; };
             const label = document.createElement("div");
             label.className = "bg-thumb-label";
             label.textContent = bg.name;

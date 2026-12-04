@@ -391,6 +391,102 @@ class TestMultiplatformAndDedup(unittest.TestCase):
             self.assertIn("yt_made_for_kids", r_html.text)
             self.assertIn("yt_default_tags", r_html.text)
             self.assertIn("openVisualEditorForAccount", r_html.text)
+            self.assertIn("copySettingsFromAccount", r_html.text)
+
+    def test_studio_background_fallback_preview_and_copy_account_settings(self):
+        from fastapi.testclient import TestClient
+        from modules.studio_ui import app
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            tmp_cfg = tmp / "config.yaml"
+            # Create isolated fake root with fallback background in acc1 only (none in yt1)
+            acc1_bgs = tmp / "assets" / "backgrounds" / "acc1"
+            acc1_bgs.mkdir(parents=True, exist_ok=True)
+            bg_file = acc1_bgs / "test_bg_shared.mp4"
+            bg_file.write_bytes(b"fake_mp4")
+            dummy_frame = tmp / "dummy_frame.jpg"
+            dummy_frame.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 128)
+
+            cfg_data = {
+                "accounts": {
+                    "acc1": {
+                        "name": "acc1",
+                        "platform": "instagram",
+                        "banner_y": 140,
+                        "circle_size": 760,
+                        "shape": "rounded_square",
+                        "corner_radius": 95,
+                        "music_volume": 0.42,
+                        "uniquify_enabled": True,
+                        "mirror_circle": True,
+                        "posts_per_day": 5,
+                        "active_hours": "10:00-22:00",
+                        "jitter_minutes": 15,
+                        "instagram_account_id": "1784140000",
+                    },
+                    "yt1": {
+                        "name": "yt1",
+                        "platform": "youtube",
+                        "yt_privacy": "unlisted",
+                        "yt_category_id": "24",
+                        "banner_y": 0,
+                        "circle_size": 800,
+                        "posts_per_day": 3,
+                    },
+                }
+            }
+            import yaml
+            tmp_cfg.write_text(yaml.safe_dump(cfg_data, allow_unicode=True), encoding="utf-8")
+
+            client = TestClient(app)
+            with patch.dict(
+                os.environ,
+                {"STUDIO_USER": "", "STUDIO_PASSWORD": ""},
+            ), patch("modules.studio_ui.PROJECT_ROOT", tmp), patch(
+                "modules.config.PROJECT_ROOT", tmp
+            ), patch("modules.studio_ui.get_config_path", return_value=tmp_cfg), patch(
+                "modules.config.get_config_path", return_value=tmp_cfg
+            ), patch("modules.studio_ui.get_cached_frame", return_value=dummy_frame):
+                # 1) Background listing and preview for yt1 resolve fallback file from acc1 without 404
+                r_list = client.get("/api/assets/backgrounds/yt1")
+                self.assertEqual(r_list.status_code, 200)
+                bgs = r_list.json()["backgrounds"]
+                self.assertEqual(len(bgs), 1)
+                self.assertEqual(bgs[0]["name"], "test_bg_shared.mp4")
+                self.assertTrue(bgs[0]["is_fallback"])
+                self.assertEqual(bgs[0]["source_account"], "acc1")
+
+                r_prev = client.get(bgs[0]["url"])
+                self.assertEqual(r_prev.status_code, 200)
+                self.assertTrue(r_prev.headers["content-type"].startswith("image/"))
+
+                # 2) Copy design, audio, uniquifier and schedule settings from acc1 -> yt1 (with backgrounds)
+                r_copy = client.post(
+                    "/api/accounts/yt1/copy-from/acc1",
+                    json={"copy_backgrounds": True, "copy_caption": False},
+                )
+                self.assertEqual(r_copy.status_code, 200)
+                res = r_copy.json()
+                self.assertEqual(res["status"], "ok")
+                yt_cfg = res["account_config"]
+                self.assertEqual(yt_cfg["banner_y"], 140)
+                self.assertEqual(yt_cfg["circle_size"], 760)
+                self.assertEqual(yt_cfg["shape"], "rounded_square")
+                self.assertEqual(yt_cfg["corner_radius"], 95)
+                self.assertEqual(yt_cfg["music_volume"], 0.42)
+                self.assertTrue(yt_cfg["mirror_circle"])
+                self.assertEqual(yt_cfg["posts_per_day"], 5)
+                self.assertEqual(yt_cfg["active_hours"], "10:00-22:00")
+                self.assertEqual(yt_cfg["jitter_minutes"], 15)
+                # Platform & YouTube-specific fields must remain intact
+                self.assertEqual(yt_cfg["platform"], "youtube")
+                self.assertEqual(yt_cfg["yt_privacy"], "unlisted")
+                self.assertEqual(yt_cfg["yt_category_id"], "24")
+                self.assertNotIn("instagram_account_id", yt_cfg)
+                # Copied background exists inside yt1 uploads folder
+                self.assertIn("test_bg_shared.mp4", res["copied_backgrounds"])
+                self.assertTrue((tmp / "data" / "uploads" / "backgrounds" / "yt1" / "test_bg_shared.mp4").exists())
 
     def test_audit_regressions_pause_menu_immediate_publish_and_data_stats(self):
         import asyncio
