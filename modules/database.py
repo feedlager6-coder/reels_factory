@@ -31,6 +31,7 @@ def get_db_connection(db_path: Optional[Path] = None):
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA temp_store=MEMORY;")
     try:
         with conn:
@@ -885,7 +886,7 @@ def purge_queue_scope(
     account_name: Optional[str] = None,
     platform: Optional[str] = None,
     cfg: Optional[Dict[str, Any]] = None,
-    statuses: Tuple[str, ...] = ("NEW", "PROCESSING", "RENDERED", "QA_PASSED", "NEEDS_REVIEW", "APPROVED", "MANUAL_READY"),
+    statuses: Tuple[str, ...] = ("NEW", "PENDING_VOD", "PROCESSING", "RENDERED", "QA_PASSED", "NEEDS_REVIEW", "APPROVED", "MANUAL_READY"),
     db_path: Optional[Path] = None,
 ) -> Dict[str, int]:
     """
@@ -969,7 +970,7 @@ def purge_queue_scope(
                 for p_plat, p_hash in cleared_plat_hashes:
                     # Only clear platform hash if no POSTED or active row on THAT platform still uses it
                     other_rows = conn.execute(
-                        "SELECT account_name FROM videos WHERE content_hash = ? AND status IN ('NEW','PROCESSING','RENDERED','QA_PASSED','NEEDS_REVIEW','APPROVED','PUBLISHING','POSTED')",
+                        "SELECT account_name FROM videos WHERE content_hash = ? AND status IN ('NEW','PENDING_VOD','PROCESSING','RENDERED','QA_PASSED','NEEDS_REVIEW','APPROVED','PUBLISHING','MANUAL_READY','POSTED')",
                         (p_hash,),
                     ).fetchall()
                     same_plat_active = any(

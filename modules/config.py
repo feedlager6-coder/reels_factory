@@ -1100,7 +1100,7 @@ def get_account_platform(account_name: Optional[str], cfg: Optional[Dict[str, An
     if not isinstance(acc_cfg, dict):
         acc_cfg = {}
     plat = str(acc_cfg.get("platform") or "").strip().lower()
-    if plat in SUPPORTED_PLATFORMS:
+    if plat in (*SUPPORTED_PLATFORMS, "tiktok", "manual_tg"):
         return plat
     low = account_name.strip().lower()
     if low.startswith("vk"):

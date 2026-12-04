@@ -342,6 +342,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from modules.v2_api import router as _v2_api_router
+from modules.v2_ui import router as _v2_ui_router
+
+app.include_router(_v2_api_router)
+app.include_router(_v2_ui_router)
+
 CONFIG_PATH = get_config_path()
 ENV_PATH = PROJECT_ROOT / "data" / ".env"
 CACHE_DIR = PROJECT_ROOT / "data" / "studio_cache"
@@ -3884,6 +3890,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="header-actions">
+      <a href="/v2" style="background:rgba(10,132,255,0.16);border:1px solid rgba(10,132,255,0.45);color:#60a5fa;padding:7px 14px;border-radius:999px;font-size:12px;font-weight:600;text-decoration:none;white-space:nowrap;">✨ Новая студия v2</a>
       <div class="status-indicator">
         <span class="dot-live"></span>
         <span id="farmLiveState">Ферма активна</span>
