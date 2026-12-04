@@ -5070,6 +5070,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       delete cloned.vk_group_id;
       delete cloned.vk_upload_mode;
       delete cloned.yt_privacy;
+      delete cloned.yt_category_id;
+      delete cloned.yt_made_for_kids;
+      delete cloned.yt_default_tags;
       delete cloned.credentials;
       cloned.name = name;
       cloned.bg_dir = `assets/backgrounds/${name}`;
@@ -6146,47 +6149,95 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const curCsec = envVars[ytCsecKey] || (ytCount <= 1 ? (envVars["YT_CLIENT_SECRET"] || "") : "");
           const curRtok = envVars[ytRtokKey] || (ytCount <= 1 ? (envVars["YT_REFRESH_TOKEN"] || "") : "");
           const ytPriv = (acc.yt_privacy || "public").toLowerCase();
+          const ytCat = String(acc.yt_category_id || "22");
+          const ytKids = Boolean(acc.yt_made_for_kids);
+          const ytTags = acc.yt_default_tags || "";
+          const ytHours = acc.active_hours || "09:00-23:00";
+          const ytJitter = (acc.jitter_minutes !== undefined && acc.jitter_minutes !== null) ? acc.jitter_minutes : 25;
+          const isYtReady = Boolean(curCid && curCsec && curRtok);
 
           const ytRedirectUri = `${window.location.origin}/api/youtube/oauth/callback`;
           card.innerHTML = `
-            <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-              <div style="display: flex; align-items: center; gap: 8px;">
+            <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; flex-wrap: wrap;">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                 <span style="font-weight: 700; font-size: 15px;">Профиль: <code>${safeAccHtml}</code></span>
                 <span class="section-badge" style="background: rgba(255, 59, 48, 0.16); color: #ff6961; padding: 2px 8px; border-radius: 6px; font-size: 11px;">YouTube Shorts (Data API v3)</span>
+                <span id="yt_ready_pill_${safeAccHtml}" class="section-badge" style="background: ${isYtReady ? "rgba(48, 209, 88, 0.16)" : "rgba(255, 159, 10, 0.16)"}; color: ${isYtReady ? "#30d158" : "#ff9f0a"}; padding: 2px 8px; border-radius: 6px; font-size: 11px;">${isYtReady ? "🟢 OAuth подключён" : "🟡 Нужен вход через Google"}</span>
               </div>
               <button class="btn-secondary js-del-acc" style="color: var(--danger); font-size: 11px; padding: 4px 8px;">✕ Удалить профиль</button>
             </div>
 
-            <div style="background: rgba(255, 59, 48, 0.07); border: 1px solid rgba(255, 105, 97, 0.25); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; line-height: 1.55;">
-              <b>📘 Как подключить YouTube Shorts с сайта:</b><br>
-              1) В <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" style="color: #ff6961;">Google Cloud Console</a> включите <b>YouTube Data API v3</b>.<br>
-              2) В разделе <b>OAuth consent screen</b> добавьте ваш Google email в <b>Test users</b>.<br>
-              3) В <b>Credentials → Create OAuth client ID → Web application</b> добавьте <b>Authorized redirect URI</b>:<br>
-              <div style="display: flex; gap: 6px; margin: 5px 0; align-items: center;">
-                <input type="text" readonly class="text-input js-yt-redir-copy" style="font-size: 11px; padding: 5px 8px; font-family: monospace;" value="${escapeHtml(ytRedirectUri)}">
-                <button type="button" class="btn-secondary js-copy-redir" style="font-size: 11px; padding: 5px 10px;">📋 Копировать</button>
+            <details class="yt-guide-details" ${isYtReady ? "" : "open"} style="background: rgba(255, 59, 48, 0.06); border: 1px solid rgba(255, 105, 97, 0.25); border-radius: 10px; padding: 9px 12px; margin-bottom: 12px; font-size: 12px; line-height: 1.55;">
+              <summary style="cursor: pointer; font-weight: 600; color: #ff8a84; user-select: none; list-style: none; display: flex; justify-content: space-between; align-items: center;">
+                <span>📘 Пошаговая инструкция подключения YouTube Shorts ${isYtReady ? "(подключено — нажмите, чтобы открыть)" : "(нажмите, чтобы скрыть)"}</span>
+                <span style="font-size: 11px; opacity: 0.8;">▾ / ▴</span>
+              </summary>
+              <div style="margin-top: 8px; color: var(--text);">
+                <b>1) Включите API:</b> в <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" style="color: #ff6961;">Google Cloud Console</a> выберите проект и нажмите <b>Enable</b> на <b>YouTube Data API v3</b>.<br>
+                <b>2) Добавьте свой email в тестировщики:</b> откройте слева <b>Google Auth Platform → Audience</b> <i>(или <b>APIs &amp; Services → OAuth consent screen</b>)</i> → в блоке <b>Test users</b> нажмите <b>+ ADD USERS</b>, укажите Google email от вашего YouTube-канала и нажмите <b>Save</b>. <i>(Без этого будет <code>Ошибка 403: access_denied</code>.)</i><br>
+                <b>3) Создайте именно Web-клиент:</b> перейдите в <b>Clients</b> <i>(или <b>Credentials</b>)</i> → <b>+ Create client / OAuth client ID</b> → тип <b>Web application</b>.<br>
+                <span style="color: #ffb347;">⚠️ Не создавайте <code>API key (AIzaSy...)</code> и не выбирайте <code>Desktop app</code> — ключ не загружает видео, а у Desktop нет поля Redirect URI (<code>Ошибка 400: redirect_uri_mismatch</code>).</span><br>
+                <b>4) Укажите Authorized redirect URI:</b> в настройках Web-клиента нажмите <b>+ ADD URI</b>, вставьте ссылку ниже без пробелов и нажмите <b>Create / Save</b> <i>(применяется за 1–5 минут)</i>:
+                <div style="display: flex; gap: 6px; margin: 6px 0; align-items: center;">
+                  <input type="text" readonly class="text-input js-yt-redir-copy" style="font-size: 11px; padding: 5px 8px; font-family: monospace;" value="${escapeHtml(ytRedirectUri)}">
+                  <button type="button" class="btn-secondary js-copy-redir" style="font-size: 11px; padding: 5px 10px;">📋 Копировать</button>
+                </div>
+                <b>5) Подключите сайт к каналу:</b> вставьте <b>Client ID</b> и <b>Client Secret</b> ниже и нажмите <b>«🔑 Войти через Google и получить токен»</b>.<br>
+                <b>6) Подтвердите доступ:</b> если Google покажет <i>«Этому приложению не следует доверять»</i>, нажмите <b>Дополнительно → Перейти на страницу … (небезопасно)</b>, отметьте права YouTube и нажмите <b>Продолжить</b>. Токен сохранится автоматически!
               </div>
-              4) Вставьте <b>Client ID</b> и <b>Client Secret</b> ниже и нажмите <b>«🔑 Войти через Google и получить токен»</b> — токен сохранится автоматически!
-            </div>
+            </details>
 
-            <div class="acc-grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div class="acc-grid-3" style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
               <div class="input-group">
                 <div class="input-label">Видимость Shorts</div>
                 <select class="text-input js-yt-priv-select">
-                  <option value="public" ${ytPriv === "public" ? "selected" : ""}>public (Открытый доступ)</option>
+                  <option value="public" ${ytPriv === "public" ? "selected" : ""}>public (Открытый всем)</option>
                   <option value="unlisted" ${ytPriv === "unlisted" ? "selected" : ""}>unlisted (Доступ по ссылке)</option>
                   <option value="private" ${ytPriv === "private" ? "selected" : ""}>private (Приватный)</option>
                 </select>
               </div>
               <div class="input-group">
+                <div class="input-label">Категория YouTube</div>
+                <select class="text-input js-yt-cat-select">
+                  <option value="22" ${ytCat === "22" ? "selected" : ""}>Люди и блоги (22)</option>
+                  <option value="24" ${ytCat === "24" ? "selected" : ""}>Развлечения (24)</option>
+                  <option value="23" ${ytCat === "23" ? "selected" : ""}>Юмор / Комедия (23)</option>
+                  <option value="20" ${ytCat === "20" ? "selected" : ""}>Игры (20)</option>
+                  <option value="27" ${ytCat === "27" ? "selected" : ""}>Образование (27)</option>
+                  <option value="26" ${ytCat === "26" ? "selected" : ""}>Хобби и стиль (26)</option>
+                  <option value="28" ${ytCat === "28" ? "selected" : ""}>Наука и техника (28)</option>
+                  <option value="10" ${ytCat === "10" ? "selected" : ""}>Музыка (10)</option>
+                  <option value="17" ${ytCat === "17" ? "selected" : ""}>Спорт (17)</option>
+                  <option value="1" ${ytCat === "1" ? "selected" : ""}>Фильмы и анимация (1)</option>
+                </select>
+              </div>
+              <div class="input-group">
+                <div class="input-label">Аудитория (Made for Kids)</div>
+                <select class="text-input js-yt-kids-select">
+                  <option value="false" ${!ytKids ? "selected" : ""}>Нет, не для детей (обычно)</option>
+                  <option value="true" ${ytKids ? "selected" : ""}>Да, видео для детей</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="acc-grid-3" style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="input-group">
                 <div class="input-label">Постов в день (суточная норма)</div>
                 <input type="number" class="text-input js-ppd-input" min="1" max="100" value="${acc.posts_per_day || 3}">
+              </div>
+              <div class="input-group">
+                <div class="input-label">Часы публикаций (МСК)</div>
+                <input type="text" class="text-input js-hours-input" value="${escapeHtml(ytHours)}" placeholder="09:00-23:00">
+              </div>
+              <div class="input-group">
+                <div class="input-label">Разброс интервала (± мин)</div>
+                <input type="number" class="text-input js-jitter-input" min="0" max="180" value="${ytJitter}">
               </div>
             </div>
 
             <div class="acc-grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
               <div class="input-group">
-                <div class="input-label">OAuth2 Client ID</div>
+                <div class="input-label">OAuth2 Client ID (Web application)</div>
                 <input type="text" id="yt_cid_${safeAccHtml}" class="text-input js-yt-cid-input" data-env-key="${escapeHtml(ytCidKey)}" placeholder="123456-abc.apps.googleusercontent.com">
               </div>
               <div class="input-group">
@@ -6199,39 +6250,75 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
 
             <div class="input-group" style="margin-bottom: 12px;">
-              <div class="input-label">OAuth2 Refresh Token (заполнится автоматически после входа через Google)</div>
+              <div class="input-label">OAuth2 Refresh Token (заполняется автоматически после входа через Google)</div>
               <div class="text-input-wrap">
                 <input type="password" id="yt_rtok_${safeAccHtml}" class="text-input js-yt-rtok-input" data-env-key="${escapeHtml(ytRtokKey)}" placeholder="1//0g...">
                 <button type="button" class="btn-toggle-eye js-yt-rtok-eye">👁️</button>
               </div>
             </div>
 
-            <div class="input-group" style="margin-bottom: 12px;">
-              <div class="input-label">Базовое описание (первая строка — заголовок, #Shorts добавится автоматически)</div>
-              <textarea class="text-input js-defcap-input" rows="2" style="resize: vertical; font-family: inherit;" placeholder="Заголовок ролика 🔥"></textarea>
+            <div class="acc-grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="input-group">
+                <div class="input-label">Базовое описание (1-я строка — заголовок до 100 симв., #Shorts добавится сам)</div>
+                <textarea class="text-input js-defcap-input" rows="2" style="resize: vertical; font-family: inherit;" placeholder="Заголовок ролика 🔥"></textarea>
+              </div>
+              <div class="input-group">
+                <div class="input-label">Теги по умолчанию (через запятую, опционально)</div>
+                <textarea class="text-input js-yt-tags-input" rows="2" style="resize: vertical; font-family: inherit;" placeholder="юмор, тренды, моменты">${escapeHtml(ytTags)}</textarea>
+              </div>
             </div>
 
             <div style="display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap;">
               <button type="button" class="btn-primary js-yt-oauth-btn" id="btn_oauth_yt_${safeAccHtml}" style="padding: 8px 14px; font-size: 12px;">
-                <span>🔑 Войти через Google и получить токен</span>
+                <span>${isYtReady ? "🔄 Переподключить Google" : "🔑 Войти через Google и получить токен"}</span>
               </button>
               <button type="button" class="btn-secondary js-verify-yt-btn" id="btn_verify_yt_${safeAccHtml}" style="font-weight: 600;">
                 <span>🧪 Проверить YouTube OAuth</span>
               </button>
+              <button type="button" class="btn-secondary js-yt-open-studio" style="font-size: 12px;">
+                <span>🎨 Настроить фон и кружок 9:16</span>
+              </button>
               <div id="yt_verify_status_${safeAccHtml}" style="font-size: 12px;"></div>
+            </div>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 9px; line-height: 1.45;">
+              💡 <b>Что дальше:</b> перешлите кружок/видео Telegram-боту (или включите <b>Автосбор + Автопилот</b>) — видео отрендерится с фонами профиля <code>${safeAccHtml}</code> и выйдет в YouTube Shorts по расписанию (<code>${escapeHtml(ytHours)} МСК</code>). Если у вас несколько площадок (IG + YT), выберите выше <b>Режим распределения → 🌐 Кросспост</b>, чтобы каждый кружок попадал на обе площадки.
             </div>
           `;
           card.querySelector(".js-copy-redir").onclick = () => copyRedirectUri(card.querySelector(".js-yt-redir-copy").value);
           card.querySelector(".js-yt-oauth-btn").onclick = () => startYoutubeOAuth(accKey);
+          card.querySelector(".js-yt-open-studio").onclick = () => openVisualEditorForAccount(accKey);
           const privEl = card.querySelector(".js-yt-priv-select");
           privEl.onchange = () => {
             config.accounts[accKey].platform = "youtube";
             config.accounts[accKey].yt_privacy = privEl.value;
             saveConfigSilently();
           };
+          const catEl = card.querySelector(".js-yt-cat-select");
+          catEl.onchange = () => {
+            config.accounts[accKey].platform = "youtube";
+            config.accounts[accKey].yt_category_id = catEl.value;
+            saveConfigSilently();
+          };
+          const kidsEl = card.querySelector(".js-yt-kids-select");
+          kidsEl.onchange = () => {
+            config.accounts[accKey].platform = "youtube";
+            config.accounts[accKey].yt_made_for_kids = (kidsEl.value === "true");
+            saveConfigSilently();
+          };
           const ppdEl = card.querySelector(".js-ppd-input");
           ppdEl.onchange = () => {
             config.accounts[accKey].posts_per_day = parseInt(ppdEl.value) || 3;
+            saveConfigSilently();
+          };
+          const hrsEl = card.querySelector(".js-hours-input");
+          hrsEl.onchange = () => {
+            config.accounts[accKey].active_hours = hrsEl.value.trim() || "09:00-23:00";
+            saveConfigSilently();
+          };
+          const jitEl = card.querySelector(".js-jitter-input");
+          jitEl.onchange = () => {
+            const jVal = parseInt(jitEl.value);
+            config.accounts[accKey].jitter_minutes = Number.isNaN(jVal) ? 25 : Math.max(0, Math.min(180, jVal));
             saveConfigSilently();
           };
           const cidEl = card.querySelector(".js-yt-cid-input");
@@ -6247,7 +6334,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           card.querySelector(".js-yt-rtok-eye").onclick = () => toggleSecret(rtokEl.id);
           const capEl = card.querySelector(".js-defcap-input");
           capEl.value = acc.default_caption || "";
-          capEl.onchange = () => { config.accounts[accKey].default_caption = capEl.value; };
+          capEl.onchange = () => { config.accounts[accKey].default_caption = capEl.value; saveConfigSilently(); };
+          const tagsEl = card.querySelector(".js-yt-tags-input");
+          tagsEl.onchange = () => { config.accounts[accKey].yt_default_tags = tagsEl.value.trim(); saveConfigSilently(); };
           card.querySelector(".js-del-acc").onclick = () => deleteInstagramAccountUI(accKey);
           card.querySelector(".js-verify-yt-btn").onclick = () => verifyYoutubeToken(accKey);
           container.appendChild(card);
@@ -6444,9 +6533,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    function openVisualEditorForAccount(accKey) {
+      if (config.accounts && config.accounts[accKey]) {
+        currentAccount = accKey;
+        renderAccountTabs();
+        loadAccount(accKey);
+        loadBackgrounds();
+      }
+      const studioTabBtn = document.querySelector('.nav-tab[data-tab="studio"]');
+      switchMainTab("studio", studioTabBtn);
+      showToast(`Редактор 9:16 открыт для профиля ${accKey}`);
+    }
+
     async function verifyYoutubeToken(accKey) {
       const sanAcc = _sanitizeEnvAccName(accKey);
       const statusEl = document.getElementById(`yt_verify_status_${accKey}`);
+      const pillEl = document.getElementById(`yt_ready_pill_${accKey}`);
       const btn = document.getElementById(`btn_verify_yt_${accKey}`);
       const cidEl = document.getElementById(`yt_cid_${accKey}`);
       const csecEl = document.getElementById(`yt_csec_${accKey}`);
@@ -6468,7 +6570,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
         const res = await readJsonSafe(resp);
         if (resp.ok && res.status === "ok") {
-          statusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">✅ ${escapeHtml(res.message)}</span>`;
+          const chLink = res.channel_id
+            ? ` <a href="https://studio.youtube.com/channel/${encodeURIComponent(res.channel_id)}" target="_blank" style="color: #4da3ff; text-decoration: underline;">YouTube Studio ↗</a>`
+            : "";
+          statusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">✅ ${escapeHtml(res.message)}</span>${chLink}`;
+          if (pillEl) {
+            pillEl.style.background = "rgba(48, 209, 88, 0.16)";
+            pillEl.style.color = "#30d158";
+            pillEl.textContent = `🟢 Канал: ${res.channel_title || accKey}`;
+          }
           showToast(`YouTube канал ${res.channel_title || accKey} подтверждён`);
         } else {
           statusEl.innerHTML = `<span style="color: var(--danger); font-weight: 500;">❌ ${escapeHtml((res && (res.message || res.detail)) || `HTTP ${resp.status}`)}</span>`;
@@ -6567,6 +6677,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         newAcc.vk_upload_mode = "video";
       } else if (plat === "youtube") {
         newAcc.yt_privacy = "public";
+        newAcc.yt_category_id = "22";
+        newAcc.yt_made_for_kids = false;
+        newAcc.yt_default_tags = "";
       }
       config.accounts[name] = newAcc;
       renderInstagramAccountsConfig();

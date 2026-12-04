@@ -229,17 +229,23 @@ class TestMultiplatformAndDedup(unittest.TestCase):
             ), patch("modules.publisher.prepare_meta_compliant_cover", return_value=cpath):
                 res = publish_youtube_short(
                     vpath,
-                    caption="Крутой момент дня",
+                    caption="Крутой момент дня #юмор",
                     client_id="cid",
                     client_secret="csec",
                     refresh_token="rtok",
                     privacy_status="unlisted",
+                    category_id="23",
                     cover_path=cpath,
+                    made_for_kids=True,
+                    default_tags="тренды, #юмор, клипы",
                 )
 
             self.assertEqual(res, "yt:ytShort99")
             self.assertIn("#Shorts", init_payloads[0]["snippet"]["title"])
+            self.assertEqual(init_payloads[0]["snippet"]["categoryId"], "23")
+            self.assertEqual(init_payloads[0]["snippet"]["tags"], ["Shorts", "юмор", "тренды", "клипы"])
             self.assertEqual(init_payloads[0]["status"]["privacyStatus"], "unlisted")
+            self.assertTrue(init_payloads[0]["status"]["selfDeclaredMadeForKids"])
 
             # Transient 503 during resumable init raises PublishTransientError
             with patch(
@@ -377,6 +383,14 @@ class TestMultiplatformAndDedup(unittest.TestCase):
                 self.assertEqual(ryt.status_code, 200)
                 self.assertEqual(ryt.json()["status"], "ok")
                 self.assertEqual(ryt.json()["channel_title"], "My Shorts")
+
+            r_html = client.get("/")
+            self.assertEqual(r_html.status_code, 200)
+            self.assertIn("yt-guide-details", r_html.text)
+            self.assertIn("yt_category_id", r_html.text)
+            self.assertIn("yt_made_for_kids", r_html.text)
+            self.assertIn("yt_default_tags", r_html.text)
+            self.assertIn("openVisualEditorForAccount", r_html.text)
 
     def test_audit_regressions_pause_menu_immediate_publish_and_data_stats(self):
         import asyncio

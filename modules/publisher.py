@@ -660,6 +660,8 @@ def publish_youtube_short(
     privacy_status: str = "public",
     category_id: str = "22",
     cover_path: Optional[Path] = None,
+    made_for_kids: bool = False,
+    default_tags: str = "",
 ) -> str:
     """
     Uploads a vertical short MP4 to YouTube Data API v3 as a YouTube Short via resumable upload.
@@ -683,16 +685,28 @@ def publish_youtube_short(
 
     import re as _re
     tags = ["Shorts"]
+    seen_tags = {"shorts"}
     tag_chars = len("Shorts")
+
+    def _push_tag(raw_tag: str) -> None:
+        nonlocal tag_chars
+        t = str(raw_tag or "").strip().lstrip("#")
+        if not t or len(tags) >= 15:
+            return
+        low = t.lower()
+        if low in seen_tags:
+            return
+        added_cost = len(t) + 3
+        if tag_chars + added_cost > 480:
+            return
+        tags.append(t)
+        seen_tags.add(low)
+        tag_chars += added_cost
+
     for ht in _re.findall(r"#([A-Za-z0-9_А-Яа-яёЁ]+)", clean_caption):
-        if ht.lower() != "shorts" and ht not in tags:
-            added_cost = len(ht) + 3
-            if tag_chars + added_cost > 480:
-                break
-            tags.append(ht)
-            tag_chars += added_cost
-        if len(tags) >= 15:
-            break
+        _push_tag(ht)
+    for dt in str(default_tags or "").split(","):
+        _push_tag(dt)
 
     privacy = privacy_status if privacy_status in ("public", "unlisted", "private") else "public"
     metadata = {
@@ -704,7 +718,7 @@ def publish_youtube_short(
         },
         "status": {
             "privacyStatus": privacy,
-            "selfDeclaredMadeForKids": False,
+            "selfDeclaredMadeForKids": bool(made_for_kids),
         },
     }
 
@@ -1350,6 +1364,8 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
         )
         yt_privacy = str(acc_dict.get("yt_privacy", "public")).strip().lower()
         yt_category = str(acc_dict.get("yt_category_id", "22")).strip()
+        yt_kids = bool(acc_dict.get("yt_made_for_kids", False))
+        yt_tags = str(acc_dict.get("yt_default_tags", "")).strip()
 
         if not (yt_client_id and yt_client_secret and yt_refresh_token):
             logger.warning(f"⚠️ YouTube OAuth2 credentials missing for {account_name} (YT_{sanitized_acc}_REFRESH_TOKEN)")
@@ -1368,6 +1384,8 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
                 privacy_status=yt_privacy,
                 category_id=yt_category,
                 cover_path=effective_cover,
+                made_for_kids=yt_kids,
+                default_tags=yt_tags,
             )
             now_str = datetime.datetime.now(timezone.utc).isoformat()
             update_video(vid_id, status="POSTED", ig_media_id=media_id, db_path=db_path)
