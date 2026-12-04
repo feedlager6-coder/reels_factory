@@ -168,7 +168,7 @@ def cleanup_volume_storage(force: bool = False) -> Dict[str, Any]:
                     from modules.database import get_db_connection
                     with get_db_connection() as conn:
                         rows = conn.execute(
-                            "SELECT status, rendered_path FROM videos WHERE status IN ('RENDERED', 'PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')"
+                            "SELECT status, rendered_path FROM videos WHERE status IN ('RENDERED', 'PROCESSING', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING', 'MANUAL_READY')"
                         ).fetchall()
                         for r in rows:
                             try:

@@ -74,6 +74,8 @@ def is_account_configured(account_name: str, cfg: Dict[str, Any]) -> bool:
     all_accounts = (cfg.get("accounts") or {}) if isinstance(cfg, dict) else {}
     raw_acc_dict = all_accounts.get(account_name)
     acc_dict = raw_acc_dict if isinstance(raw_acc_dict, dict) else {}
+    if str(acc_dict.get("delivery_mode", "api")).strip().lower() == "manual_tg":
+        return True
     creds = acc_dict.get("credentials") if isinstance(acc_dict.get("credentials"), dict) else {}
     platform = get_account_platform(account_name, cfg)
 

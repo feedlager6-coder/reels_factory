@@ -14,6 +14,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     BotCommand,
+    CopyTextButton,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -69,6 +70,7 @@ from modules.database import (
     purge_queue_scope,
     reject_all_pending,
     set_account_paused,
+    update_account_state,
     update_video,
 )
 from modules.publisher import (
@@ -645,6 +647,10 @@ def get_account_card_view(acc_name: str, cfg: Optional[Dict[str, Any]] = None) -
     pause_reason = str(acc_obj.get("pause_reason") or "").strip()
     uniq_on = bool(acc_obj.get("uniquify_enabled", True))
     mirror_on = bool(acc_obj.get("mirror_circle", False))
+    delivery_mode = str(acc_obj.get("delivery_mode", "api")).strip().lower()
+    hook_on = bool(acc_obj.get("hook_enabled", False))
+    if delivery_mode == "manual_tg":
+        key_st = "📱 Ручная доставка в Telegram (без API)"
     ppd = acc_obj["posts_per_day"]
     cap = acc_obj["default_caption"].strip()
     cap_preview = (cap[:60] + "…") if len(cap) > 60 else (cap or "не задана (подставит общий шаблон или AI)")
@@ -706,6 +712,21 @@ def get_account_card_view(acc_name: str, cfg: Optional[Dict[str, Any]] = None) -
                 callback_data=f"card_mirror_{acc_name}",
             )
         ])
+    if _cb_fits(f"card_delivery_{acc_name}"):
+        buttons.append([
+            _btn(
+                f"📤 Подача: {'📱 Вручную в ТГ' if delivery_mode == 'manual_tg' else '🤖 Авто (API)'}",
+                f"card_delivery_{acc_name}",
+                style="primary" if delivery_mode == "manual_tg" else None,
+            )
+        ])
+    if _cb_fits(f"card_hook_{acc_name}"):
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"🪝 Хук-заголовок 0–3с: {'ВКЛ ✅' if hook_on else 'ВЫКЛ'}",
+                callback_data=f"card_hook_{acc_name}",
+            )
+        ])
 
     row_opts: List[InlineKeyboardButton] = [
         InlineKeyboardButton(text=f"⚙️ Постов/день ({ppd})", callback_data="menu_posts")
@@ -759,7 +780,9 @@ def get_account_card_view(acc_name: str, cfg: Optional[Dict[str, Any]] = None) -
         f"  📅 В очереди: <b>{in_queue}</b> (ближ.: <code>{html.escape(str(next_sched_txt))}</code>)\n"
         f"  👀 На проверке: <b>{in_review}</b> · ⏳ Рендер: <b>{in_work}</b>\n"
         f"  ✅ Выложено сегодня: <b>{posted_today}/{ppd}</b> (всего: {posted_total}){fail_note}\n"
-        f"• <b>✨ Уникализация:</b> {'<b>ВКЛ</b> (микро-зум, цвет, скорость ±1.5%, свой кусок фона, без метаданных)' if uniq_on else '<b>ВЫКЛ</b>'}\n"
+        f"• <b>✨ Уникализация:</b> {'<b>ВКЛ</b> (микро-зум, цвет, скорость ±1.5%, смещение макета, свежий timestamp)' if uniq_on else '<b>ВЫКЛ</b>'}\n"
+        f"• <b>🪝 Хук-плашка 0–3с:</b> {'<b>ВКЛ</b> (заголовок удержания)' if hook_on else '<b>ВЫКЛ</b>'}\n"
+        f"• <b>📤 Способ выхода:</b> {'<b>📱 Вручную с телефона (доставка в Telegram)</b>' if delivery_mode == 'manual_tg' else '<b>🤖 Автопубликация по API</b>'}\n"
         f"• <b>🪞 Отзеркалить кружок:</b> {'<b>ВКЛ</b> (перевёрнут только кружок, текст плашки ровный)' if mirror_on else '<b>ВЫКЛ</b> (оригинальная ориентация)'}\n"
         f"• <b>✏️ Базовая подпись:</b> <i>{html.escape(cap_preview)}</i>\n"
     )
@@ -3180,6 +3203,31 @@ async def cb_account_card_action(callback: types.CallbackQuery):
             save_config(cfg)
             await callback.answer(f"Зеркало кружка: {'ВКЛ ✅' if nxt else 'ВЫКЛ'}")
             answered = True
+        elif raw.startswith("card_delivery_"):
+            acc = raw.removeprefix("card_delivery_")
+            if acc not in accs:
+                await callback.answer("Профиль не найден")
+                return
+            acc_cfg = accs[acc] if isinstance(accs[acc], dict) else {}
+            accs[acc] = acc_cfg
+            cur_dm = str(acc_cfg.get("delivery_mode", "api")).strip().lower()
+            nxt_dm = "manual_tg" if cur_dm != "manual_tg" else "api"
+            acc_cfg["delivery_mode"] = nxt_dm
+            save_config(cfg)
+            await callback.answer("📱 Доставка в ТГ (без API)" if nxt_dm == "manual_tg" else "🤖 Автопостинг (API)")
+            answered = True
+        elif raw.startswith("card_hook_"):
+            acc = raw.removeprefix("card_hook_")
+            if acc not in accs:
+                await callback.answer("Профиль не найден")
+                return
+            acc_cfg = accs[acc] if isinstance(accs[acc], dict) else {}
+            accs[acc] = acc_cfg
+            nxt = not bool(acc_cfg.get("hook_enabled", False))
+            acc_cfg["hook_enabled"] = nxt
+            save_config(cfg)
+            await callback.answer(f"Хук 0–3с: {'ВКЛ ✅' if nxt else 'ВЫКЛ'}")
+            answered = True
         elif raw.startswith("card_pause_"):
             acc = raw.removeprefix("card_pause_")
             if acc not in accs:
@@ -4208,6 +4256,53 @@ async def cb_publish_now(callback: types.CallbackQuery):
             await callback.answer(_safe_cb_err(e))
 
 
+@dp.callback_query(F.data.startswith("mark_posted_"))
+async def cb_mark_posted(callback: types.CallbackQuery):
+    if not _is_tg_admin(callback.from_user):
+        return
+    try:
+        vid_id = int(callback.data.removeprefix("mark_posted_"))
+        vid = get_video_by_id(vid_id)
+        if not vid:
+            await callback.answer("Ролик не найден", show_alert=True)
+            return
+        acc = vid.get("account_name") or "acc1"
+        update_video(vid_id, status="POSTED", ig_media_id="manual_tg")
+        update_account_state(acc, last_post_at=datetime.datetime.now(timezone.utc).isoformat())
+        rp = resolve_project_path(vid.get("rendered_path"))
+        if rp and rp.exists():
+            try:
+                rp.unlink(missing_ok=True)
+                rp.with_suffix(".thumb.jpg").unlink(missing_ok=True)
+            except Exception:
+                pass
+        if callback.message:
+            if callback.message.caption is not None:
+                old_cap = _fit_tg_html_escaped(callback.message.caption or "", 920)
+                try:
+                    await callback.message.edit_caption(
+                        caption=f"{old_cap}\n\n✅ <b>ОТМЕЧЕНО ОПУБЛИКОВАННЫМ</b>",
+                        reply_markup=None,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+            elif callback.message.text is not None:
+                old_txt = _fit_tg_html_escaped(callback.message.text or "", 3900)
+                try:
+                    await callback.message.edit_text(
+                        text=f"{old_txt}\n\n✅ <b>ОТМЕЧЕНО ОПУБЛИКОВАННЫМ</b>",
+                        reply_markup=None,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+        await callback.answer("✅ Отмечено! Файл удалён с диска.")
+    except Exception as e:
+        logger.error(f"Error in cb_mark_posted: {e}", exc_info=True)
+        await callback.answer(_safe_cb_err(e))
+
+
 @dp.callback_query(F.data.startswith("reject_"))
 async def cb_reject(callback: types.CallbackQuery):
     if not _is_tg_admin(callback.from_user):
@@ -4698,6 +4793,75 @@ async def handle_user_text(message: types.Message):
 
 
 # --- Core Function: Send Video For Review ---
+
+async def send_manual_delivery_to_telegram(
+    video_record: Dict[str, Any],
+    rendered_path: Path,
+    caption: str,
+    account_name: str,
+    platform: str,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Sends rendered MP4 + one-tap CopyTextButton caption to admin chat for manual phone upload
+    (avoids API compression & zero-view filters on fresh/restricted IG & YouTube accounts).
+    """
+    bot = _ensure_live_bot(get_bot())
+    admin_ids = get_admin_chat_ids()
+    if not bot or not admin_ids or not rendered_path or not rendered_path.exists():
+        return False
+
+    vid_id = int(video_record["id"])
+    badge = get_platform_badge(platform)
+    raw_cap = (caption or "").strip()
+    copy_snippet = raw_cap[:256]
+
+    rows: List[List[InlineKeyboardButton]] = []
+    if copy_snippet:
+        rows.append([
+            InlineKeyboardButton(
+                text="📋 Скопировать описание (256 симв.)" if len(raw_cap) > 256 else "📋 Скопировать описание",
+                copy_text=CopyTextButton(text=copy_snippet),
+            )
+        ])
+    rows.append([
+        _btn("✅ Я выложил", f"mark_posted_{vid_id}", style="success"),
+        _btn("🗑️ Удалить", f"reject_{vid_id}", style="danger"),
+    ])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+
+    size_mb = rendered_path.stat().st_size / (1024 * 1024)
+    msg_cap = (
+        f"📱 <b>Готов к выкладке вручную #{vid_id}</b> [{badge} <code>{html.escape(account_name)}</code>]\n"
+        f"<i>Сохрани видео на телефон, выложи с родного приложения (в IG включи «Высокое качество» и тренд-звук 1–2%), затем нажми «✅ Я выложил».</i>\n\n"
+    )
+    if raw_cap:
+        msg_cap += f"<code>{_fit_tg_html_escaped(raw_cap, 650)}</code>"
+
+    sent_any = False
+    for chat_id in admin_ids:
+        try:
+            if size_mb <= 49.0:
+                await bot.send_video(
+                    chat_id=chat_id,
+                    video=FSInputFile(rendered_path),
+                    caption=msg_cap[:1024],
+                    supports_streaming=True,
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
+            else:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"{msg_cap}\n\n⚠️ Файл ({size_mb:.1f} МБ) больше лимита Telegram Bot API 50 МБ — скачайте из веб-студии.",
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
+            sent_any = True
+        except Exception as e:
+            logger.warning(f"Failed manual delivery of #{vid_id} to {chat_id}: {e}")
+    return sent_any
+
 
 async def send_autopilot_forward_notice(bot: Bot, video_record: dict):
     """Notifies admin when a manually forwarded video finishes rendering under Autopilot."""

@@ -21,7 +21,7 @@ def check_technical_quality(video_path: Path) -> Tuple[bool, str]:
     Step 1 (Free / Always On):
     - Resolution 1080x1920
     - File size < 50 MB
-    - Duration 6 - 85 seconds
+    - Duration 3 - 85 seconds
     - Volume > -45 dB (volumedetect)
     - No solid black screen (blackdetect)
     """
@@ -100,12 +100,18 @@ def check_technical_quality(video_path: Path) -> Tuple[bool, str]:
 
 
 def generate_frame_grid_2x2(video_path: Path, output_image_path: Path) -> Path:
-    """Extracts 4 frames (at 20%, 40%, 60%, 80%) and combines them into a 2x2 grid."""
+    """Extracts 4 frames covering opening hook (0-3s), middle, and ending payoff into a 2x2 grid."""
     import tempfile
     ffmpeg_bin = get_ffmpeg_bin()
     dur = get_duration(video_path)
     safe_max_ts = max(0.0, dur - 0.5)
-    timestamps = [min(dur * r, safe_max_ts) for r in (0.20, 0.40, 0.60, 0.80)]
+    raw_ts = (
+        min(0.6, dur * 0.10),
+        min(2.5, dur * 0.28),
+        dur * 0.55,
+        max(0.5, dur - 0.8),
+    )
+    timestamps = [max(0.0, min(t, safe_max_ts)) for t in raw_ts]
 
     output_image_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp_frames_dir:
@@ -272,18 +278,64 @@ def run_ai_review(
         data["reason"] = str(data.get("reason") or ("Passed QA" if passed_val else "Flagged by AI review"))
         return data
     except Exception as e:
-        # Graceful fallback on AI error
+        # Fail closed to NEEDS_REVIEW on Gemini failure instead of pushing unreviewed videos to autopilot
         captions = cfg.get("default_captions") or ["Новое видео! 🔥"]
         return {
-            "passed": True,
+            "passed": False,
             "is_ad": False,
-            "reason": f"AI review failed ({e}), accepted with default caption",
+            "reason": f"AI review error ({e}) — sent to manual review",
             "caption": random.choice(captions),
             "ai_used": False,
         }
     finally:
         grid_path.unlink(missing_ok=True)
         audio_sample_path.unlink(missing_ok=True)
+
+
+def generate_hook_title(raw_video_path: Path, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Generates a short 2-6 word curiosity hook headline from raw speech via Gemini Flash (returns None if unavailable)."""
+    if cfg is None:
+        cfg = load_config()
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or not raw_video_path or not raw_video_path.exists():
+        return None
+    ai_cfg = cfg.get("ai_reviewer", {}) if isinstance(cfg, dict) else {}
+    model_name = ai_cfg.get("model", "gemini-2.5-flash")
+    tmp_aud = raw_video_path.parent / f".hook_aud_{uuid.uuid4().hex[:8]}.mp3"
+    try:
+        cmd_aud = [
+            get_ffmpeg_bin(), "-y",
+            "-threads", "1",
+            "-t", "30",
+            "-i", str(raw_video_path),
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+            str(tmp_aud),
+        ]
+        res = subprocess.run(cmd_aud, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        if res.returncode != 0 or not tmp_aud.exists() or tmp_aud.stat().st_size < 1000:
+            return None
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=20000))
+        with open(tmp_aud, "rb") as af:
+            aud_bytes = af.read()
+        prompt = (
+            "Послушай фрагмент речи и придумай ОДИН короткий цепляющий заголовок-хук на русском языке "
+            "(строго от 2 до 5 слов, максимум 42 символа, без кавычек и без хэштегов) для первых 3 секунд Reels/Shorts.\n"
+            "Верни строго JSON: {\"hook\": \"текст\"}"
+        )
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=[types.Part.from_bytes(data=aud_bytes, mime_type="audio/mp3"), prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        parsed = json.loads((resp.text or "").strip())
+        hook = str(parsed.get("hook") or "").strip().strip('"\'«»')
+        return hook[:48] if hook else None
+    except Exception:
+        return None
+    finally:
+        tmp_aud.unlink(missing_ok=True)
 
 
 def review_video(video_path: Path) -> Dict[str, Any]:

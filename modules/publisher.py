@@ -44,7 +44,9 @@ def _is_meta_transient_error(payload: Any, http_status: Optional[int] = None) ->
         if isinstance(err, dict):
             if err.get("is_transient") is True:
                 return True
-            if err.get("code") in (1, 2, 4, 17, 32, 613):
+            if err.get("error_subcode") == 2207078 or "2207078" in str(err.get("message", "")):
+                return True
+            if err.get("code") in (1, 2, 4, 9, 17, 32, 613):
                 return True
     return False
 
@@ -662,6 +664,7 @@ def publish_youtube_short(
     cover_path: Optional[Path] = None,
     made_for_kids: bool = False,
     default_tags: str = "",
+    append_shorts_to_title: bool = True,
 ) -> str:
     """
     Uploads a vertical short MP4 to YouTube Data API v3 as a YouTube Short via resumable upload.
@@ -674,8 +677,8 @@ def publish_youtube_short(
     file_size = video_path.stat().st_size
 
     clean_caption = (caption or "").replace("<", "").replace(">", "").strip()
-    title = _extract_video_title(clean_caption, max_len=100, default="New Short #Shorts")
-    if "#shorts" not in (title + " " + clean_caption).lower():
+    title = _extract_video_title(clean_caption, max_len=100, default="New Short")
+    if append_shorts_to_title and "#shorts" not in (title + " " + clean_caption).lower():
         if _utf16_len(title) + 8 <= 100:
             title = f"{title} #Shorts"
         else:
@@ -1258,6 +1261,34 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
         update_video(vid_id, status="APPROVED", error_msg=str(prep_err)[:300], db_path=db_path)
         return False
 
+    # Delivery mode: 'manual_tg' sends the ready MP4 + caption copy button to Telegram at the scheduled slot without API upload
+    delivery_mode = str(acc_dict.get("delivery_mode", "api")).strip().lower()
+    if delivery_mode == "manual_tg":
+        try:
+            from modules.bot_control import send_manual_delivery_to_telegram
+            sent_ok = await send_manual_delivery_to_telegram(
+                video_record=video_record,
+                rendered_path=rendered_path,
+                caption=caption,
+                account_name=account_name,
+                platform=platform,
+                cfg=cfg,
+            )
+            if sent_ok:
+                now_str = datetime.datetime.now(timezone.utc).isoformat()
+                update_video(vid_id, status="MANUAL_READY", db_path=db_path)
+                update_account_state(account_name, last_post_at=now_str, db_path=db_path)
+                logger.info(f"📱 [Manual Delivery] Video #{vid_id} ({account_name}) sent to Telegram for human mobile upload.")
+                return True
+            backoff_iso = (datetime.datetime.now(timezone.utc) + datetime.timedelta(minutes=10)).isoformat()
+            update_video(vid_id, status="APPROVED", scheduled_at=backoff_iso, error_msg="Telegram manual delivery failed", db_path=db_path)
+            return False
+        except Exception as man_err:
+            logger.warning(f"⚠️ [Manual Delivery] Failed sending #{vid_id}: {man_err}")
+            backoff_iso = (datetime.datetime.now(timezone.utc) + datetime.timedelta(minutes=10)).isoformat()
+            update_video(vid_id, status="APPROVED", scheduled_at=backoff_iso, error_msg=str(man_err)[:250], db_path=db_path)
+            return False
+
     # Branch cleanly by platform: VK Video/Clips & YouTube Shorts upload binary directly without public R2 URLs!
     if platform == "vk":
         vk_accs = [a for a in all_accounts.keys() if get_account_platform(a, cfg) == "vk"]
@@ -1373,6 +1404,15 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
             return False
 
         logger.info(f"📤 [Publisher/YouTube] Uploading Short #{vid_id} -> {account_name}...")
+        yt_explicit_cover: Optional[Path] = None
+        if video_record.get("cover_path"):
+            _cov_p = resolve_project_path(video_record.get("cover_path"))
+            if _cov_p and _cov_p.exists():
+                yt_explicit_cover = _cov_p
+        elif acc_dict.get("cover_path"):
+            _cov_p = resolve_project_path(acc_dict.get("cover_path"))
+            if _cov_p and _cov_p.exists():
+                yt_explicit_cover = _cov_p
         try:
             media_id = await asyncio.to_thread(
                 publish_youtube_short,
@@ -1383,9 +1423,10 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
                 refresh_token=yt_refresh_token,
                 privacy_status=yt_privacy,
                 category_id=yt_category,
-                cover_path=effective_cover,
+                cover_path=yt_explicit_cover,
                 made_for_kids=yt_kids,
                 default_tags=yt_tags,
+                append_shorts_to_title=bool(acc_dict.get("yt_shorts_in_title", False)),
             )
             now_str = datetime.datetime.now(timezone.utc).isoformat()
             update_video(vid_id, status="POSTED", ig_media_id=media_id, db_path=db_path)
@@ -1412,8 +1453,10 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
             raise
         except PublishTransientError as e:
             err_msg = str(e)
-            logger.warning(f"⏳ [Publisher/YouTube] Transient error (video #{vid_id} kept APPROVED): {err_msg}")
-            update_video(vid_id, status="APPROVED", error_msg=err_msg, db_path=db_path)
+            backoff_mins = 60 if any(k in err_msg.lower() for k in ("quota", "uploadlimit", "ratelimit", "dailylimit")) else 20
+            backoff_iso = (datetime.datetime.now(timezone.utc) + datetime.timedelta(minutes=backoff_mins)).isoformat()
+            logger.warning(f"⏳ [Publisher/YouTube] Transient error (video #{vid_id} backed off +{backoff_mins}m): {err_msg}")
+            update_video(vid_id, status="APPROVED", scheduled_at=backoff_iso, error_msg=err_msg, db_path=db_path)
             return False
         except PublishFatalError as e:
             err_msg = str(e)
@@ -1491,6 +1534,8 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
 
         def _is_trial_rejection(err_str: str) -> bool:
             el = err_str.lower()
+            if "2207078" in el:
+                return False
             return any(m in el for m in ("trial", "graduation", "2207075"))
 
         def _is_cover_rejection(err_str: str) -> bool:
@@ -1617,7 +1662,8 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
             try:
                 media_id = await _run_ig_upload_cascade(trial_params)
             except InstagramPublishError as tr_err:
-                if trial_params and _is_trial_rejection(str(tr_err)):
+                allow_trial_fallback = bool(acc_dict.get("trial_fallback_to_feed", True))
+                if trial_params and allow_trial_fallback and _is_trial_rejection(str(tr_err)):
                     logger.warning(
                         f"⚠️ [Publisher] Meta rejected Trial Reel for '{account_name}' ({tr_err}). Falling back to regular Reel..."
                     )
@@ -1685,8 +1731,10 @@ async def publish_due_video(video_record: Dict[str, Any], cfg: Dict[str, Any], d
 
     except InstagramTransientError as e:
         err_msg = str(e)
-        logger.warning(f"⏳ [Publisher] Transient Meta API error (video #{vid_id} kept APPROVED for retry, account NOT paused): {err_msg}")
-        update_video(vid_id, status="APPROVED", error_msg=err_msg, db_path=db_path)
+        backoff_mins = 180 if ("2207078" in err_msg or "code: 9" in err_msg.lower() or "rate" in err_msg.lower()) else 20
+        backoff_iso = (datetime.datetime.now(timezone.utc) + datetime.timedelta(minutes=backoff_mins)).isoformat()
+        logger.warning(f"⏳ [Publisher] Transient Meta API error (video #{vid_id} backed off +{backoff_mins}m, account NOT paused): {err_msg}")
+        update_video(vid_id, status="APPROVED", scheduled_at=backoff_iso, error_msg=err_msg, db_path=db_path)
         return False
 
     except InstagramPublishError as e:
@@ -1785,9 +1833,14 @@ async def run_publisher_cycle(db_path: Optional[Path] = None, cfg: Optional[Dict
                 skipped_list.append({"account": acc, "reason": "outside_active_hours", "hours": hours_str})
                 continue
 
-            # 4. Check daily posted limit
+            # 4. Check daily posted limit (counts both API POSTED and delivered MANUAL_READY slots)
             today_date_str = now_msk.strftime("%Y-%m-%d")
-            posted_today = get_daily_posted_count(account_name=acc, target_date=today_date_str, db_path=db_path)
+            posted_today = get_daily_posted_count(
+                account_name=acc,
+                target_date=today_date_str,
+                db_path=db_path,
+                include_manual_ready=True,
+            )
             if posted_today >= posts_per_day:
                 logger.info(f"🏆 Daily limit reached for '{acc}' ({posted_today}/{posts_per_day} posts).")
                 resched_overdue = await asyncio.to_thread(

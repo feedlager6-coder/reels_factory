@@ -325,11 +325,11 @@ def claim_video_for_publishing(video_id: int, db_path: Optional[Path] = None) ->
             return cur.rowcount == 1
 
 
-ACTIVE_QUEUE_STATUSES = ("NEW", "PROCESSING", "RENDERED", "QA_PASSED", "NEEDS_REVIEW", "APPROVED", "PUBLISHING")
+ACTIVE_QUEUE_STATUSES = ("NEW", "PROCESSING", "RENDERED", "QA_PASSED", "NEEDS_REVIEW", "APPROVED", "PUBLISHING", "MANUAL_READY")
 
 
 def count_active_queue(db_path: Optional[Path] = None) -> int:
-    """Returns count of active videos in queue ('NEW', 'PROCESSING', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING')."""
+    """Returns count of active videos in queue ('NEW', 'PROCESSING', 'RENDERED', 'QA_PASSED', 'NEEDS_REVIEW', 'APPROVED', 'PUBLISHING', 'MANUAL_READY')."""
     placeholders = ",".join(["?"] * len(ACTIVE_QUEUE_STATUSES))
     with get_db_connection(db_path) as conn:
         row = conn.execute(
@@ -678,7 +678,12 @@ def set_account_paused(account_name: str, is_paused: bool, reason: Optional[str]
     )
 
 
-def get_daily_posted_count(account_name: Optional[str] = None, target_date: Optional[str] = None, db_path: Optional[Path] = None) -> int:
+def get_daily_posted_count(
+    account_name: Optional[str] = None,
+    target_date: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    include_manual_ready: bool = False,
+) -> int:
     """Returns number of videos posted on the given date (default: today MSK YYYY-MM-DD), converting UTC timestamps to MSK."""
     if target_date is None:
         target_date = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
@@ -689,25 +694,26 @@ def get_daily_posted_count(account_name: Optional[str] = None, target_date: Opti
     except Exception:
         min_utc_iso = ""
 
+    status_filter = "status IN ('POSTED', 'MANUAL_READY')" if include_manual_ready else "status = 'POSTED'"
     with get_db_connection(db_path) as conn:
         if account_name and min_utc_iso:
             cur = conn.execute(
-                "SELECT updated_at FROM videos WHERE status = 'POSTED' AND account_name = ? AND updated_at >= ?",
+                f"SELECT updated_at FROM videos WHERE {status_filter} AND account_name = ? AND updated_at >= ?",
                 (account_name, min_utc_iso),
             )
         elif account_name:
             cur = conn.execute(
-                "SELECT updated_at FROM videos WHERE status = 'POSTED' AND account_name = ?",
+                f"SELECT updated_at FROM videos WHERE {status_filter} AND account_name = ?",
                 (account_name,),
             )
         elif min_utc_iso:
             cur = conn.execute(
-                "SELECT updated_at FROM videos WHERE status = 'POSTED' AND updated_at >= ?",
+                f"SELECT updated_at FROM videos WHERE {status_filter} AND updated_at >= ?",
                 (min_utc_iso,),
             )
         else:
             cur = conn.execute(
-                "SELECT updated_at FROM videos WHERE status = 'POSTED'"
+                f"SELECT updated_at FROM videos WHERE {status_filter}"
             )
         cnt = 0
         for r in cur.fetchall():
@@ -879,7 +885,7 @@ def purge_queue_scope(
     account_name: Optional[str] = None,
     platform: Optional[str] = None,
     cfg: Optional[Dict[str, Any]] = None,
-    statuses: Tuple[str, ...] = ("NEW", "PROCESSING", "RENDERED", "QA_PASSED", "NEEDS_REVIEW", "APPROVED"),
+    statuses: Tuple[str, ...] = ("NEW", "PROCESSING", "RENDERED", "QA_PASSED", "NEEDS_REVIEW", "APPROVED", "MANUAL_READY"),
     db_path: Optional[Path] = None,
 ) -> Dict[str, int]:
     """

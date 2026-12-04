@@ -1660,6 +1660,192 @@ class TestMultiplatformAndDedup(unittest.TestCase):
             finally:
                 self._cleanup_db(temp_db)
 
+    def test_phase0_antiban_renderer_reviewer_trial_yt_and_manual_tg_delivery(self):
+        import asyncio
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock, MagicMock
+        from modules.bot_control import cb_account_card_action, cb_mark_posted, get_account_card_view
+        from modules.database import add_video, get_db_connection as real_conn, get_video_by_id, init_db
+        from modules.publisher import InstagramPublishError, _is_meta_transient_error, publish_due_video
+        from modules.renderer import render_reel
+        from modules.reviewer import generate_frame_grid_2x2, run_ai_review
+
+        # 1) renderer: realistic creation_time, optional CRF/Main profile, hook_text PNG overlay, <=59.4s clamp
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            c, b, ban, out, m = tmp / "c.mp4", tmp / "b.mp4", tmp / "ban.mov", tmp / "o.mp4", tmp / "m.png"
+            for f in (c, b, ban):
+                f.write_bytes(b"0")
+            cmds = []
+            with patch("modules.renderer.get_duration", return_value=59.8), patch(
+                "modules.renderer.has_audio_stream", return_value=True
+            ), patch("modules.renderer.ensure_mask"), patch("modules.renderer.ensure_circle_shadow"), patch(
+                "modules.renderer.ensure_circle_border"
+            ), patch("modules.renderer.random.uniform", side_effect=[0.985, 0.0, 1.02, 1.03, 0.97, 0.0, 1.02, 1.02, 0.0, 1.0]), patch(
+                "modules.renderer.subprocess.run",
+                side_effect=lambda cmd, **kw: (cmds.append(cmd), SimpleNamespace(returncode=0, stderr=""))[1],
+            ):
+                render_reel(
+                    c, b, ban, output_path=out, mask_path=m,
+                    uniquify_enabled=True, crf=22, maxrate_kbps=4321, video_profile="main", hook_text="Смотри до конца!",
+                )
+            cmd = cmds[0]
+            cmd_str = " ".join(str(x) for x in cmd)
+            self.assertIn("-crf 22", cmd_str)
+            self.assertIn("-maxrate 4321k", cmd_str)
+            self.assertIn("-profile:v main", cmd_str)
+            self.assertIn("creation_time=", cmd_str)
+            self.assertIn("+bitexact", cmd_str)
+            fc = cmd[cmd.index("-filter_complex") + 1]
+            self.assertIn("enable='between(t,0,3.2)'", fc)
+            t_arg = float(cmd[cmd.index("-t") + 1])
+            self.assertLessEqual(t_arg, 59.5)
+
+        # 2) reviewer: fail-closed on AI error & opening hook frame sampling (0.6s, 2.5s, ...)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            grid_p = Path(tmpdir) / "g.jpg"
+            vp = Path(tmpdir) / "v.mp4"
+            vp.write_bytes(b"0")
+            ss_ts = []
+
+            def fake_subproc(cmd, **kw):
+                ss_ts.append(float(cmd[cmd.index("-ss") + 1]))
+                out_f = Path(cmd[-1])
+                from PIL import Image
+                Image.new("RGB", (100, 100)).save(out_f, "JPEG")
+                return SimpleNamespace(returncode=0)
+
+            with patch("modules.reviewer.get_duration", return_value=20.0), patch(
+                "modules.reviewer.subprocess.run", side_effect=fake_subproc
+            ):
+                generate_frame_grid_2x2(vp, grid_p)
+            self.assertEqual(ss_ts[:2], [0.6, 2.5])
+
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "fake_key"}), patch(
+                "modules.reviewer.load_config", return_value={"ai_reviewer": {"enabled": True}}
+            ), patch("modules.reviewer.generate_frame_grid_2x2", side_effect=RuntimeError("API timeout")):
+                ai_err_res = run_ai_review(vp)
+            self.assertFalse(ai_err_res["passed"])
+
+        # 3) publisher: Meta Code 9 / 2207078 is transient (does NOT pause account), strict trial_fallback_to_feed=False, YT skips IG global cover
+        self.assertTrue(_is_meta_transient_error({"error": {"code": 9, "error_subcode": 2207078, "message": "Limit"}}))
+        temp_db = self._make_temp_db()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            try:
+                init_db(temp_db)
+                v_mp4 = tmp / "man.mp4"
+                v_mp4.write_bytes(b"mp4-manual-data")
+                vid_ig = add_video(source_key="ph0_ig", raw_path="", account_name="acc1", status="APPROVED", db_path=temp_db)
+                vid_yt = add_video(source_key="ph0_yt", raw_path="", account_name="yt1", status="APPROVED", db_path=temp_db)
+                vid_man = add_video(source_key="ph0_man", raw_path="", account_name="acc_man", status="APPROVED", db_path=temp_db)
+                with real_conn(temp_db) as conn:
+                    for vid_x in (vid_ig, vid_yt, vid_man):
+                        conn.execute("UPDATE videos SET rendered_path=?, caption=? WHERE id=?", (str(v_mp4), "Заголовок ролика 🔥", vid_x))
+                    conn.commit()
+
+                cfg = {
+                    "accounts": {
+                        "acc1": {
+                            "platform": "instagram",
+                            "ig_reel_mode": "trial_auto",
+                            "trial_fallback_to_feed": False,
+                            "credentials": {"ig_user_id": "111", "access_token": "EAA1"},
+                        },
+                        "yt1": {
+                            "platform": "youtube",
+                            "yt_privacy": "public",
+                            "credentials": {"yt_client_id": "c", "yt_client_secret": "s", "yt_refresh_token": "r"},
+                        },
+                        "acc_man": {
+                            "platform": "instagram",
+                            "delivery_mode": "manual_tg",
+                            "hook_enabled": True,
+                        },
+                    }
+                }
+
+                @asynccontextmanager
+                async def fake_pub_url(_p):
+                    yield "https://cdn.example/ph0.mp4"
+
+                # strict trial_fallback_to_feed=False must NOT fall back to regular feed on 2207075
+                with patch("modules.publisher.is_r2_configured", return_value=True), patch(
+                    "modules.publisher.async_temp_public_video_url", side_effect=fake_pub_url
+                ), patch("modules.config.get_effective_cover_path", return_value=None), patch(
+                    "modules.publisher.send_telegram_alert", new=AsyncMock()
+                ), patch(
+                    "modules.publisher.publish_reel",
+                    side_effect=InstagramPublishError("Trial error 2207075"),
+                ) as m_pr:
+                    ok_tr = asyncio.run(publish_due_video(get_video_by_id(vid_ig, db_path=temp_db), cfg, db_path=temp_db))
+                self.assertFalse(ok_tr)
+                m_pr.assert_called_once()
+
+                # YouTube skips global cover when video_record & yt1 have no explicit cover_path
+                global_ig_cover = tmp / "ig_cover.jpg"
+                global_ig_cover.write_bytes(b"jpg")
+                with patch("modules.config.get_effective_cover_path", return_value=global_ig_cover), patch(
+                    "modules.publisher.send_telegram_alert", new=AsyncMock()
+                ), patch("modules.publisher.publish_youtube_short", return_value="yt:clean123") as m_yt:
+                    ok_yt = asyncio.run(publish_due_video(get_video_by_id(vid_yt, db_path=temp_db), cfg, db_path=temp_db))
+                self.assertTrue(ok_yt)
+                self.assertIsNone(m_yt.call_args[1]["cover_path"])
+                self.assertFalse(m_yt.call_args[1]["append_shorts_to_title"])
+
+                # delivery_mode == "manual_tg" delivers to Telegram with MANUAL_READY & preserves file until mark_posted
+                v_man_mp4 = tmp / "man_keep.mp4"
+                v_man_mp4.write_bytes(b"manual-keep-mp4")
+                with real_conn(temp_db) as conn:
+                    conn.execute("UPDATE videos SET rendered_path=? WHERE id=?", (str(v_man_mp4), vid_man))
+                    conn.commit()
+                fake_bot = SimpleNamespace(send_video=AsyncMock())
+                with patch("modules.bot_control.get_bot", return_value=fake_bot), patch(
+                    "modules.bot_control._ensure_live_bot", return_value=fake_bot
+                ), patch("modules.bot_control.get_admin_chat_ids", return_value=[12345]):
+                    ok_man = asyncio.run(publish_due_video(get_video_by_id(vid_man, db_path=temp_db), cfg, db_path=temp_db))
+                self.assertTrue(ok_man)
+                self.assertEqual(get_video_by_id(vid_man, db_path=temp_db)["status"], "MANUAL_READY")
+                self.assertTrue(v_man_mp4.exists())
+                sent_kb = fake_bot.send_video.call_args[1]["reply_markup"].inline_keyboard
+                self.assertIsNotNone(sent_kb[0][0].copy_text)
+                self.assertIn(f"mark_posted_{vid_man}", [b.callback_data for row in sent_kb for b in row])
+
+                # Bot mark_posted callback marks POSTED and unlinks file
+                cb_mp = SimpleNamespace(
+                    from_user=SimpleNamespace(id=1),
+                    data=f"mark_posted_{vid_man}",
+                    answer=AsyncMock(),
+                    message=SimpleNamespace(caption="📱", text=None, edit_caption=AsyncMock()),
+                )
+                with patch("modules.bot_control._is_tg_admin", return_value=True), patch(
+                    "modules.bot_control.get_video_by_id", side_effect=lambda i: get_video_by_id(i, db_path=temp_db)
+                ), patch(
+                    "modules.bot_control.update_video", side_effect=lambda vid, **kw: __import__("modules.database", fromlist=["update_video"]).update_video(vid, db_path=temp_db, **kw)
+                ), patch("modules.bot_control.update_account_state"):
+                    asyncio.run(cb_mark_posted(cb_mp))
+                self.assertEqual(get_video_by_id(vid_man, db_path=temp_db)["status"], "POSTED")
+                self.assertFalse(v_man_mp4.exists())
+
+                # Bot account card toggles delivery & hook cleanly
+                card_txt, card_kb = get_account_card_view("acc_man", cfg)
+                card_cbs = [b.callback_data for row in card_kb.inline_keyboard for b in row]
+                self.assertIn("card_delivery_acc_man", card_cbs)
+                self.assertIn("card_hook_acc_man", card_cbs)
+                cb_tog = SimpleNamespace(
+                    from_user=SimpleNamespace(id=1),
+                    data="card_delivery_acc_man",
+                    answer=AsyncMock(),
+                    message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock()),
+                )
+                with patch("modules.bot_control._is_tg_admin", return_value=True), patch(
+                    "modules.bot_control.load_config", return_value=cfg
+                ), patch("modules.bot_control.save_config"):
+                    asyncio.run(cb_account_card_action(cb_tog))
+                self.assertEqual(cfg["accounts"]["acc_man"]["delivery_mode"], "api")
+            finally:
+                self._cleanup_db(temp_db)
+
 
 if __name__ == "__main__":
     unittest.main()

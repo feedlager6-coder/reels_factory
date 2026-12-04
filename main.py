@@ -48,7 +48,7 @@ from modules.publisher import (
     send_telegram_alert,
 )
 from modules.renderer import RENDER_LOCK, get_duration, render_reel
-from modules.reviewer import review_video
+from modules.reviewer import generate_hook_title, review_video
 from modules.studio_ui import app as studio_app, cleanup_old_test_renders
 
 logger = get_logger("main")
@@ -199,6 +199,27 @@ async def render_worker_loop():
                 await asyncio.sleep(60)
                 continue
 
+            # Resolve optional 0-3.2s retention hook text and safer encoding quality
+            hook_text_val = None
+            if bool(acc_cfg.get("hook_enabled", False)):
+                hook_pool = acc_cfg.get("hook_texts")
+                if isinstance(hook_pool, list) and hook_pool:
+                    hook_text_val = str(random.choice(hook_pool) or "").strip() or None
+                elif isinstance(hook_pool, str) and hook_pool.strip():
+                    opts = [ln.strip() for ln in hook_pool.splitlines() if ln.strip()]
+                    if opts:
+                        hook_text_val = random.choice(opts)
+                if not hook_text_val:
+                    hook_text_val = await asyncio.to_thread(generate_hook_title, raw_path, cfg)
+
+            hq_encode = bool(acc_cfg.get("high_quality_encode", True))
+            uniq_on = bool(acc_cfg.get("uniquify_enabled", True))
+            eff_crf = int(acc_cfg.get("video_crf") or (23 if hq_encode else 25))
+            if uniq_on and hq_encode:
+                eff_crf = random.choice([max(20, eff_crf - 1), eff_crf, min(24, eff_crf + 1)])
+            eff_maxrate = random.randint(3900, 4400) if uniq_on else 4000
+            eff_profile = "main" if hq_encode else ""
+
             # Execute FFmpeg render in separate thread with timeout so hung FFmpeg never freezes worker
             t0 = time.time()
             async with RENDER_LOCK:
@@ -231,8 +252,12 @@ async def render_worker_loop():
                     loudness_threshold_db=float(acc_cfg.get("loudness_threshold_db", -28.0)),
                     end_fade_video=float(acc_cfg.get("end_fade_video", 0.4)),
                     end_fade_audio=float(acc_cfg.get("end_fade_audio", 0.4)),
-                    uniquify_enabled=bool(acc_cfg.get("uniquify_enabled", True)),
+                    uniquify_enabled=uniq_on,
                     mirror_circle=bool(acc_cfg.get("mirror_circle", False)),
+                    crf=eff_crf,
+                    maxrate_kbps=eff_maxrate,
+                    video_profile=eff_profile,
+                    hook_text=hook_text_val,
                 ),
                 timeout=300,
             )

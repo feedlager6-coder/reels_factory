@@ -1,15 +1,17 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
 import gc
 import os
 import random
 import re
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Dict, Optional, Tuple
-import asyncio
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from modules.config import get_ffmpeg_bin, get_ffprobe_bin, get_logger
 
@@ -330,6 +332,85 @@ def crop_white_borders_if_needed(circle_path: Path, temp_dir: Optional[Path] = N
     return circle_path
 
 
+def render_hook_overlay(hook_text: str, output_png_path: Path, canvas_w: int = 1080) -> Optional[Path]:
+    """Renders a crisp, high-contrast 0-3s retention hook badge PNG via Pillow (zero libfreetype needed)."""
+    clean_text = " ".join(str(hook_text or "").strip().split())
+    if not clean_text:
+        return None
+    clean_text = clean_text[:64]
+
+    font_candidates = [
+        str(PROJECT_ROOT / "assets" / "fonts" / "Inter-Bold.ttf"),
+        str(PROJECT_ROOT / "assets" / "fonts" / "DejaVuSans-Bold.ttf"),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+    ]
+    font = None
+    font_size = 44
+    for fp in font_candidates:
+        if Path(fp).exists():
+            try:
+                font = ImageFont.truetype(fp, font_size)
+                break
+            except Exception:
+                pass
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=font_size)
+        except TypeError:
+            font = ImageFont.load_default()
+
+    max_text_w = int(canvas_w * 0.78)
+    words = clean_text.split(" ")
+    lines = []
+    cur = ""
+    tmp_img = Image.new("RGBA", (10, 10))
+    tmp_draw = ImageDraw.Draw(tmp_img)
+    for w in words:
+        cand = f"{cur} {w}".strip()
+        bbox = tmp_draw.textbbox((0, 0), cand, font=font)
+        if (bbox[2] - bbox[0]) <= max_text_w or not cur:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+        if len(lines) >= 2:
+            break
+    if cur and len(lines) < 3:
+        lines.append(cur)
+    if not lines:
+        return None
+
+    line_heights = []
+    max_line_w = 0
+    for ln in lines:
+        bb = tmp_draw.textbbox((0, 0), ln, font=font)
+        max_line_w = max(max_line_w, bb[2] - bb[0])
+        line_heights.append(max(font_size, bb[3] - bb[1]))
+
+    pad_x, pad_y = 36, 22
+    line_gap = 10
+    box_w = min(canvas_w - 60, max_line_w + pad_x * 2)
+    box_h = sum(line_heights) + line_gap * max(0, len(lines) - 1) + pad_y * 2
+    img = Image.new("RGBA", (box_w + 16, box_h + 16), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((8, 8, box_w + 8, box_h + 8), radius=26, fill=(14, 16, 24, 215), outline=(255, 255, 255, 70), width=2)
+
+    y_cur = 8 + pad_y
+    for idx, ln in enumerate(lines):
+        bb = draw.textbbox((0, 0), ln, font=font)
+        lw = bb[2] - bb[0]
+        lx = 8 + (box_w - lw) // 2
+        draw.text((lx + 2, y_cur + 2), ln, font=font, fill=(0, 0, 0, 180))
+        draw.text((lx, y_cur), ln, font=font, fill=(255, 255, 255, 255))
+        y_cur += line_heights[idx] + line_gap
+
+    output_png_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(output_png_path, "PNG")
+    return output_png_path
+
+
 def render_reel(
     circle_path: Path,
     bg_path: Path,
@@ -359,6 +440,10 @@ def render_reel(
     end_fade_audio: float = 0.4,
     uniquify_enabled: bool = True,
     mirror_circle: bool = False,
+    crf: Optional[int] = None,
+    maxrate_kbps: Optional[int] = None,
+    video_profile: str = "",
+    hook_text: Optional[str] = None,
 ) -> Path:
     """
     Renders a finished Reel video using FFmpeg optimized for low-RAM cloud containers (512 MB+).
@@ -377,6 +462,8 @@ def render_reel(
 
     if uniquify_enabled:
         speed = random.uniform(0.985, 1.015)
+        if 1.0 < circle_dur <= 60.0 and (circle_dur / speed) > 59.4:
+            speed = max(speed, circle_dur / 59.4)
         crop_offset_x = random.randint(-15, 15)
         crop_offset_y = random.randint(-15, 15)
         brightness = random.uniform(-0.02, 0.02) - bg_dim
@@ -389,6 +476,9 @@ def render_reel(
         c_crop_expr = f"crop='min(iw,ih)*{c_zoom:.3f}':'min(iw,ih)*{c_zoom:.3f}'"
         c_eq_filter = f"eq=brightness={c_brightness:.3f}:contrast={c_contrast:.3f}:saturation={c_saturation:.3f},"
         noise_filter = ""
+        eff_circle_y = max(40, min(1920 - circle_size_even - 40, int(circle_y) + random.randint(-18, 18)))
+        eff_banner_y = max(20, min(1700, int(banner_y) + random.randint(-12, 12)))
+        eff_banner_scale = float(banner_scale) * random.uniform(0.96, 1.04)
     else:
         speed = 1.0
         crop_offset_x = 0
@@ -399,6 +489,9 @@ def render_reel(
         c_crop_expr = "crop='min(iw,ih)':'min(iw,ih)'"
         c_eq_filter = ""
         noise_filter = ""
+        eff_circle_y = int(circle_y)
+        eff_banner_y = int(banner_y)
+        eff_banner_scale = float(banner_scale)
 
     pts_mult = 1.0 / speed
     target_dur = circle_dur / speed
@@ -516,7 +609,7 @@ def render_reel(
     if shadow_input_idx is not None:
         c_pad = 60
         shadow_x = circle_x - c_pad
-        shadow_y = circle_y - c_pad
+        shadow_y = eff_circle_y - c_pad
         overlay_chain += (
             f"[{shadow_input_idx}:v]format=yuva420p[c_sh];"
             f"[{current_bg}][c_sh]overlay=x={shadow_x}:y={shadow_y}:eof_action=repeat[bg_sh];"
@@ -525,21 +618,32 @@ def render_reel(
 
     # Circle video overlaid onto running background, shortest=1 terminates when circle ends
     overlay_chain += (
-        f"[{current_bg}][c_raw]overlay=x={circle_x}:y={circle_y}:shortest=1[bg_c];"
+        f"[{current_bg}][c_raw]overlay=x={circle_x}:y={eff_circle_y}:shortest=1[bg_c];"
     )
     current_bg = "bg_c"
 
     if border_input_idx is not None:
         overlay_chain += (
             f"[{border_input_idx}:v]format=yuva420p[c_brd];"
-            f"[{current_bg}][c_brd]overlay=x={circle_x}:y={circle_y}:eof_action=repeat[bg_cb];"
+            f"[{current_bg}][c_brd]overlay=x={circle_x}:y={eff_circle_y}:eof_action=repeat[bg_cb];"
         )
         current_bg = "bg_cb"
 
+    # Optional 0-3.2s hook text PNG input
+    hook_png_path: Optional[Path] = None
+    hook_input_idx: Optional[int] = None
+    if hook_text and str(hook_text).strip():
+        tmp_hook = output_path.parent / f".hook_{uuid.uuid4().hex[:8]}.png"
+        if render_hook_overlay(str(hook_text).strip(), tmp_hook):
+            hook_png_path = tmp_hook
+            inputs.extend(["-threads", "1", "-loop", "1", "-framerate", "30", "-t", "3.4", "-i", str(hook_png_path)])
+            hook_input_idx = next_idx
+            next_idx += 1
+
     # 4. Banner overlay
-    banner_w = max(2, (int(1080 * banner_scale) // 2) * 2)
+    banner_w = max(2, (int(1080 * eff_banner_scale) // 2) * 2)
     banner_x = (1080 - banner_w) // 2 + banner_x_offset
-    if abs(banner_scale - 1.0) > 0.01:
+    if abs(eff_banner_scale - 1.0) > 0.01:
         banner_scale_filter = f"scale={banner_w}:-2,"
     else:
         banner_scale_filter = ""
@@ -549,11 +653,21 @@ def render_reel(
     else:
         video_fade_filter = ""
 
-    banner_chain = (
-        f"[3:v]{banner_scale_filter}fps=30,format=yuva420p,setsar=1[banner];"
-        f"[{current_bg}][banner]overlay=x={banner_x}:y={banner_y}:shortest=0"
-        f"{noise_filter}{video_fade_filter},format=yuv420p,setsar=1[vout]"
-    )
+    if hook_input_idx is not None:
+        hook_y = max(40, eff_circle_y - 145)
+        banner_chain = (
+            f"[3:v]{banner_scale_filter}fps=30,format=yuva420p,setsar=1[banner];"
+            f"[{current_bg}][banner]overlay=x={banner_x}:y={eff_banner_y}:shortest=0[bg_b];"
+            f"[{hook_input_idx}:v]format=yuva420p[hook_ov];"
+            f"[bg_b][hook_ov]overlay=x=(W-w)/2:y={hook_y}:enable='between(t,0,3.2)'"
+            f"{noise_filter}{video_fade_filter},format=yuv420p,setsar=1[vout]"
+        )
+    else:
+        banner_chain = (
+            f"[3:v]{banner_scale_filter}fps=30,format=yuva420p,setsar=1[banner];"
+            f"[{current_bg}][banner]overlay=x={banner_x}:y={eff_banner_y}:shortest=0"
+            f"{noise_filter}{video_fade_filter},format=yuv420p,setsar=1[vout]"
+        )
 
     v_filter = f"{bg_chain}{c_vid_chain}{overlay_chain}{banner_chain}"
 
@@ -609,6 +723,12 @@ def render_reel(
 
     enc_threads = os.getenv("FFMPEG_THREADS", "1")
     enc_preset = os.getenv("FFMPEG_PRESET", "ultrafast")
+    eff_crf = int(crf) if crf is not None else 25
+    eff_maxrate = int(maxrate_kbps) if maxrate_kbps is not None else 4000
+    eff_bufsize = eff_maxrate * 2
+    creation_dt = datetime.now(timezone.utc) - timedelta(minutes=random.randint(15, 240))
+    creation_iso = creation_dt.strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    profile_args = ["-profile:v", str(video_profile)] if video_profile else []
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -621,10 +741,11 @@ def render_reel(
         "-aspect", "9:16",
         "-t", f"{target_dur:.2f}",
         "-c:v", "libx264",
+        *profile_args,
         "-preset", enc_preset,
-        "-crf", "25",
-        "-maxrate", "4000k",
-        "-bufsize", "8000k",
+        "-crf", str(eff_crf),
+        "-maxrate", f"{eff_maxrate}k",
+        "-bufsize", f"{eff_bufsize}k",
         "-threads", enc_threads,
         "-x264-params", f"rc-lookahead=0:ref=1:bframes=0:subme=1:me=dia:threads={enc_threads}:lookahead-threads=0",
         "-pix_fmt", "yuv420p",
@@ -632,6 +753,10 @@ def render_reel(
         "-movflags", "+faststart",
         "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
         "-map_metadata", "-1",
+        "-metadata", f"creation_time={creation_iso}",
+        "-metadata:s:v:0", "handler_name=VideoHandler",
+        "-metadata:s:a:0", "handler_name=SoundHandler",
+        "-fflags", "+bitexact",
         str(output_path),
     ]
 
@@ -644,6 +769,12 @@ def render_reel(
             except OSError:
                 pass
         raise
+    finally:
+        if hook_png_path and hook_png_path.exists():
+            try:
+                hook_png_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     if proc.returncode != 0:
         if output_path.exists():
             try:

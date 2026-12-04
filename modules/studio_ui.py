@@ -666,6 +666,11 @@ _COPYABLE_ACCOUNT_KEYS = (
     "trim_start_silence",
     "uniquify_enabled",
     "mirror_circle",
+    "delivery_mode",
+    "hook_enabled",
+    "hook_texts",
+    "trial_fallback_to_feed",
+    "high_quality_encode",
     "posts_per_day",
     "active_hours",
     "jitter_minutes",
@@ -6455,9 +6460,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <input type="text" class="text-input js-hours-input" value="${escapeHtml(ytHours)}" placeholder="09:00-23:00">
               </div>
               <div class="input-group">
-                <div class="input-label">Разброс интервала (± мин)</div>
-                <input type="number" class="text-input js-jitter-input" min="0" max="180" value="${ytJitter}">
+                <div class="input-label">Способ подачи (анти-бан)</div>
+                <select class="text-input js-delivery-select">
+                  <option value="api" ${(acc.delivery_mode || "api") === "api" ? "selected" : ""}>🤖 Авто (YouTube Data API)</option>
+                  <option value="manual_tg" ${acc.delivery_mode === "manual_tg" ? "selected" : ""}>📱 Вручную в ТГ (с телефона)</option>
+                </select>
               </div>
+            </div>
+            <div class="input-group" style="margin-bottom: 12px; max-width: 240px;">
+              <div class="input-label">Разброс интервала (± мин)</div>
+              <input type="number" class="text-input js-jitter-input" min="0" max="180" value="${ytJitter}">
             </div>
 
             <div class="acc-grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
@@ -6518,6 +6530,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             config.accounts[accKey].yt_privacy = privEl.value;
             saveConfigSilently();
           };
+          const ytDelivEl = card.querySelector(".js-delivery-select");
+          if (ytDelivEl) {
+            ytDelivEl.onchange = () => {
+              config.accounts[accKey].platform = "youtube";
+              config.accounts[accKey].delivery_mode = ytDelivEl.value;
+              saveConfigSilently();
+            };
+          }
           const catEl = card.querySelector(".js-yt-cat-select");
           catEl.onchange = () => {
             config.accounts[accKey].platform = "youtube";
@@ -6574,6 +6594,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const currentToken = envVars[tokenKey] || envVars['IG_' + accKey.toUpperCase() + '_ACCESS_TOKEN'] || '';
         const currentUid = acc.instagram_account_id || acc.ig_user_id || envVars[uidKey] || envVars['IG_' + accKey.toUpperCase() + '_USER_ID'] || '';
         const igMode = (acc.ig_reel_mode || "regular").toLowerCase();
+        const igDelivery = (acc.delivery_mode || "api").toLowerCase();
+        const igTrialFallback = acc.trial_fallback_to_feed !== false;
         card.innerHTML = `
           <div class="ig-acc-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
             <div style="display: flex; align-items: center; gap: 8px;">
@@ -6597,8 +6619,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               </select>
             </div>
             <div class="input-group">
+              <div class="input-label">Способ подачи (анти-бан)</div>
+              <select class="text-input js-delivery-select">
+                <option value="api" ${igDelivery === "api" ? "selected" : ""}>🤖 Авто (Meta Graph API)</option>
+                <option value="manual_tg" ${igDelivery === "manual_tg" ? "selected" : ""}>📱 Вручную в ТГ (с телефона)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="acc-grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div class="input-group">
               <div class="input-label">Постов в день (суточная норма)</div>
               <input type="number" class="text-input js-ppd-input" min="1" max="100" value="${acc.posts_per_day || 3}">
+            </div>
+            <div class="input-group">
+              <div class="input-label">При отказе Trial у Meta</div>
+              <select class="text-input js-trial-fb-select">
+                <option value="true" ${igTrialFallback ? "selected" : ""}>Автовыкладка как обычный Reel</option>
+                <option value="false" ${!igTrialFallback ? "selected" : ""}>Строго только Trial (пауза при отказе)</option>
+              </select>
             </div>
           </div>
 
@@ -6629,6 +6668,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (igModeEl) {
           igModeEl.onchange = () => {
             config.accounts[accKey].ig_reel_mode = igModeEl.value;
+            saveConfigSilently();
+          };
+        }
+        const igDelivEl = card.querySelector(".js-delivery-select");
+        if (igDelivEl) {
+          igDelivEl.onchange = () => {
+            config.accounts[accKey].delivery_mode = igDelivEl.value;
+            saveConfigSilently();
+          };
+        }
+        const igTrialFbEl = card.querySelector(".js-trial-fb-select");
+        if (igTrialFbEl) {
+          igTrialFbEl.onchange = () => {
+            config.accounts[accKey].trial_fallback_to_feed = igTrialFbEl.value === "true";
             saveConfigSilently();
           };
         }
