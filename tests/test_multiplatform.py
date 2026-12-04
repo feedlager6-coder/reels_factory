@@ -488,6 +488,73 @@ class TestMultiplatformAndDedup(unittest.TestCase):
                 self.assertIn("test_bg_shared.mp4", res["copied_backgrounds"])
                 self.assertTrue((tmp / "data" / "uploads" / "backgrounds" / "yt1" / "test_bg_shared.mp4").exists())
 
+    def test_bot_platform_status_and_filtered_youtube_queue(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from modules.bot_control import get_account_card_view, get_status_view, show_approved_queue_list
+        from modules.database import add_video, get_db_connection as real_conn, init_db, update_video
+
+        temp_db = self._make_temp_db()
+        try:
+            init_db(temp_db)
+            v_ig = add_video(source_key="q_ig_only", raw_path="r1.mp4", account_name="acc1", status="APPROVED", db_path=temp_db)
+            update_video(v_ig, scheduled_at="2026-12-05T12:00:00+00:00", caption="IG video", db_path=temp_db)
+
+            cfg = {
+                "distribution_mode": "round_robin",
+                "accounts": {
+                    "acc1": {"platform": "instagram", "posts_per_day": 3},
+                    "yt1": {"platform": "youtube", "yt_privacy": "public", "posts_per_day": 3},
+                },
+            }
+            fake_accs = [
+                {"name": "acc1", "platform": "instagram", "badge": "📸 IG", "is_paused": False, "pause_reason": "", "posts_per_day": 3, "default_caption": "", "ig_reel_mode": "regular", "uniquify_enabled": True, "mirror_circle": False},
+                {"name": "yt1", "platform": "youtube", "badge": "▶️ YT", "is_paused": False, "pause_reason": "", "posts_per_day": 3, "default_caption": "", "yt_privacy": "public", "uniquify_enabled": True, "mirror_circle": False},
+            ]
+
+            with patch("modules.bot_control.load_config", return_value=cfg), patch(
+                "modules.bot_control.sync_and_get_accounts", return_value=fake_accs
+            ), patch(
+                "modules.bot_control.get_db_connection", side_effect=lambda *a, **kw: real_conn(temp_db)
+            ), patch("modules.bot_control.get_daily_posted_count", return_value=0), patch(
+                "modules.collector.is_account_configured", return_value=True
+            ):
+                # 1) Status shows per-platform breakdown and quick YouTube queue/crosspost buttons
+                st_txt, st_kb = get_status_view(cfg)
+                self.assertIn("По площадкам сейчас", st_txt)
+                self.assertIn("📸 Instagram: 📅 в очереди <b>1</b>", st_txt)
+                self.assertIn("▶️ YouTube: 📅 в очереди <b>0</b>", st_txt)
+                st_cbs = [b.callback_data for row in st_kb.inline_keyboard for b in row]
+                self.assertIn("queue_plat_youtube", st_cbs)
+                self.assertIn("enable_crosspost_mode", st_cbs)
+
+                # 2) Empty YouTube queue shows transparent diagnostics + crosspost CTA
+                msg_empty_yt = SimpleNamespace(answer=AsyncMock())
+                asyncio.run(show_approved_queue_list(msg_empty_yt, platform_filter="youtube"))
+                yt_empty_txt = msg_empty_yt.answer.call_args[0][0]
+                yt_empty_cbs = [b.callback_data for row in msg_empty_yt.answer.call_args[1]["reply_markup"].inline_keyboard for b in row]
+                self.assertIn("0 шт.", yt_empty_txt)
+                self.assertIn("enable_crosspost_mode", yt_empty_cbs)
+                self.assertIn("queue_plat_all", yt_empty_cbs)
+
+                # 3) Profile card for yt1 shows pipeline counts and queue_acc_yt1 button
+                yt_card_txt, yt_card_kb = get_account_card_view("yt1", cfg)
+                self.assertIn("Статус роликов профиля", yt_card_txt)
+                self.assertIn("queue_acc_yt1", [b.callback_data for row in yt_card_kb.inline_keyboard for b in row])
+
+                # 4) Once YouTube video is queued, YouTube filter shows only YouTube item and pubnow for it
+                v_yt = add_video(source_key="q_yt_item", raw_path="r2.mp4", account_name="yt1", platform="youtube", status="APPROVED", db_path=temp_db)
+                update_video(v_yt, scheduled_at="2026-12-05T13:00:00+00:00", caption="YT Short", db_path=temp_db)
+                msg_yt = SimpleNamespace(answer=AsyncMock())
+                asyncio.run(show_approved_queue_list(msg_yt, platform_filter="youtube"))
+                yt_txt = msg_yt.answer.call_args[0][0]
+                yt_cbs = [b.callback_data for row in msg_yt.answer.call_args[1]["reply_markup"].inline_keyboard for b in row]
+                self.assertIn(f"#{v_yt}", yt_txt)
+                self.assertNotIn(f"#{v_ig}", yt_txt)
+                self.assertIn(f"pubnow_{v_yt}", yt_cbs)
+        finally:
+            self._cleanup_db(temp_db)
+
     def test_audit_regressions_pause_menu_immediate_publish_and_data_stats(self):
         import asyncio
         import shutil

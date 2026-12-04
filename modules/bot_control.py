@@ -524,6 +524,35 @@ def get_platforms_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, Inlin
     return text, InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+def _get_account_pipeline_stats(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
+    """Returns per-account DB video counts (NEW, PROCESSING, NEEDS_REVIEW, APPROVED, POSTED, FAILED) and next scheduled time."""
+    if cfg is None:
+        cfg = load_config()
+    stats: Dict[str, Dict[str, Any]] = {}
+    try:
+        with get_db_connection() as conn:
+            rows = conn.execute(
+                "SELECT COALESCE(NULLIF(account_name, ''), 'acc1') AS acc, status, COUNT(*) AS cnt, MIN(scheduled_at) AS min_sched "
+                "FROM videos GROUP BY acc, status"
+            ).fetchall()
+        for r in rows:
+            acc = str(r["acc"] or "acc1")
+            st = str(r["status"] or "")
+            cnt = int(r["cnt"] or 0)
+            entry = stats.setdefault(
+                acc,
+                {"NEW": 0, "PROCESSING": 0, "NEEDS_REVIEW": 0, "APPROVED": 0, "POSTED": 0, "FAILED": 0, "next_scheduled_at": None},
+            )
+            entry[st] = entry.get(st, 0) + cnt
+            if st == "APPROVED" and r["min_sched"]:
+                cur_min = entry.get("next_scheduled_at")
+                if not cur_min or str(r["min_sched"]) < str(cur_min):
+                    entry["next_scheduled_at"] = r["min_sched"]
+    except Exception as e:
+        logger.warning(f"Failed reading per-account stats: {e}")
+    return stats
+
+
 def get_account_card_view(acc_name: str, cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKeyboardMarkup]:
     """Single-account plain-Russian control card for non-technical users."""
     if cfg is None:
@@ -543,11 +572,23 @@ def get_account_card_view(acc_name: str, cfg: Optional[Dict[str, Any]] = None) -
     ready = is_account_configured(acc_name, cfg)
     key_st = "✅ Ключ/токен подключён" if ready else "⚠️ Нет ключа (нажмите на настройку или откройте сайт)"
     pause_st = "⏸️ НА ПАУЗЕ (не публикует)" if acc_obj["is_paused"] else "✅ АКТИВЕН (публикует по расписанию)"
+    pause_reason = str(acc_obj.get("pause_reason") or "").strip()
     uniq_on = bool(acc_obj.get("uniquify_enabled", True))
     mirror_on = bool(acc_obj.get("mirror_circle", False))
     ppd = acc_obj["posts_per_day"]
     cap = acc_obj["default_caption"].strip()
     cap_preview = (cap[:60] + "…") if len(cap) > 60 else (cap or "не задана (подставит общий шаблон или AI)")
+
+    all_stats = _get_account_pipeline_stats(cfg)
+    acc_st = all_stats.get(acc_name, {})
+    in_work = int(acc_st.get("NEW", 0)) + int(acc_st.get("PROCESSING", 0))
+    in_review = int(acc_st.get("NEEDS_REVIEW", 0))
+    in_queue = int(acc_st.get("APPROVED", 0))
+    posted_total = int(acc_st.get("POSTED", 0))
+    failed_cnt = int(acc_st.get("FAILED", 0))
+    posted_today = get_daily_posted_count(account_name=acc_name)
+    next_sched = acc_st.get("next_scheduled_at")
+    next_sched_txt = format_scheduled_time_human(next_sched) if next_sched else "—"
 
     mode_desc = ""
     buttons: List[List[InlineKeyboardButton]] = []
@@ -603,6 +644,11 @@ def get_account_card_view(acc_name: str, cfg: Optional[Dict[str, Any]] = None) -
         row_opts.append(InlineKeyboardButton(text="✏️ Подпись профиля", callback_data=f"set_base_cap_{acc_name}"))
     buttons.append(row_opts)
 
+    if _cb_fits(f"queue_acc_{acc_name}"):
+        buttons.append([
+            InlineKeyboardButton(text=f"📅 Очередь профиля ({in_queue})", callback_data=f"queue_acc_{acc_name}"),
+        ])
+
     if _cb_fits(f"card_pause_{acc_name}"):
         buttons.append([
             InlineKeyboardButton(
@@ -615,13 +661,20 @@ def get_account_card_view(acc_name: str, cfg: Optional[Dict[str, Any]] = None) -
         InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status"),
     ])
 
+    pause_note = f"\n  <i>Причина паузы: {html.escape(pause_reason[:140])}</i>" if (acc_obj["is_paused"] and pause_reason) else ""
+    fail_note = f" · ⚠️ Ошибки: <b>{failed_cnt}</b>" if failed_cnt > 0 else ""
+
     text = (
         f"⚙️ <b>Настройки профиля {badge} <code>{html.escape(acc_name)}</code></b>\n\n"
         f"• <b>Подключение:</b> {key_st}\n"
-        f"• <b>Статус:</b> {pause_st}\n"
+        f"• <b>Статус:</b> {pause_st}{pause_note}\n"
         f"• <b>Лимит в день:</b> <b>{ppd}</b> роликов\n"
         f"• <b>Режим:</b> {mode_line}\n"
         f"  <i>{mode_desc}</i>\n"
+        f"• <b>📊 Статус роликов профиля:</b>\n"
+        f"  📅 В очереди: <b>{in_queue}</b> (ближ.: <code>{html.escape(str(next_sched_txt))}</code>)\n"
+        f"  👀 На проверке: <b>{in_review}</b> · ⏳ Рендер: <b>{in_work}</b>\n"
+        f"  ✅ Выложено сегодня: <b>{posted_today}/{ppd}</b> (всего: {posted_total}){fail_note}\n"
         f"• <b>✨ Уникализация:</b> {'<b>ВКЛ</b> (микро-зум, цвет, скорость ±1.5%, свой кусок фона, без метаданных)' if uniq_on else '<b>ВЫКЛ</b>'}\n"
         f"• <b>🪞 Отзеркалить кружок:</b> {'<b>ВКЛ</b> (перевёрнут только кружок, текст плашки ровный)' if mirror_on else '<b>ВЫКЛ</b> (оригинальная ориентация)'}\n"
         f"• <b>✏️ Базовая подпись:</b> <i>{html.escape(cap_preview)}</i>\n"
@@ -784,6 +837,7 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
 
     total_posted_today = get_daily_posted_count()
     total_target_today = sum(a["posts_per_day"] for a in accounts)
+    acc_stats = _get_account_pipeline_stats(cfg)
 
     with get_db_connection() as conn:
         rows = conn.execute("SELECT status, count(*) as cnt FROM videos GROUP BY status").fetchall()
@@ -799,6 +853,17 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
     approved_count = counts.get("APPROVED", 0)
     processing_count = counts.get("PROCESSING", 0)
 
+    # Aggregate pipeline counts per platform so IG/YT/VK status is visible at a glance
+    plat_totals: Dict[str, Dict[str, int]] = {}
+    for a in accounts:
+        p = a.get("platform") or get_account_platform(a["name"], cfg)
+        st = acc_stats.get(a["name"], {})
+        bucket = plat_totals.setdefault(p, {"APPROVED": 0, "NEEDS_REVIEW": 0, "WORK": 0, "POSTED": 0})
+        bucket["APPROVED"] += int(st.get("APPROVED", 0))
+        bucket["NEEDS_REVIEW"] += int(st.get("NEEDS_REVIEW", 0))
+        bucket["WORK"] += int(st.get("NEW", 0)) + int(st.get("PROCESSING", 0))
+        bucket["POSTED"] += int(st.get("POSTED", 0))
+
     msg = (
         f"📊 <b>Статус Reels Factory</b>\n\n"
         f"🌐 <b>Ваши площадки ({len(accounts)} акк.):</b> "
@@ -807,14 +872,25 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         f"🔄 <b>Распределение:</b> <code>{html.escape(dist_text)}</code>\n"
         f"📡 <b>Автосбор каналов:</b> <code>{html.escape(collect_text)}</code>\n"
         f"📈 <b>Выложено сегодня:</b> <b>{total_posted_today} из {total_target_today}</b> роликов\n\n"
-        f"<b>Что сейчас с роликами:</b>\n"
+        f"<b>Что сейчас с роликами (всего):</b>\n"
         f"• 📥 Ждут сборки (новые): <code>{counts.get('NEW', 0)}</code>\n"
         f"• ⏳ Рендерятся сейчас (PROCESSING): <b>{processing_count}</b>\n"
         f"• 👀 Ждут вашей проверки («🎬 На проверке»): <b>{needs_review_count}</b>\n"
-        f"• 📅 В расписании (выйдут сами): <b>{approved_count}</b>\n"
-        f"• ✅ Опубликовано всего: <code>{counts.get('POSTED', 0)}</code>\n"
-        f"• ❌ Отклонено: <code>{counts.get('REJECTED', 0)}</code> · ⚠️ Ошибки: <code>{counts.get('FAILED', 0)}</code>\n\n"
+        f"• 📅 В очереди на выход (выйдут сами): <b>{approved_count}</b>\n"
+        f"• ✅ Опубликовано всего: <code>{counts.get('POSTED', 0)}</code> · ⚠️ Ошибки: <code>{counts.get('FAILED', 0)}</code>\n\n"
     )
+    if len(plat_totals) > 1:
+        msg += "<b>По площадкам сейчас:</b>\n"
+        plat_names = [("instagram", "📸 Instagram"), ("youtube", "▶️ YouTube"), ("vk", "💙 VK")]
+        for pk, plabel in plat_names:
+            if pk in plat_totals:
+                pt = plat_totals[pk]
+                msg += (
+                    f"• {plabel}: 📅 в очереди <b>{pt['APPROVED']}</b> · "
+                    f"👀 проверка <b>{pt['NEEDS_REVIEW']}</b> · ⏳ рендер {pt['WORK']} · ✅ всего {pt['POSTED']}\n"
+                )
+        msg += "\n"
+
     if active_render_rows:
         msg += "⏳ <b>Сейчас в работе (рендер):</b>\n"
         for rr in active_render_rows:
@@ -829,34 +905,59 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
         for ar in approved_rows:
             ar_id = ar["id"]
             ar_acc = ar["account_name"] or "acc1"
+            ar_badge = get_platform_badge(get_account_platform(ar_acc, cfg))
             ar_time = format_scheduled_time_human(ar["scheduled_at"])
-            ar_cap = (ar["caption"] or "—")[:30]
-            msg += f"• <b>#{ar_id}</b> [<code>{html.escape(str(ar_acc))}</code>]: <b>{html.escape(str(ar_time))}</b>\n  <i>«{html.escape(ar_cap)}...»</i>\n"
+            ar_cap = (ar["caption"] or "—")[:28]
+            msg += f"• <b>#{ar_id}</b> [{ar_badge} <code>{html.escape(str(ar_acc))}</code>]: <b>{html.escape(str(ar_time))}</b> — <i>«{html.escape(ar_cap)}»</i>\n"
         msg += "\n"
 
     from modules.collector import is_account_configured
 
-    msg += f"👥 <b>Аккаунты ({len(accounts)} шт. — нажмите «🌐 Площадки», чтобы настроить любой):</b>\n"
+    msg += f"👥 <b>По каждому профилю ({len(accounts)} шт.):</b>\n"
 
     plats_present = set()
+    empty_ready_accs: List[str] = []
     shown_status_accs = 0
     for a in accounts[:25]:
         state_icon = "⏸️ Пауза" if a["is_paused"] else "✅"
         plat = a.get("platform") or get_account_platform(a["name"], cfg)
         plats_present.add(plat)
         badge = a.get("badge") or get_platform_badge(plat)
-        ready_mark = "" if is_account_configured(a["name"], cfg) else " ⚠️ нет ключа"
+        configured = is_account_configured(a["name"], cfg)
+        ready_mark = "" if configured else " ⚠️ нет ключа"
         mode_lbl = _format_account_mode_label(a, cfg)
-        cap_val = a["default_caption"]
-        cap_hint = f" | «{cap_val[:18]}…»" if cap_val else ""
         posted_acc = get_daily_posted_count(account_name=a["name"])
-        acc_line = f"• {badge} <code>{html.escape(a['name'])}</code> [{mode_lbl}]: {state_icon}{ready_mark} · <b>{posted_acc}/{a['posts_per_day']}</b>/д{html.escape(cap_hint)}\n"
-        if len(msg) + len(acc_line) > 3620:
+        st = acc_stats.get(a["name"], {})
+        q_acc = int(st.get("APPROVED", 0))
+        rev_acc = int(st.get("NEEDS_REVIEW", 0))
+        wrk_acc = int(st.get("NEW", 0)) + int(st.get("PROCESSING", 0))
+        next_s = format_scheduled_time_human(st.get("next_scheduled_at")) if st.get("next_scheduled_at") else "—"
+        if configured and not a["is_paused"] and (q_acc + rev_acc + wrk_acc) == 0:
+            empty_ready_accs.append(a["name"])
+        acc_line = (
+            f"• {badge} <code>{html.escape(a['name'])}</code> [{mode_lbl}]: {state_icon}{ready_mark} · "
+            f"📅 очер.: <b>{q_acc}</b> · 👀 пров.: {rev_acc} · ✅ сегодня: <b>{posted_acc}/{a['posts_per_day']}</b>"
+            + (f" (ближ.: {html.escape(str(next_s))})" if q_acc > 0 else "")
+            + "\n"
+        )
+        if len(msg) + len(acc_line) > 3560:
             break
         msg += acc_line
         shown_status_accs += 1
     if len(accounts) > shown_status_accs:
         msg += f"<i>... и ещё {len(accounts) - shown_status_accs} профилей</i>\n"
+
+    if empty_ready_accs and (approved_count + needs_review_count + processing_count) > 0:
+        empty_str = ", ".join(f"<code>{html.escape(n)}</code>" for n in empty_ready_accs[:3])
+        if dist_mode != "crosspost_platforms":
+            msg += (
+                f"\n💡 <b>Почему у {empty_str} пока 0 роликов:</b> текущая очередь набралась раньше, "
+                f"и включён режим «По очереди». Включите <b>«🌐 Кросспост»</b> или перешлите новый кружок — он попадёт и туда!\n"
+            )
+        else:
+            msg += (
+                f"\n💡 <i>По {empty_str} очередь пока пуста — перешлите новый кружок боту или нажмите «📥 Собрать кружки сейчас», чтобы наполнить все активные площадки.</i>\n"
+            )
     if "vk" not in plats_present or "youtube" not in plats_present:
         msg += "\n💡 <i>Чтобы добавить VK Видео или YouTube Shorts, нажмите «🌐 Площадки» ниже.</i>\n"
 
@@ -878,9 +979,20 @@ def get_status_view(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, InlineKe
             InlineKeyboardButton(text=f"👀 На проверке ({needs_review_count})", callback_data="view_reviews"),
             InlineKeyboardButton(text="🗑️ Отклонить все", callback_data="reject_all_pending"),
         ])
-    if approved_count > 0:
+    queue_row: List[InlineKeyboardButton] = []
+    if approved_count > 0 or len(plat_totals) > 1:
+        queue_row.append(InlineKeyboardButton(text=f"📅 Очередь выхода ({approved_count})", callback_data="view_approved_queue"))
+    if yt_cnt > 0:
+        yt_q_cnt = plat_totals.get("youtube", {}).get("APPROVED", 0)
+        queue_row.append(InlineKeyboardButton(text=f"▶️ YouTube ({yt_q_cnt})", callback_data="queue_plat_youtube"))
+    if vk_cnt > 0:
+        vk_q_cnt = plat_totals.get("vk", {}).get("APPROVED", 0)
+        queue_row.append(InlineKeyboardButton(text=f"💙 VK ({vk_q_cnt})", callback_data="queue_plat_vk"))
+    if queue_row:
+        buttons.append(queue_row)
+    if empty_ready_accs and dist_mode != "crosspost_platforms" and len(plat_totals) > 1:
         buttons.append([
-            InlineKeyboardButton(text=f"📅 Очередь выхода ({approved_count})", callback_data="view_approved_queue"),
+            InlineKeyboardButton(text="🌐 Включить Кросспост (IG + VK + YT)", callback_data="enable_crosspost_mode"),
         ])
     if autopilot and not collect_enabled:
         buttons.append([
@@ -975,44 +1087,159 @@ async def show_needs_review_list(target: types.Message | types.CallbackQuery):
             await target.answer(err_msg, parse_mode="HTML")
 
 
-async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
-    """Displays scheduled APPROVED videos waiting for publication, neatly grouped by publication day (MSK)."""
+def _build_queue_platform_filter_row(
+    cfg: Dict[str, Any],
+    plat_counts: Dict[str, int],
+    total_count: int,
+    active_plat: str = "all",
+    account_filter: Optional[str] = None,
+) -> Optional[List[InlineKeyboardButton]]:
+    """Builds 1-tap platform filter row for the Telegram queue view when multiple platforms exist."""
+    accounts = sync_and_get_accounts(cfg)
+    present = []
+    for p_key, p_lbl in (("instagram", "📸 IG"), ("youtube", "▶️ YT"), ("vk", "💙 VK")):
+        has_acc = any((a.get("platform") or get_account_platform(a["name"], cfg)) == p_key for a in accounts)
+        if has_acc or plat_counts.get(p_key, 0) > 0:
+            present.append((p_key, p_lbl))
+    if len(present) <= 1 and not account_filter:
+        return None
+    row: List[InlineKeyboardButton] = []
+    all_mark = "• " if (active_plat == "all" and not account_filter) else ""
+    row.append(InlineKeyboardButton(text=f"{all_mark}🌐 Все ({total_count})", callback_data="queue_plat_all"))
+    for p_key, p_lbl in present:
+        mark = "• " if (active_plat == p_key and not account_filter) else ""
+        cnt = plat_counts.get(p_key, 0)
+        row.append(InlineKeyboardButton(text=f"{mark}{p_lbl} ({cnt})", callback_data=f"queue_plat_{p_key}"))
+    return row
+
+
+async def show_approved_queue_list(
+    target: types.Message | types.CallbackQuery,
+    platform_filter: str = "all",
+    account_filter: Optional[str] = None,
+    edit_in_place: bool = False,
+):
+    """Displays scheduled APPROVED videos waiting for publication, with per-platform filtering and clear YouTube/VK/IG status."""
     try:
         cfg = load_config()
+        norm_plat = str(platform_filter or "all").lower()
+        if norm_plat not in ("all", "instagram", "youtube", "vk"):
+            norm_plat = "all"
+
         with get_db_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM videos WHERE status = 'APPROVED' ORDER BY scheduled_at ASC LIMIT 60"
+            all_approved_rows = conn.execute(
+                "SELECT * FROM videos WHERE status = 'APPROVED' ORDER BY scheduled_at ASC LIMIT 200"
+            ).fetchall()
+            pending_rows = conn.execute(
+                "SELECT id, account_name, status FROM videos WHERE status IN ('NEW', 'PROCESSING') ORDER BY id ASC LIMIT 50"
+            ).fetchall()
+            review_rows = conn.execute(
+                "SELECT id, account_name FROM videos WHERE status = 'NEEDS_REVIEW' ORDER BY id ASC LIMIT 50"
             ).fetchall()
 
-        if not rows:
-            with get_db_connection() as conn:
-                pending_render = conn.execute(
-                    "SELECT id, status FROM videos WHERE status IN ('NEW', 'PROCESSING') ORDER BY id ASC LIMIT 5"
-                ).fetchall()
-                rev_cnt = conn.execute(
-                    "SELECT COUNT(*) as cnt FROM videos WHERE status = 'NEEDS_REVIEW'"
-                ).fetchone()["cnt"]
-            extra_lines = ""
-            if pending_render:
-                ids_str = ", ".join(f"#{r['id']}" for r in pending_render)
-                extra_lines += f"\n⏳ Сейчас рендерятся: <b>{ids_str}</b> (результат придёт через ~30–60 сек)."
-            if rev_cnt > 0:
-                extra_lines += f"\n📋 Ожидают вашей проверки: <b>{rev_cnt} шт.</b> (раздел «🎬 На проверке»)."
-            text = (
-                "🎉 <b>Очередь публикаций (APPROVED) пуста!</b>\n\n"
-                "Нет роликов, запланированных к автоматическому выходу."
-                f"{extra_lines or ' Одобрите ролики из раздела «📋 На проверке» или перешлите кружок в чат.'}"
-            )
-            btns = []
-            if rev_cnt > 0:
-                btns.append([InlineKeyboardButton(text=f"📋 На проверке ({rev_cnt})", callback_data="view_reviews")])
-            btns.append([InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status")])
-            kb = InlineKeyboardMarkup(inline_keyboard=btns)
+        all_items = [dict(r) for r in all_approved_rows]
+        plat_counts: Dict[str, int] = {"instagram": 0, "youtube": 0, "vk": 0}
+        for item in all_items:
+            p = get_account_platform(item.get("account_name") or "acc1", cfg)
+            plat_counts[p] = plat_counts.get(p, 0) + 1
+
+        if account_filter:
+            filtered_rows = [it for it in all_items if (it.get("account_name") or "acc1") == account_filter]
+        elif norm_plat != "all":
+            filtered_rows = [it for it in all_items if get_account_platform(it.get("account_name") or "acc1", cfg) == norm_plat]
+        else:
+            filtered_rows = all_items
+
+        display_rows = filtered_rows[:60]
+
+        async def _reply_queue(msg_text: str, reply_kb: InlineKeyboardMarkup) -> None:
             if isinstance(target, types.CallbackQuery):
-                await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+                if edit_in_place and target.message:
+                    try:
+                        await target.message.edit_text(msg_text, reply_markup=reply_kb, parse_mode="HTML")
+                        await target.answer()
+                        return
+                    except Exception:
+                        pass
+                await target.message.answer(msg_text, reply_markup=reply_kb, parse_mode="HTML")
                 await target.answer()
             else:
-                await target.answer(text, reply_markup=kb, parse_mode="HTML")
+                await target.answer(msg_text, reply_markup=reply_kb, parse_mode="HTML")
+
+        plat_labels = {"instagram": "📸 Instagram", "youtube": "▶️ YouTube Shorts", "vk": "💙 VK"}
+        scope_title = (
+            f"профиль <code>{html.escape(account_filter)}</code>"
+            if account_filter
+            else (plat_labels.get(norm_plat, "Все площадки") if norm_plat != "all" else "Все площадки")
+        )
+        summary_line = (
+            f"📸 IG: <b>{plat_counts.get('instagram', 0)}</b> · "
+            f"▶️ YouTube: <b>{plat_counts.get('youtube', 0)}</b> · "
+            f"💙 VK: <b>{plat_counts.get('vk', 0)}</b>\n"
+        )
+
+        if not display_rows:
+            def _matches_scope(acc_val: Optional[str]) -> bool:
+                acc_s = acc_val or "acc1"
+                if account_filter:
+                    return acc_s == account_filter
+                if norm_plat != "all":
+                    return get_account_platform(acc_s, cfg) == norm_plat
+                return True
+
+            pending_scoped = [dict(r) for r in pending_rows if _matches_scope(r["account_name"])]
+            review_scoped = [dict(r) for r in review_rows if _matches_scope(r["account_name"])]
+            dist_mode = get_distribution_mode(cfg)
+            acc_stats = _get_account_pipeline_stats(cfg)
+            scoped_posted = sum(
+                int(acc_stats.get(a["name"], {}).get("POSTED", 0))
+                for a in sync_and_get_accounts(cfg)
+                if _matches_scope(a["name"])
+            )
+
+            extra_lines = ""
+            if pending_scoped:
+                ids_str = ", ".join(f"#{r['id']}" for r in pending_scoped[:5])
+                extra_lines += f"\n⏳ Сейчас рендерятся: <b>{ids_str}</b> (результат придёт через ~30–60 сек)."
+            if review_scoped:
+                extra_lines += f"\n👀 Ждут вашей проверки: <b>{len(review_scoped)} шт.</b> (раздел «🎬 На проверке»)."
+            if scoped_posted > 0:
+                extra_lines += f"\n✅ Уже опубликовано: <b>{scoped_posted}</b> рол."
+
+            why_hint = ""
+            if (norm_plat != "all" or account_filter) and len(all_items) > 0:
+                if dist_mode != "crosspost_platforms":
+                    why_hint = (
+                        "\n\n💡 <b>Почему здесь пусто, когда в другой площадке есть ролики:</b>\n"
+                        "Эта очередь собиралась раньше или включён режим <b>«По очереди»</b>.\n"
+                        "Нажмите <b>«🌐 Включить Кросспост»</b> ниже или перешлите новый кружок боту — новые ролики автоматически пойдут сюда тоже."
+                    )
+                else:
+                    why_hint = (
+                        "\n\n💡 <i>Режим Кросспост уже включён — перешлите новый кружок или нажмите «📥 Собрать кружки сейчас», чтобы наполнить и эту площадку.</i>"
+                    )
+            elif not extra_lines:
+                why_hint = "\nОдобрите ролики из раздела «📋 На проверке» или перешлите кружок в чат."
+
+            text = (
+                f"📋 <b>Очередь ({scope_title}): 0 шт.</b>\n"
+                f"{summary_line}\n"
+                f"Здесь пока нет роликов, запланированных к автоматическому выходу."
+                f"{extra_lines}{why_hint}"
+            )
+            btns: List[List[InlineKeyboardButton]] = []
+            filt_row = _build_queue_platform_filter_row(cfg, plat_counts, len(all_items), active_plat=norm_plat, account_filter=account_filter)
+            if filt_row:
+                btns.append(filt_row)
+            if review_scoped:
+                btns.append([InlineKeyboardButton(text=f"📋 На проверке ({len(review_rows)})", callback_data="view_reviews")])
+            if (norm_plat != "all" or account_filter) and dist_mode != "crosspost_platforms":
+                btns.append([InlineKeyboardButton(text="🌐 Включить Кросспост (IG + VK + YT)", callback_data="enable_crosspost_mode")])
+            btns.append([
+                InlineKeyboardButton(text="📥 Собрать кружки сейчас", callback_data="trigger_collect"),
+                InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status"),
+            ])
+            await _reply_queue(text, InlineKeyboardMarkup(inline_keyboard=btns))
             return
 
         months = [
@@ -1022,8 +1249,7 @@ async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
         now_msk = get_now_msk()
         groups: Dict[str, List[Dict[str, Any]]] = {}
 
-        for r in rows:
-            v = dict(r)
+        for v in display_rows:
             sched_str = v.get("scheduled_at")
             if sched_str:
                 try:
@@ -1053,8 +1279,11 @@ async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
                 groups[day_header] = []
             groups[day_header].append(v)
 
-        total_count = len(rows)
-        text = f"📋 <b>Очередь к публикации ({total_count} шт.):</b>\n\n"
+        total_filtered = len(filtered_rows)
+        text = (
+            f"📋 <b>Очередь к публикации ({scope_title}: {total_filtered} шт.):</b>\n"
+            f"{summary_line}\n"
+        )
 
         queue_truncated = False
         for day_title, vids in groups.items():
@@ -1082,33 +1311,29 @@ async def show_approved_queue_list(target: types.Message | types.CallbackQuery):
         if queue_truncated:
             text += "\n<i>... часть очереди скрыта (лимит сообщения)</i>"
 
-        buttons = []
-        # Instant publish for the earliest video
-        first_vid = dict(rows[0])
+        buttons: List[List[InlineKeyboardButton]] = []
+        filt_row = _build_queue_platform_filter_row(cfg, plat_counts, len(all_items), active_plat=norm_plat, account_filter=account_filter)
+        if filt_row:
+            buttons.append(filt_row)
+
+        first_vid = display_rows[0]
         first_id = first_vid["id"]
         buttons.append([
             InlineKeyboardButton(text=f"🚀 Опубликовать #{first_id} прямо сейчас", callback_data=f"pubnow_{first_id}")
         ])
 
-        # If few videos, show individual cancel buttons
-        if len(rows) <= 3:
-            for r in rows:
-                vid = dict(r)
+        if len(display_rows) <= 3:
+            for vid in display_rows:
                 buttons.append([
                     InlineKeyboardButton(text=f"❌ Отменить #{vid['id']}", callback_data=f"reject_{vid['id']}")
                 ])
 
+        refresh_cb = f"queue_acc_{account_filter}" if (account_filter and _cb_fits(f"queue_acc_{account_filter}")) else (f"queue_plat_{norm_plat}" if norm_plat != "all" else "view_approved_queue")
         buttons.append([
-            InlineKeyboardButton(text="🔄 Обновить", callback_data="view_approved_queue"),
+            InlineKeyboardButton(text="🔄 Обновить", callback_data=refresh_cb),
             InlineKeyboardButton(text="📊 Статус", callback_data="refresh_status"),
         ])
-        kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-
-        if isinstance(target, types.CallbackQuery):
-            await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
-            await target.answer()
-        else:
-            await target.answer(text, reply_markup=kb, parse_mode="HTML")
+        await _reply_queue(text, InlineKeyboardMarkup(inline_keyboard=buttons))
     except Exception as e:
         logger.error(f"Error in show_approved_queue_list: {e}", exc_info=True)
         err_msg = f"⚠️ Ошибка очереди: {html.escape(str(e))}"
@@ -1733,6 +1958,51 @@ async def cmd_queue(target: types.Message | types.CallbackQuery):
         return
     _clear_waiting_inputs(target.from_user.id)
     await show_approved_queue_list(target)
+
+
+@dp.callback_query(F.data.startswith("queue_plat_"))
+async def cb_queue_platform(callback: types.CallbackQuery):
+    if not _is_tg_admin(callback.from_user):
+        return
+    _clear_waiting_inputs(callback.from_user.id)
+    plat = callback.data.removeprefix("queue_plat_")
+    await show_approved_queue_list(callback, platform_filter=plat, edit_in_place=True)
+
+
+@dp.callback_query(F.data.startswith("queue_acc_"))
+async def cb_queue_account(callback: types.CallbackQuery):
+    if not _is_tg_admin(callback.from_user):
+        return
+    _clear_waiting_inputs(callback.from_user.id)
+    acc = callback.data.removeprefix("queue_acc_")
+    await show_approved_queue_list(callback, account_filter=acc, edit_in_place=True)
+
+
+@dp.callback_query(F.data == "enable_crosspost_mode")
+async def cb_enable_crosspost_mode(callback: types.CallbackQuery):
+    if not _is_tg_admin(callback.from_user):
+        return
+    answered = False
+    try:
+        cfg = load_config()
+        if not isinstance(cfg, dict):
+            cfg = {}
+        cfg["distribution_mode"] = "crosspost_platforms"
+        if not isinstance(cfg.get("telegram"), dict):
+            cfg["telegram"] = {}
+        cfg["telegram"]["distribution_mode"] = "crosspost_platforms"
+        save_config(cfg)
+        await callback.answer("🌐 Кросспост (IG + VK + YT) включён!")
+        answered = True
+        st_text, st_kb = get_status_view(cfg)
+        try:
+            await callback.message.edit_text(st_text, reply_markup=st_kb, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(st_text, reply_markup=st_kb, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"Error enabling crosspost mode: {e}", exc_info=True)
+        if not answered:
+            await callback.answer(_safe_cb_err(e))
 
 
 @dp.message(Command("publish_now"))
