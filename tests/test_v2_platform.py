@@ -239,6 +239,71 @@ class TestReelsFactoryV2Platform(unittest.TestCase):
                 )
                 self.assertEqual(r_bad_up.status_code, 400)
 
+                # Test real sample asset URLs, collect-tg & account test connection
+                with patch("modules.collector.collect_from_all_channels", return_value=2):
+                    r_col = client.post("/api/v2/sources/collect-tg", headers=self.headers)
+                    self.assertEqual(r_col.status_code, 200)
+                    self.assertEqual(r_col.json()["collected"], 2)
+
+                r_test = client.post("/api/v2/accounts/ig_main2/test", headers=self.headers)
+                self.assertEqual(r_test.status_code, 200)
+                self.assertTrue(r_test.json()["ok"])
+
+                r_assets = client.get("/api/v2/assets", headers=self.headers)
+                self.assertEqual(r_assets.status_code, 200)
+                aj = r_assets.json()
+                self.assertGreaterEqual(len(aj["satisfying"]), 6)
+                first_sat = aj["satisfying"][0]
+                self.assertTrue(first_sat["has_video"])
+                self.assertTrue(first_sat["stream_url"].startswith("/api/v2/assets/satisfying/"))
+
+                r_sat_stream = client.get(first_sat["stream_url"], headers=self.headers)
+                self.assertEqual(r_sat_stream.status_code, 200)
+                self.assertEqual(r_sat_stream.headers["content-type"], "video/mp4")
+
+                r_sat_thumb = client.get(first_sat["thumb_url"], headers=self.headers)
+                self.assertEqual(r_sat_thumb.status_code, 200)
+                self.assertEqual(r_sat_thumb.headers["content-type"], "image/jpeg")
+
+                r_circ = client.get("/api/v2/assets/sample-circle", headers=self.headers)
+                self.assertEqual(r_circ.status_code, 200)
+
+                # Check beginner guide & bell popover present in v2 HTML
+                self.assertIn("workflowGuideCard", r_ui.text)
+                self.assertIn("notifPopover", r_ui.text)
+                self.assertIn("phoneTalknetView", r_ui.text)
+
+                # Hardening checks: reject "..", ".bad", "@--config", cross-platform URLs, traversal bg streams
+                self.assertIn(client.patch("/api/v2/accounts/..", json={"platform": "instagram"}, headers=self.headers).status_code, (400, 404))
+                self.assertEqual(client.patch("/api/v2/accounts/.bad", json={"platform": "instagram"}, headers=self.headers).status_code, 400)
+                ok_dash, _, _ = validate_tracked_source("twitch", "@--config", resolve_dns=False)
+                self.assertFalse(ok_dash)
+                ok_cross, _, _ = validate_tracked_source("twitch", "https://youtube.com/@x", resolve_dns=False)
+                self.assertFalse(ok_cross)
+                self.assertEqual(client.get("/api/v2/assets/background/acc1/.env/stream", headers=self.headers).status_code, 404)
+
+                # Presets save & merge bg_asset + slime_asset + delete custom preset
+                r_psave = client.post(
+                    "/api/v2/presets/custom_split_test",
+                    json={"name": "Custom", "layout_mode": "slime_split", "bg_asset": "bg_beach.mp4", "slime_asset": "shared_soap_pastel.mp4"},
+                    headers=self.headers,
+                )
+                self.assertEqual(r_psave.status_code, 200)
+                self.assertEqual(r_psave.json()["preset"]["slime_asset"], "shared_soap_pastel.mp4")
+                self.assertEqual(r_psave.json()["preset"]["bg_asset"], "bg_beach.mp4")
+                self.assertEqual(client.delete("/api/v2/presets/custom_split_test", headers=self.headers).status_code, 200)
+                self.assertEqual(client.delete("/api/v2/presets/gaming_split", headers=self.headers).status_code, 400)
+
+                # Settings & quotas + sample covers + delete account
+                r_set = client.get("/api/v2/settings", headers=self.headers)
+                self.assertEqual(r_set.status_code, 200)
+                self.assertIn("quotas", r_set.json())
+                self.assertIn("r2_configured", r_set.json())
+                r_cov = client.get("/api/v2/assets/sample-cover/sample_cover_neon.jpg", headers=self.headers)
+                self.assertEqual(r_cov.status_code, 200)
+                r_del_acc = client.delete("/api/v2/accounts/ig_main2", headers=self.headers)
+                self.assertEqual(r_del_acc.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

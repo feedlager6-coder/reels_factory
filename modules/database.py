@@ -145,6 +145,68 @@ def mark_source_seen(source_key: str, db_path: Optional[Path] = None) -> None:
             conn.commit()
 
 
+def _add_video_on_conn(
+    conn,
+    source_key: str,
+    raw_path: str,
+    account_name: Optional[str] = None,
+    caption: Optional[str] = None,
+    status: str = "NEW",
+    duration: Optional[float] = None,
+    qa_score: Optional[float] = None,
+    cover_path: Optional[str] = None,
+    content_hash: Optional[str] = None,
+    platform: Optional[str] = None,
+) -> Optional[int]:
+    """Inserts a video atomically on an open DB_WRITE_LOCK-held connection using SAVEPOINT."""
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("SAVEPOINT sp_add_video;")
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+            (source_key, now),
+        )
+        if content_hash:
+            hash_scope = (platform or "all").strip().lower()
+            conn.execute(
+                "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                (f"hash:{hash_scope}:{content_hash}", now),
+            )
+            if hash_scope == "all":
+                conn.execute(
+                    "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
+                    (f"hash:global:{content_hash}", now),
+                )
+        cur = conn.execute(
+            """
+            INSERT INTO videos (
+                source_key, account_name, raw_path, caption, status,
+                duration, qa_score, cover_path, content_hash, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                source_key,
+                account_name,
+                raw_path,
+                caption,
+                status,
+                duration,
+                qa_score,
+                cover_path,
+                content_hash,
+                now,
+                now,
+            ),
+        )
+        conn.execute("RELEASE SAVEPOINT sp_add_video;")
+        return cur.lastrowid
+    except sqlite3.IntegrityError:
+        conn.execute("ROLLBACK TO SAVEPOINT sp_add_video;")
+        conn.execute("RELEASE SAVEPOINT sp_add_video;")
+        return None
+
+
 def add_video(
     source_key: str,
     raw_path: str,
@@ -159,56 +221,23 @@ def add_video(
     platform: Optional[str] = None,
 ) -> Optional[int]:
     """Adds a new video record or ignores if duplicate source_key. Records seen_sources & optional content_hash."""
-    now = datetime.now(timezone.utc).isoformat()
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
-            try:
-                conn.execute(
-                    "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
-                    (source_key, now),
-                )
-                if content_hash:
-                    hash_scope = (platform or "all").strip().lower()
-                    conn.execute(
-                        "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
-                        (f"hash:{hash_scope}:{content_hash}", now),
-                    )
-                    if hash_scope == "all":
-                        conn.execute(
-                            "INSERT OR IGNORE INTO seen_sources (source_key, seen_at) VALUES (?, ?);",
-                            (f"hash:global:{content_hash}", now),
-                        )
-            except Exception:
-                pass
-
-            try:
-                cur = conn.execute(
-                    """
-                    INSERT INTO videos (
-                        source_key, account_name, raw_path, caption, status,
-                        duration, qa_score, cover_path, content_hash, created_at, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        source_key,
-                        account_name,
-                        raw_path,
-                        caption,
-                        status,
-                        duration,
-                        qa_score,
-                        cover_path,
-                        content_hash,
-                        now,
-                        now,
-                    ),
-                )
-                conn.commit()
-                return cur.lastrowid
-            except sqlite3.IntegrityError:
-                # Video already exists
-                return None
+            vid_id = _add_video_on_conn(
+                conn,
+                source_key=source_key,
+                raw_path=raw_path,
+                account_name=account_name,
+                caption=caption,
+                status=status,
+                duration=duration,
+                qa_score=qa_score,
+                cover_path=cover_path,
+                content_hash=content_hash,
+                platform=platform,
+            )
+            conn.commit()
+            return vid_id
 
 
 def get_video_by_id(video_id: int, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -464,8 +493,11 @@ def update_video(
         updates.append("caption = ?")
         params.append(caption)
     if error_msg is not None:
-        updates.append("error_msg = ?")
-        params.append(error_msg)
+        if error_msg == "":
+            updates.append("error_msg = NULL")
+        else:
+            updates.append("error_msg = ?")
+            params.append(error_msg)
     if clear_scheduled_at:
         updates.append("scheduled_at = NULL")
     elif scheduled_at is not None:

@@ -39,19 +39,25 @@ ALLOWED_HLS_SUFFIXES = (
     "twitch.tv",
 )
 
-HANDLE_RE = re.compile(r"^[A-Za-z0-9_.-]{2,64}$")
-ACCOUNT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+ALLOWED_HOSTS_BY_SOURCE = {
+    "twitch": frozenset({"twitch.tv", "www.twitch.tv", "m.twitch.tv", "clips.twitch.tv"}),
+    "kick": frozenset({"kick.com", "www.kick.com"}),
+    "youtube": frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}),
+}
+
+HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$")
+ACCOUNT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 TG_CHANNEL_RE = re.compile(
     r"^(?:@?[A-Za-z][A-Za-z0-9_]{3,31}|https://t\.me/(?:\+[A-Za-z0-9_-]{8,64}|[A-Za-z][A-Za-z0-9_]{3,31}))$"
 )
 
-# Matches key:value / key=value pairs and known token formats (Bearer, OpenAI/Groq, Google AIza, VK, TG)
+# Matches key:value / key=value pairs (including compound keys like R2_SECRET_ACCESS_KEY) and known token formats
 _KEY_VAL_RE = re.compile(
-    r"""(["']?(?:access_token|refresh_token|client_secret|api_key|token|password|secret)["']?\s*[:=]\s*["']?)[^\s"',}&]+""",
+    r"""(["']?[A-Za-z0-9_]*(?:access_token|refresh_token|client_secret|api_key|api_hash|session_string|private_key|auth_key|token|password|passwd|secret)[A-Za-z0-9_]*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s"',}&]+))""",
     re.IGNORECASE,
 )
 _KNOWN_TOKEN_RE = re.compile(
-    r"(bearer\s+[A-Za-z0-9._~+/=-]{6,}|sk-[A-Za-z0-9_-]{10,}|gsk_[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{15,}|vk1\.a\.[A-Za-z0-9_-]{10,}|\b\d{7,12}:AA[A-Za-z0-9_-]{25,})",
+    r"(bearer\s+[A-Za-z0-9._~+/=-]{6,}|sk-[A-Za-z0-9_-]{10,}|gsk_[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{15,}|vk1\.a\.[A-Za-z0-9_-]{10,}|gh[pou]_[A-Za-z0-9_]{16,}|\b\d{6,14}:[A-Za-z0-9_-]{25,})",
     re.IGNORECASE,
 )
 
@@ -61,13 +67,23 @@ def redact_secrets(text: str) -> str:
     if not text:
         return ""
     cleaned = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[REDACTED]@", str(text))
-    cleaned = _KEY_VAL_RE.sub(r"\1[REDACTED]", cleaned)
+
+    def _mask_kv(m: re.Match) -> str:
+        full = m.group(1)
+        sep_idx = max(full.find("="), full.find(":"))
+        return full[: sep_idx + 1] + "[REDACTED]" if sep_idx >= 0 else "[REDACTED]"
+
+    cleaned = _KEY_VAL_RE.sub(_mask_kv, cleaned)
     cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
     return cleaned
 
 
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+
+
 def is_ip_blocked(ip_str: str) -> bool:
-    """Returns True if IP falls into non-global, CGNAT (100.64/10), private, loopback, or wrapped ranges."""
+    """Returns True if IP falls into non-global, CGNAT (100.64/10), private, loopback, NAT64, or wrapped ranges."""
     try:
         ip_obj = ipaddress.ip_address(ip_str.strip("[]"))
     except ValueError:
@@ -80,6 +96,8 @@ def is_ip_blocked(ip_str: str) -> bool:
             candidates.append(ip_obj.sixtofour)
         if ip_obj.teredo is not None:
             candidates.extend(ip_obj.teredo)
+        if ip_obj in _NAT64_WELL_KNOWN or ip_obj in _NAT64_LOCAL:
+            candidates.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
 
     for ip in candidates:
         if (
@@ -114,8 +132,8 @@ def validate_public_https_url(
 ) -> Tuple[bool, str]:
     """Validates HTTPS scheme, port 443, safe host allowlist, and non-private/non-CGNAT IPs."""
     raw = (url or "").strip()
-    if not raw or raw.startswith("-"):
-        return False, "Недопустимый URL (пусто или начинается с дефиса)"
+    if not raw or raw.startswith("-") or "\\" in raw:
+        return False, "Недопустимый URL (пусто или содержит недопустимые символы)"
     if any(ord(ch) < 32 or ch.isspace() for ch in raw):
         return False, "URL содержит недопустимые управляющие символы"
     try:
@@ -128,7 +146,7 @@ def validate_public_https_url(
         return False, "Разрешены только защищённые HTTPS-ссылки"
     if port not in (None, 443):
         return False, "Разрешён только стандартный порт 443"
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return False, "Запрещены встроенные логины/пароли в URL"
     if not host:
         return False, "Не удалось определить домен"
@@ -145,7 +163,7 @@ def validate_public_https_url(
         for info in infos:
             ip_addr = info[4][0]
             if is_ip_blocked(ip_addr):
-                return False, f"Доступ к внутреннему/приватному IP ({ip_addr}) заблокирован"
+                return False, "Доступ к внутреннему/приватному IP-адресу заблокирован"
     return True, host
 
 
@@ -181,14 +199,19 @@ def validate_tracked_source(source_type: str, handle_or_url: str, resolve_dns: b
     if st in {"twitch", "kick", "youtube"}:
         low = raw.lower()
         if low.startswith("https://"):
-            ok, info = validate_public_https_url(raw, ALLOWED_STREAM_HOSTS, resolve_dns=resolve_dns)
+            allowed = ALLOWED_HOSTS_BY_SOURCE.get(st, ALLOWED_STREAM_HOSTS)
+            ok, info = validate_public_https_url(raw, allowed, resolve_dns=resolve_dns)
             if not ok:
                 return False, "", info
-            return True, raw, ""
+            parsed = urlparse(raw)
+            canon = f"https://{info}{parsed.path or ''}"
+            if parsed.query:
+                canon += f"?{parsed.query}"
+            return True, canon, ""
         if low.startswith("http://") or "://" in low:
             return False, "", "Используйте HTTPS-ссылку вместо небезопасной схемы"
-        if HANDLE_RE.match(raw.lstrip("@")):
-            clean_handle = raw.lstrip("@")
+        clean_handle = raw.lstrip("@")
+        if clean_handle and not clean_handle.startswith("-") and ".." not in clean_handle and HANDLE_RE.match(clean_handle):
             return True, clean_handle, ""
         return False, "", "Укажите ник канала (буквы/цифры/_) или полную HTTPS-ссылку"
 

@@ -912,23 +912,37 @@ def api_get_video_thumb(video_id: int):
         raise HTTPException(status_code=404, detail="Video not found")
 
     source_path = None
-    ren_p = resolve_project_path(video.get("rendered_path"))
-    raw_p = resolve_project_path(video.get("raw_path"))
-    if ren_p and ren_p.exists():
-        source_path = ren_p
-    elif raw_p and raw_p.exists():
-        source_path = raw_p
+    for raw_val in (video.get("rendered_path"), video.get("raw_path")):
+        if not raw_val or str(raw_val).startswith(("vod_slice://", "shared://")):
+            continue
+        p = resolve_project_path(raw_val)
+        if p and p.exists() and p.is_file():
+            source_path = p
+            break
+        s = str(raw_val).replace("\\", "/")
+        for marker in ("/data/", "/assets/"):
+            if marker in s:
+                cand = PROJECT_ROOT / marker.strip("/") / s.split(marker, 1)[1].lstrip("/")
+                if cand.exists() and cand.is_file():
+                    source_path = cand
+                    break
+        if source_path:
+            break
 
-    if not source_path:
-        fallback = PROJECT_ROOT / "data" / "banner_test_preview.png"
+    if source_path:
+        frame = get_cached_frame(source_path, timestamp=1.5, is_alpha=False)
+        if frame and frame.exists() and frame.is_file():
+            f_ext = frame.suffix.lower()
+            m_type = "image/png" if f_ext == ".png" else ("image/webp" if f_ext == ".webp" else "image/jpeg")
+            return FileResponse(frame, media_type=m_type)
+
+    for fallback in (
+        PROJECT_ROOT / "assets" / "banner_test_preview.png",
+        PROJECT_ROOT / "data" / "banner_test_preview.png",
+    ):
         if fallback.exists():
             return FileResponse(fallback, media_type="image/png")
-        raise HTTPException(status_code=404, detail="No media available for thumbnail")
-
-    frame = get_cached_frame(source_path, timestamp=1.5, is_alpha=False)
-    f_ext = frame.suffix.lower()
-    m_type = "image/png" if f_ext == ".png" else ("image/webp" if f_ext == ".webp" else "image/jpeg")
-    return FileResponse(frame, media_type=m_type)
+    raise HTTPException(status_code=404, detail="No media available for thumbnail")
 
 
 @app.post("/api/collector/scan")

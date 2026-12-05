@@ -22,6 +22,10 @@ data/raw/
 data/rendered/
 data/logs/
 data/uploads/
+assets/covers/*.jpg
+assets/covers/*.png
+assets/covers/*.webp
+assets/satisfying/user_*
 data/state.db
 data/state.db*
 data/banner_alpha.*
@@ -51,6 +55,7 @@ instances/
 !assets/banner_green.mp4
 !assets/backgrounds/
 !assets/music/
+!assets/satisfying/shared_*
 !assets/samples/
 !assets/samples/**
 !data/input_local/

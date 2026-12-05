@@ -38,7 +38,7 @@ def _resolve_db_path(db_path: Optional[Path]) -> Path:
 
 
 def _is_prod_db_and_config(db_path: Optional[Path], target_db: Path) -> bool:
-    return db_path is None and str(target_db.resolve()) == _PROD_DEFAULT_DB_PATH
+    return db_path is None or str(target_db.resolve()) == str(_db.DEFAULT_DB_PATH.resolve())
 
 
 def _utc_now_iso() -> str:
@@ -70,6 +70,8 @@ def init_v2_db(db_path: Optional[Path] = None, seed_defaults: Optional[bool] = N
 
     with _V2_INIT_LOCK:
         schema_ready = cache_key in _V2_INITIALIZED_DBS and target_db.exists()
+        if not schema_ready:
+            _V2_SEEDED_DBS.discard(cache_key)
         seed_ready = (not should_seed) or (cache_key in _V2_SEEDED_DBS)
         if schema_ready and seed_ready:
             return
@@ -127,6 +129,7 @@ def _create_v2_schema(target_db: Path) -> None:
                         bg_dim REAL NOT NULL DEFAULT 0.15,
                         bg_blur INTEGER NOT NULL DEFAULT 0,
                         bg_asset TEXT DEFAULT '',
+                        slime_asset TEXT DEFAULT '',
                         music_mode TEXT NOT NULL DEFAULT 'auto',
                         music_volume REAL NOT NULL DEFAULT 0.15,
                         ducking_strength TEXT NOT NULL DEFAULT 'x4',
@@ -158,6 +161,7 @@ def _create_v2_schema(target_db: Path) -> None:
                         display_name TEXT NOT NULL,
                         is_private INTEGER NOT NULL DEFAULT 0,
                         is_live INTEGER NOT NULL DEFAULT 0,
+                        is_demo INTEGER NOT NULL DEFAULT 0,
                         live_duration_label TEXT DEFAULT '',
                         scan_state TEXT DEFAULT 'idle',
                         scan_progress INTEGER NOT NULL DEFAULT 0,
@@ -270,6 +274,19 @@ def _create_v2_schema(target_db: Path) -> None:
                     );
                     """
                 )
+            # Idempotent additive schema migrations for existing volumes
+            migrations = [
+                ("v2_presets", "slime_asset", "ALTER TABLE v2_presets ADD COLUMN slime_asset TEXT DEFAULT ''"),
+                ("v2_sources", "is_demo", "ALTER TABLE v2_sources ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0"),
+                ("v2_clip_candidates", "is_demo", "ALTER TABLE v2_clip_candidates ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for tbl, col, stmt in migrations:
+                cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if col not in cols:
+                    conn.execute(stmt)
+            conn.execute(
+                "UPDATE v2_presets SET crf_quality = 22 WHERE crf_quality = 23"
+            )
 
 
 def _seed_v2_initial_data(db_path: Path) -> None:
@@ -303,7 +320,7 @@ def _seed_v2_initial_data(db_path: Path) -> None:
                     ("gaming_split", "Игровой сплит", "gaming_split", "rounded_square", 1, 1, 1, 22),
                     ("tg_circles", "Кружки ТГ", "circle_bg", "circle", 1, 1, 1, 22),
                     ("talknet_podcast", "Авто-фокус (Подкаст)", "talknet_crop", "rounded_square", 1, 1, 1, 22),
-                    ("satisfying_split", "Сплит + Залипалка", "slime_split", "rounded_square", 0, 1, 1, 23),
+                    ("satisfying_split", "Сплит + Залипалка", "slime_split", "rounded_square", 0, 1, 1, 22),
                 ]
                 for pkey, pname, lmode, shape, mon_safe, sub_on, hook_on, crf in presets:
                     conn.execute(
@@ -316,10 +333,40 @@ def _seed_v2_initial_data(db_path: Path) -> None:
                         (pkey, pname, lmode, shape, mon_safe, sub_on, hook_on, crf, now),
                     )
 
+            # Always sync bundled system satisfying clips against files present on disk (non-destructive)
+            shared_clips = [
+                ("ASMR Soap", "ASMR Нарезка пастельного мыла", "shared_soap_pastel.mp4", 195.0),
+                ("Kinetic Sand", "Кинетический песок под струной", "shared_kinetic_sand.mp4", 160.0),
+                ("Hydraulic Press", "Гидравлический пресс vs Стальной куб", "shared_hydraulic_cube.mp4", 304.0),
+                ("Parkour", "Паркур от первого лица по крышам", "shared_parkour_pov.mp4", 270.0),
+                ("GTA Ramp", "Неоновая рампа GTA на высоте", "shared_gta_ramp.mp4", 118.0),
+                ("Marble Run", "Бесконечный лабиринт шариков", "shared_marble_loop.mp4", 225.0),
+            ]
+            sat_dir = PROJECT_ROOT / "assets" / "satisfying"
+            for cat, title, fname, dur in shared_clips:
+                fpath = sat_dir / fname
+                fsize = fpath.stat().st_size if (fpath.exists() and fpath.is_file()) else 0
+                ex = conn.execute(
+                    "SELECT id FROM v2_assets WHERE is_system_shared = 1 AND asset_type = 'satisfying_clip' AND filename = ?",
+                    (fname,),
+                ).fetchone()
+                if ex:
+                    conn.execute("UPDATE v2_assets SET size_bytes = ? WHERE id = ?", (fsize, ex[0]))
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO v2_assets (
+                            workspace_id, is_system_shared, asset_type, category,
+                            display_name, filename, storage_key, size_bytes, duration_s, created_at
+                        ) VALUES (NULL, 1, 'satisfying_clip', ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (cat, title, fname, f"shared://{fname}", fsize, dur, now),
+                    )
+
             if done_flag:
                 return
 
-            # Seed sources from cfg['telegram'] on first bootstrap only
+            # Seed sources from cfg['telegram'] on first bootstrap only (no phantom unsynced TG demo channels)
             tg_channels = tg_cfg.get("channels") or []
             for ch in tg_channels:
                 ok, norm, _ = validate_tracked_source("tg_channel", str(ch))
@@ -327,9 +374,9 @@ def _seed_v2_initial_data(db_path: Path) -> None:
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO v2_sources (
-                            workspace_id, source_type, handle_or_url, display_name,
+                            workspace_id, source_type, handle_or_url, display_name, is_demo,
                             auto_collect_enabled, min_duration_s, max_duration_s, max_queue_buffer, created_at
-                        ) VALUES (1, 'tg_channel', ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (1, 'tg_channel', ?, ?, 0, ?, ?, ?, ?, ?)
                         """,
                         (
                             norm,
@@ -342,33 +389,22 @@ def _seed_v2_initial_data(db_path: Path) -> None:
                         ),
                     )
 
+            # Demo Phase-1 streamers (explicitly marked is_demo=1 and is_live=0 so real KPIs stay honest)
             starter_streamers = [
-                ("twitch", "https://twitch.tv/evelone192", "Evelone192", 1, "2ч 14м", "recording_chat", 0),
-                ("kick", "https://kick.com/mellstroy_live", "Mellstroy_Live", 0, "", "transcribing", 74),
-                ("youtube", "https://youtube.com/@podcast_hub", "Podcast_Hub", 0, "", "idle", 0),
+                ("twitch", "https://twitch.tv/evelone192", "Evelone192", 0, "", "demo", 0),
+                ("kick", "https://kick.com/mellstroy_live", "Mellstroy_Live", 0, "", "demo", 0),
+                ("youtube", "https://youtube.com/@podcast_hub", "Podcast_Hub", 0, "", "demo", 0),
             ]
             for stype, url, dname, is_live, ldur, sstate, sprog in starter_streamers:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO v2_sources (
                         workspace_id, source_type, handle_or_url, display_name,
-                        is_live, live_duration_label, scan_state, scan_progress, created_at
-                    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                        is_live, is_demo, live_duration_label, scan_state, scan_progress, created_at
+                    ) VALUES (1, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                     """,
                     (stype, url, dname, is_live, ldur, sstate, sprog, now),
                 )
-
-            if not tg_channels:
-                for tg_ch in ("@tg_circles_news", "@streams_highlights_ru"):
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO v2_sources (
-                            workspace_id, source_type, handle_or_url, display_name,
-                            auto_collect_enabled, created_at
-                        ) VALUES (1, 'tg_channel', ?, ?, 1, ?)
-                        """,
-                        (tg_ch, tg_ch, now),
-                    )
 
             cand_count = conn.execute("SELECT COUNT(*) FROM v2_clip_candidates WHERE workspace_id = 1").fetchone()[0]
             if cand_count == 0:
@@ -424,8 +460,8 @@ def _seed_v2_initial_data(db_path: Path) -> None:
                             title, hook_text, start_s, end_s, peak_chat_zscore, peak_chat_cpm,
                             peak_audio_db, is_quiet_clutch, has_dmca_mute, collision_count,
                             rank_label, checklist_json, transcript_snippet, sparkline_json,
-                            preset_key, status, created_at, updated_at
-                        ) VALUES (1, 1, 1, 'twitch', 'vod_20261204_evelone', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'TRIAGE_NEW', ?, ?)
+                            preset_key, status, is_demo, created_at, updated_at
+                        ) VALUES (1, 1, 1, 'twitch', 'vod_20261204_evelone', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'TRIAGE_NEW', 1, ?, ?)
                         """,
                         (*sc, now, now),
                     )
@@ -439,27 +475,6 @@ def _seed_v2_initial_data(db_path: Path) -> None:
                             """,
                             (cand_id, sc[2], sc[3], now),
                         )
-
-            asset_cnt = conn.execute("SELECT COUNT(*) FROM v2_assets").fetchone()[0]
-            if asset_cnt == 0:
-                shared_clips = [
-                    ("ASMR Soap", "ASMR Нарезка пастельного мыла", "shared_soap_pastel.mp4", 195.0),
-                    ("Kinetic Sand", "Кинетический песок под струной", "shared_kinetic_sand.mp4", 160.0),
-                    ("Hydraulic Press", "Гидравлический пресс vs Стальной куб", "shared_hydraulic_cube.mp4", 304.0),
-                    ("Parkour", "Паркур от первого лица по крышам", "shared_parkour_pov.mp4", 270.0),
-                    ("GTA Ramp", "Неоновая рампа GTA на высоте", "shared_gta_ramp.mp4", 118.0),
-                    ("Marble Run", "Бесконечный лабиринт шариков", "shared_marble_loop.mp4", 225.0),
-                ]
-                for cat, title, fname, dur in shared_clips:
-                    conn.execute(
-                        """
-                        INSERT INTO v2_assets (
-                            workspace_id, is_system_shared, asset_type, category,
-                            display_name, filename, storage_key, size_bytes, duration_s, created_at
-                        ) VALUES (NULL, 1, 'satisfying_clip', ?, ?, ?, ?, 0, ?, ?)
-                        """,
-                        (cat, title, fname, f"shared://{fname}", dur, now),
-                    )
 
             conn.execute("INSERT OR REPLACE INTO v2_meta (key, value) VALUES ('seed_v2_completed', '1')")
 
@@ -496,20 +511,26 @@ def update_workspace(workspace_id: int, updates: Dict[str, Any], db_path: Option
     return get_workspace(workspace_id, db_path=db_path)
 
 
+def _parse_preset_row(row) -> Dict[str, Any]:
+    d = dict(row)
+    for jfield, default_val, expected_type in (
+        ("crop_coords_json", {}, dict),
+        ("subtitle_style_json", {}, dict),
+        ("hook_bank_json", [], list),
+    ):
+        try:
+            parsed = json.loads(d.get(jfield) or json.dumps(default_val))
+            d[jfield[:-5]] = parsed if isinstance(parsed, expected_type) else default_val
+        except Exception:
+            d[jfield[:-5]] = default_val
+    return d
+
+
 def list_presets(workspace_id: int = 1, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
     init_v2_db(db_path=db_path)
     with get_db_connection(db_path) as conn:
         rows = conn.execute("SELECT * FROM v2_presets WHERE workspace_id = ? ORDER BY id ASC", (workspace_id,)).fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            for jfield, default_val in (("crop_coords_json", {}), ("subtitle_style_json", {}), ("hook_bank_json", [])):
-                try:
-                    d[jfield[:-5]] = json.loads(d.get(jfield) or json.dumps(default_val))
-                except Exception:
-                    d[jfield[:-5]] = default_val
-            out.append(d)
-        return out
+        return [_parse_preset_row(r) for r in rows]
 
 
 def save_preset(workspace_id: int, preset_key: str, payload: Dict[str, Any], db_path: Optional[Path] = None) -> Dict[str, Any]:
@@ -526,6 +547,7 @@ def save_preset(workspace_id: int, preset_key: str, payload: Dict[str, Any], db_
         "bg_dim",
         "bg_blur",
         "bg_asset",
+        "slime_asset",
         "music_mode",
         "music_volume",
         "ducking_strength",
@@ -543,23 +565,27 @@ def save_preset(workspace_id: int, preset_key: str, payload: Dict[str, Any], db_
         "crf_quality",
         "max_duration_s",
     }
-    clean: Dict[str, Any] = {k: payload[k] for k in scalar_fields if k in payload}
+    clean: Dict[str, Any] = {k: payload[k] for k in scalar_fields if k in payload and payload[k] is not None}
     if "layout_mode" in clean and "monetization_safe" not in clean:
         clean["monetization_safe"] = 0 if clean["layout_mode"] == "slime_split" else 1
-    if "crop_coords" in payload:
-        clean["crop_coords_json"] = json.dumps(payload["crop_coords"], ensure_ascii=False)
-    if "subtitle_style" in payload:
-        clean["subtitle_style_json"] = json.dumps(payload["subtitle_style"], ensure_ascii=False)
-    if "hook_bank" in payload:
-        clean["hook_bank_json"] = json.dumps(payload["hook_bank"], ensure_ascii=False)
 
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
-            existing = conn.execute(
-                "SELECT id FROM v2_presets WHERE workspace_id = ? AND preset_key = ?",
+            existing_row = conn.execute(
+                "SELECT * FROM v2_presets WHERE workspace_id = ? AND preset_key = ?",
                 (workspace_id, preset_key),
             ).fetchone()
-            if existing:
+            existing_dict = _parse_preset_row(existing_row) if existing_row else {}
+            if isinstance(payload.get("crop_coords"), dict):
+                merged_crop = {**(existing_dict.get("crop_coords") or {}), **payload["crop_coords"]}
+                clean["crop_coords_json"] = json.dumps(merged_crop, ensure_ascii=False)
+            if isinstance(payload.get("subtitle_style"), dict):
+                merged_sub = {**(existing_dict.get("subtitle_style") or {}), **payload["subtitle_style"]}
+                clean["subtitle_style_json"] = json.dumps(merged_sub, ensure_ascii=False)
+            if isinstance(payload.get("hook_bank"), list):
+                clean["hook_bank_json"] = json.dumps(payload["hook_bank"], ensure_ascii=False)
+
+            if existing_row:
                 if clean:
                     clean["updated_at"] = now
                     sets = ", ".join(f"{k} = ?" for k in clean)
@@ -573,10 +599,24 @@ def save_preset(workspace_id: int, preset_key: str, payload: Dict[str, Any], db_
                 vals = [workspace_id, preset_key, name, now] + list(clean.values())
                 placeholders = ", ".join("?" for _ in cols)
                 conn.execute(f"INSERT INTO v2_presets ({', '.join(cols)}) VALUES ({placeholders})", vals)
-    for p in list_presets(workspace_id, db_path=db_path):
-        if p["preset_key"] == preset_key:
-            return p
-    return {}
+            updated = conn.execute(
+                "SELECT * FROM v2_presets WHERE workspace_id = ? AND preset_key = ?",
+                (workspace_id, preset_key),
+            ).fetchone()
+            return _parse_preset_row(updated) if updated else {}
+
+
+def delete_preset(workspace_id: int, preset_key: str, db_path: Optional[Path] = None) -> bool:
+    init_v2_db(db_path=db_path)
+    if preset_key in ("gaming_split", "tg_circles", "talknet_podcast", "satisfying_split"):
+        raise ValueError("Базовые системные шаблоны нельзя удалить")
+    with DB_WRITE_LOCK:
+        with get_db_connection(db_path) as conn:
+            cur = conn.execute(
+                "DELETE FROM v2_presets WHERE workspace_id = ? AND preset_key = ?",
+                (workspace_id, preset_key),
+            )
+            return cur.rowcount > 0
 
 
 def list_sources(workspace_id: int = 1, source_type: Optional[str] = None, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
@@ -606,6 +646,16 @@ def list_sources(workspace_id: int = 1, source_type: Optional[str] = None, db_pa
         return result
 
 
+def _source_row_to_dict(conn, row, workspace_id: int) -> Dict[str, Any]:
+    d = dict(row)
+    targets = conn.execute(
+        "SELECT account_key FROM v2_source_targets WHERE source_id = ? AND workspace_id = ?",
+        (d["id"], workspace_id),
+    ).fetchall()
+    d["target_accounts"] = [t[0] for t in targets]
+    return d
+
+
 def add_source(
     workspace_id: int,
     source_type: str,
@@ -624,16 +674,18 @@ def add_source(
         raise ValueError(err)
     now = _utc_now_iso()
     display_name = normalized.rstrip("/").split("/")[-1] or normalized
+    sync_cfg = source_type == "tg_channel" and _is_prod_db_and_config(db_path, _resolve_db_path(db_path))
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO v2_sources (
-                    workspace_id, source_type, handle_or_url, display_name,
+                    workspace_id, source_type, handle_or_url, display_name, is_demo,
                     auto_collect_enabled, distribution_mode, min_duration_s, max_duration_s,
                     max_queue_buffer, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(workspace_id, source_type, handle_or_url) DO UPDATE SET
+                    is_demo = 0,
                     auto_collect_enabled = excluded.auto_collect_enabled,
                     distribution_mode = excluded.distribution_mode,
                     min_duration_s = excluded.min_duration_s,
@@ -654,10 +706,10 @@ def add_source(
                 ),
             )
             row = conn.execute(
-                "SELECT id FROM v2_sources WHERE workspace_id = ? AND source_type = ? AND handle_or_url = ?",
+                "SELECT * FROM v2_sources WHERE workspace_id = ? AND source_type = ? AND handle_or_url = ?",
                 (workspace_id, source_type, normalized),
             ).fetchone()
-            src_id = row[0]
+            src_id = row["id"]
             if target_accounts is not None:
                 conn.execute("DELETE FROM v2_source_targets WHERE source_id = ? AND workspace_id = ?", (src_id, workspace_id))
                 for acc in target_accounts:
@@ -666,14 +718,13 @@ def add_source(
                             "INSERT OR IGNORE INTO v2_source_targets (source_id, workspace_id, account_key) VALUES (?, ?, ?)",
                             (src_id, workspace_id, str(acc).strip()),
                         )
-
-    if source_type == "tg_channel" and _is_prod_db_and_config(db_path, _resolve_db_path(db_path)):
-        add_telegram_channel(normalized)
-
-    for s in list_sources(workspace_id, db_path=db_path):
-        if s["handle_or_url"] == normalized and s["source_type"] == source_type:
-            return s
-    return {}
+            out = _source_row_to_dict(conn, row, workspace_id)
+        if sync_cfg:
+            if auto_collect_enabled:
+                add_telegram_channel(normalized)
+            else:
+                remove_telegram_channel(normalized)
+    return out
 
 
 def update_source(
@@ -684,15 +735,20 @@ def update_source(
 ) -> Optional[Dict[str, Any]]:
     init_v2_db(db_path=db_path)
     allowed = {"auto_collect_enabled", "distribution_mode", "min_duration_s", "max_duration_s", "max_queue_buffer"}
-    clean = {k: updates[k] for k in allowed if k in updates}
+    clean = {k: updates[k] for k in allowed if k in updates and updates[k] is not None}
     if "auto_collect_enabled" in clean:
         clean["auto_collect_enabled"] = 1 if clean["auto_collect_enabled"] else 0
     target_accounts = updates.get("target_accounts")
+    sync_tg_action: Optional[Tuple[str, bool]] = None
     with DB_WRITE_LOCK:
         with get_db_connection(db_path) as conn:
-            row = conn.execute("SELECT id FROM v2_sources WHERE id = ? AND workspace_id = ?", (source_id, workspace_id)).fetchone()
+            row = conn.execute("SELECT * FROM v2_sources WHERE id = ? AND workspace_id = ?", (source_id, workspace_id)).fetchone()
             if not row:
                 return None
+            new_min = int(clean.get("min_duration_s", row["min_duration_s"]))
+            new_max = int(clean.get("max_duration_s", row["max_duration_s"]))
+            if new_max < new_min:
+                raise ValueError("max_duration_s не может быть меньше min_duration_s")
             if clean:
                 sets = ", ".join(f"{k} = ?" for k in clean)
                 conn.execute(
@@ -707,16 +763,23 @@ def update_source(
                             "INSERT OR IGNORE INTO v2_source_targets (source_id, workspace_id, account_key) VALUES (?, ?, ?)",
                             (source_id, workspace_id, str(acc).strip()),
                         )
-    for s in list_sources(workspace_id, db_path=db_path):
-        if s["id"] == source_id:
-            return s
-    return None
+            updated_row = conn.execute("SELECT * FROM v2_sources WHERE id = ? AND workspace_id = ?", (source_id, workspace_id)).fetchone()
+            out = _source_row_to_dict(conn, updated_row, workspace_id)
+            if updated_row["source_type"] == "tg_channel" and "auto_collect_enabled" in clean and _is_prod_db_and_config(db_path, _resolve_db_path(db_path)):
+                sync_tg_action = (updated_row["handle_or_url"], bool(clean["auto_collect_enabled"]))
+        if sync_tg_action:
+            ch_handle, enabled = sync_tg_action
+            if enabled:
+                add_telegram_channel(ch_handle)
+            else:
+                remove_telegram_channel(ch_handle)
+    return out
 
 
 def delete_source(workspace_id: int, source_id: int, db_path: Optional[Path] = None) -> bool:
     init_v2_db(db_path=db_path)
-    removed_tg: Optional[str] = None
     with DB_WRITE_LOCK:
+        removed_tg: Optional[str] = None
         with get_db_connection(db_path) as conn:
             row = conn.execute(
                 "SELECT source_type, handle_or_url FROM v2_sources WHERE id = ? AND workspace_id = ?",
@@ -727,8 +790,15 @@ def delete_source(workspace_id: int, source_id: int, db_path: Optional[Path] = N
             if row[0] == "tg_channel":
                 removed_tg = row[1]
             conn.execute("DELETE FROM v2_sources WHERE id = ? AND workspace_id = ?", (source_id, workspace_id))
-    if removed_tg and _is_prod_db_and_config(db_path, _resolve_db_path(db_path)):
-        remove_telegram_channel(removed_tg)
+            if removed_tg:
+                still_exists = conn.execute(
+                    "SELECT 1 FROM v2_sources WHERE source_type = 'tg_channel' AND handle_or_url = ? AND auto_collect_enabled = 1 LIMIT 1",
+                    (removed_tg,),
+                ).fetchone()
+                if still_exists:
+                    removed_tg = None
+        if removed_tg and _is_prod_db_and_config(db_path, _resolve_db_path(db_path)):
+            remove_telegram_channel(removed_tg)
     return True
 
 
