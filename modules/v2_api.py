@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse
@@ -91,6 +92,22 @@ VIDEO_EXTS = frozenset({".mp4", ".mov", ".m4v"})
 IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 
+_TZ_FALLBACKS = {
+    "Europe/Moscow": timezone(timedelta(hours=3)),
+    "Europe/Kyiv": timezone(timedelta(hours=2)),
+    "Asia/Almaty": timezone(timedelta(hours=5)),
+    "UTC": timezone.utc,
+}
+
+
+def _get_tz(tz_name: Optional[str]):
+    key = tz_name or "Europe/Moscow"
+    try:
+        return ZoneInfo(key)
+    except Exception:
+        return _TZ_FALLBACKS.get(key, timezone(timedelta(hours=3)))
+
+
 def _fmt_local_hm(iso_str: Optional[str], tz_name: str) -> str:
     if not iso_str:
         return ""
@@ -98,7 +115,7 @@ def _fmt_local_hm(iso_str: Optional[str], tz_name: str) -> str:
         dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        tz = ZoneInfo(tz_name or "Europe/Moscow")
+        tz = _get_tz(tz_name)
         return dt.astimezone(tz).strftime("%H:%M")
     except Exception:
         return ""
@@ -111,7 +128,7 @@ def _fmt_local_human(iso_str: Optional[str], tz_name: str) -> str:
         dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        tz = ZoneInfo(tz_name or "Europe/Moscow")
+        tz = _get_tz(tz_name)
         return dt.astimezone(tz).strftime("%d.%m %H:%M")
     except Exception:
         return str(iso_str)[:16]
@@ -177,6 +194,8 @@ def _has_mp4_mov_signature(file_path: Path) -> bool:
 def _validate_tz_opt(v: Optional[str]) -> Optional[str]:
     if v is None:
         return None
+    if v in _TZ_FALLBACKS:
+        return v
     try:
         ZoneInfo(v)
     except Exception as exc:
@@ -268,8 +287,9 @@ class PresetSaveReq(BaseModel):
     name: Optional[str] = Field(default=None, max_length=64)
     layout_mode: Optional[Literal["circle_bg", "gaming_split", "talknet_crop", "slime_split"]] = None
     shape: Optional[Literal["circle", "rounded_square"]] = None
-    corner_radius: Optional[int] = Field(default=None, ge=0, le=120)
+    corner_radius: Optional[int] = Field(default=None, ge=0, le=240)
     circle_border_px: Optional[int] = Field(default=None, ge=0, le=20)
+    circle_shadow: Optional[bool] = None
     mirror_circle: Optional[bool] = None
     bg_dim: Optional[float] = Field(default=None, ge=0.0, le=0.8)
     bg_blur: Optional[int] = Field(default=None, ge=0, le=30)
@@ -277,13 +297,16 @@ class PresetSaveReq(BaseModel):
     slime_asset: Optional[str] = Field(default=None, max_length=128)
     music_mode: Optional[Literal["always", "auto", "off"]] = None
     music_volume: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    music_asset: Optional[str] = Field(default=None, max_length=128)
     ducking_strength: Optional[Literal["x2", "x4", "x8"]] = None
     end_fade_s: Optional[float] = Field(default=None, ge=0.0, le=5.0)
     banner_asset: Optional[str] = Field(default=None, max_length=128)
     banner_y: Optional[int] = Field(default=None, ge=0, le=1800)
     banner_scale: Optional[float] = Field(default=None, ge=0.2, le=2.5)
+    banner_x_offset: Optional[int] = Field(default=None, ge=-250, le=250)
     circle_y: Optional[int] = Field(default=None, ge=0, le=1800)
     circle_size: Optional[int] = Field(default=None, ge=150, le=1080)
+    circle_x_offset: Optional[int] = Field(default=None, ge=-250, le=250)
     crop_coords: Optional[CropCoordsModel] = None
     subtitles_enabled: Optional[bool] = None
     subtitle_style: Optional[SubtitleStyleModel] = None
@@ -295,7 +318,7 @@ class PresetSaveReq(BaseModel):
     crf_quality: Optional[int] = Field(default=None, ge=18, le=30)
     max_duration_s: Optional[float] = Field(default=None, ge=10.0, le=180.0)
 
-    @field_validator("bg_asset", "slime_asset", "banner_asset")
+    @field_validator("bg_asset", "slime_asset", "banner_asset", "music_asset")
     @classmethod
     def check_safe_asset_name(cls, v):
         if v is None or v == "":
@@ -309,7 +332,7 @@ class AccountPatchReq(BaseModel):
     handle: Optional[str] = Field(default=None, min_length=2, max_length=64)
     platform: Optional[Literal["instagram", "youtube", "vk", "tiktok", "manual_tg"]] = None
     delivery_mode: Optional[Literal["api", "trial_reel", "manual_tg", "tiktok_inbox"]] = None
-    posts_per_day: Optional[int] = Field(default=None, ge=1, le=20)
+    posts_per_day: Optional[int] = Field(default=None, ge=1, le=100)
     active_hours_start: Optional[int] = Field(default=None, ge=0, le=23)
     active_hours_end: Optional[int] = Field(default=None, ge=1, le=24)
     timezone: Optional[str] = Field(default=None, max_length=64)
@@ -394,7 +417,7 @@ def _safe_account_summary(acc_name: str, acc_cfg: Dict[str, Any], cfg: Dict[str,
     if delivery == "api" and ig_mode in ("trial_auto", "trial_manual") and platform == "instagram":
         delivery = "trial_reel"
     posted_today = get_daily_posted_count(acc_name, include_manual_ready=True)
-    posts_per_day = int(acc_cfg.get("posts_per_day", 3))
+    posts_per_day = int(acc_cfg.get("posts_per_day") or 3)
     ah_start, ah_end = _parse_active_hours(acc_cfg)
     linked_sources = [
         f"{s['source_type'].upper()}: {s['display_name']}"
@@ -416,7 +439,7 @@ def _safe_account_summary(acc_name: str, acc_cfg: Dict[str, Any], cfg: Dict[str,
         "active_hours_start": ah_start,
         "active_hours_end": ah_end,
         "timezone": acc_cfg.get("timezone") or "Europe/Moscow",
-        "preset_key": acc_cfg.get("preset_key") or ("tg_circles" if platform != "youtube" else "gaming_split"),
+        "preset_key": acc_cfg.get("preset_key") or "tg_circles",
         "trial_fallback_to_feed": bool(acc_cfg.get("trial_fallback_to_feed", True)),
         "yt_shorts_in_title": bool(acc_cfg.get("yt_shorts_in_title", False)),
         "yt_skip_custom_thumb": bool(acc_cfg.get("yt_skip_custom_thumb", True)),
@@ -793,13 +816,148 @@ def api_v2_list_presets():
     return {"presets": list_presets(1)}
 
 
+_CONFIG_RMW_LOCK = threading.RLock()
+
+
+def _apply_circle_preset_to_account_cfg(target: Dict[str, Any], preset: Dict[str, Any], preserve_media: bool = False) -> None:
+    """Syncs a Studio preset's live render fields onto a config.yaml account dictionary."""
+    if not isinstance(preset, dict) or preset.get("layout_mode") != "circle_bg":
+        return
+    duck_map = {"x2": 2, "x4": 4, "x8": 8}
+    duck_val = duck_map.get(str(preset.get("ducking_strength") or "x4"), 4)
+    fade_val = float(preset.get("end_fade_s") if preset.get("end_fade_s") is not None else 0.4)
+    target["shape"] = preset.get("shape") or "circle"
+    target["corner_radius"] = int(preset.get("corner_radius") if preset.get("corner_radius") is not None else 120)
+    target["circle_border_px"] = int(preset.get("circle_border_px") if preset.get("circle_border_px") is not None else 0)
+    target["circle_shadow"] = bool(preset.get("circle_shadow", 1))
+    target["circle_size"] = int(preset.get("circle_size") or 950)
+    target["circle_y"] = int(preset.get("circle_y") if preset.get("circle_y") is not None else 730)
+    target["circle_x_offset"] = int(preset.get("circle_x_offset") or 0)
+    target["banner_y"] = int(preset.get("banner_y") if preset.get("banner_y") is not None else 0)
+    target["banner_scale"] = float(preset.get("banner_scale") if preset.get("banner_scale") is not None else 1.0)
+    target["banner_x_offset"] = int(preset.get("banner_x_offset") or 0)
+    target["mirror_circle"] = bool(preset.get("mirror_circle", False))
+    target["bg_dim"] = float(preset.get("bg_dim") if preset.get("bg_dim") is not None else 0.15)
+    target["bg_blur"] = int(preset.get("bg_blur") or 0)
+    target["music_mode"] = str(preset.get("music_mode") or "auto")
+    target["auto_music_by_loudness"] = (target["music_mode"] == "auto")
+    target["music_volume"] = 0.0 if target["music_mode"] == "off" else float(preset.get("music_volume") if preset.get("music_volume") is not None else 0.25)
+    target["ducking_strength"] = duck_val
+    target["end_fade_video"] = fade_val
+    target["end_fade_audio"] = fade_val
+    target["uniquify_enabled"] = bool(preset.get("uniquify_enabled", True))
+    target["hook_enabled"] = bool(preset.get("hook_enabled", False))
+    hook_bank = preset.get("hook_bank")
+    if isinstance(hook_bank, list) and hook_bank:
+        target["hook_texts"] = [str(x).strip() for x in hook_bank if str(x).strip()]
+    if preset.get("crf_quality") is not None:
+        target["video_crf"] = int(preset["crf_quality"])
+    if "bg_asset" in preset:
+        bg_val = str(preset.get("bg_asset") or "")
+        if bg_val or not preserve_media:
+            target["preferred_bg"] = bg_val
+    if "music_asset" in preset:
+        mus_val = str(preset.get("music_asset") or "")
+        if mus_val or not preserve_media:
+            target["preferred_music"] = mus_val
+
+
 @router.post("/presets/{preset_key}")
 def api_v2_save_preset(preset_key: str, req: PresetSaveReq):
     clean_key = "".join(c for c in preset_key if c.isalnum() or c in ("_", "-"))[:48]
     if not clean_key:
         raise HTTPException(status_code=400, detail="Некорректный ключ пресета")
     preset = save_preset(1, clean_key, req.model_dump(exclude_none=True))
+    # Sync live render parameters to accounts bound to this circle preset so FFmpeg worker & preview execute them
+    if preset.get("layout_mode") == "circle_bg":
+        with _CONFIG_RMW_LOCK:
+            cfg = load_config()
+            accs = cfg.get("accounts") if isinstance(cfg.get("accounts"), dict) else {}
+            changed = False
+            for _, acfg in accs.items():
+                if isinstance(acfg, dict) and (acfg.get("preset_key") or "tg_circles") == clean_key:
+                    _apply_circle_preset_to_account_cfg(acfg, preset, preserve_media=False)
+                    changed = True
+            if changed:
+                save_config(cfg)
     return {"ok": True, "preset": preset}
+
+
+@router.post("/studio/test-render")
+async def api_v2_studio_test_render(account: str = Query("acc1"), preset_key: Optional[str] = Query(None)):
+    """Runs a real 15s test render with optional temporary preset preview without hijacking account preset binding."""
+    init_v2_db()
+    if not ACCOUNT_KEY_RE.match(account):
+        raise HTTPException(status_code=400, detail="Некорректный ключ аккаунта")
+
+    snapshot_acc: Optional[Dict[str, Any]] = None
+    applied_temp = False
+
+    def _prepare_temp_cfg() -> str:
+        nonlocal snapshot_acc, applied_temp
+        with _CONFIG_RMW_LOCK:
+            cfg = load_config()
+            accs = cfg.setdefault("accounts", {})
+            tgt_acc = account if account in accs else next(iter(accs.keys()), "acc1")
+            if tgt_acc not in accs:
+                accs[tgt_acc] = {}
+            if preset_key:
+                presets = list_presets(1)
+                match = next((p for p in presets if p.get("preset_key") == preset_key), None)
+                if match and match.get("layout_mode") == "circle_bg":
+                    import copy
+                    snapshot_acc = copy.deepcopy(accs[tgt_acc])
+                    _apply_circle_preset_to_account_cfg(accs[tgt_acc], match, preserve_media=False)
+                    save_config(cfg)
+                    applied_temp = True
+            return tgt_acc
+
+    def _restore_temp_cfg(tgt_acc: str) -> None:
+        if not applied_temp or snapshot_acc is None:
+            return
+        try:
+            with _CONFIG_RMW_LOCK:
+                cfg = load_config()
+                accs = cfg.setdefault("accounts", {})
+                # Preserve only if account stayed bound to same preset; otherwise restore original binding & values
+                if (snapshot_acc.get("preset_key") or "tg_circles") != preset_key:
+                    accs[tgt_acc] = snapshot_acc
+                    save_config(cfg)
+        except Exception:
+            pass
+
+    target_acc = await asyncio.to_thread(_prepare_temp_cfg)
+
+    from modules.studio_ui import cleanup_old_test_renders
+    from modules.renderer import RENDER_LOCK
+    from scripts.test_render import run_test_render
+    from modules.reviewer import review_video
+
+    await asyncio.to_thread(cleanup_old_test_renders, PROJECT_ROOT / "data" / "rendered", 3)
+    rendered_path: Optional[Path] = None
+    try:
+        async with RENDER_LOCK:
+            rendered_path = await asyncio.to_thread(run_test_render, target_acc)
+        if not rendered_path or not rendered_path.exists():
+            raise HTTPException(status_code=500, detail="Рендер не создал итоговый файл")
+        qa = await asyncio.to_thread(review_video, rendered_path)
+        await asyncio.to_thread(cleanup_old_test_renders, PROJECT_ROOT / "data" / "rendered", 3)
+        return {
+            "ok": True,
+            "status": "ok",
+            "account": target_acc,
+            "video_url": f"/api/video/rendered/{rendered_path.name}",
+            "filename": rendered_path.name,
+            "qa": qa,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        if rendered_path and rendered_path.exists():
+            rendered_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Ошибка тест-рендера: {e}")
+    finally:
+        await asyncio.to_thread(_restore_temp_cfg, target_acc)
 
 
 @router.delete("/presets/{preset_key}")
@@ -821,7 +979,7 @@ def _fmt_local_date_weekday(iso_str: Optional[str], tz_name: str) -> tuple[str, 
         dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        local_dt = dt.astimezone(ZoneInfo(tz_name or "Europe/Moscow"))
+        local_dt = dt.astimezone(_get_tz(tz_name))
         return local_dt.strftime("%Y-%m-%d"), local_dt.weekday()
     except Exception:
         return "", -1
@@ -858,13 +1016,17 @@ def api_v2_queue(
     matching_ids: List[int] = []
 
     target_statuses: Optional[set] = None
-    if bucket and bucket in _QUEUE_BUCKET_STATUSES:
-        target_statuses = set(_QUEUE_BUCKET_STATUSES[bucket])
-    elif status and status != "ALL":
-        target_statuses = {status}
+    is_calendar_all = (bucket == "calendar")
+    if not is_calendar_all:
+        if bucket and bucket in _QUEUE_BUCKET_STATUSES:
+            target_statuses = set(_QUEUE_BUCKET_STATUSES[bucket])
+        elif status and status != "ALL":
+            target_statuses = {status}
 
     for r in all_meta:
         vid_id, acc_raw, st = r[0], (r[1] or "acc1"), r[2]
+        if st == "DELETED":
+            continue
         if account and account != "all" and acc_raw != account:
             continue
         plat = get_account_platform(acc_raw, cfg).lower()
@@ -886,9 +1048,12 @@ def api_v2_queue(
                 break
 
         if target_statuses is None or st in target_statuses:
-            matching_ids.append(vid_id)
+            matching_ids.append((vid_id, 1 if st == "POSTED" else 0))
 
-    page_ids = matching_ids[:limit]
+    if is_calendar_all:
+        # Prioritize active/scheduled/review items ahead of historical POSTED rows so limit never drops upcoming slots
+        matching_ids.sort(key=lambda pair: (pair[1], -pair[0]))
+    page_ids = [pair[0] for pair in matching_ids[:limit]]
     rows = []
     if page_ids:
         placeholders = ",".join("?" for _ in page_ids)
@@ -912,9 +1077,10 @@ def api_v2_queue(
         d["has_playable"] = bool(rp or raw_p)
         d["stream_url"] = f"/api/v2/queue/{d['id']}/stream" if (rp or raw_p) else ""
         d["thumb_url"] = f"/api/video/thumb/{d['id']}" if (rp or raw_p) else ""
-        d["scheduled_human"] = _fmt_local_human(d.get("scheduled_at"), ws_tz)
+        cal_ts = d.get("scheduled_at") or (d.get("updated_at") if d.get("status") == "POSTED" else None)
+        d["scheduled_human"] = _fmt_local_human(cal_ts, ws_tz)
         d["updated_human"] = _fmt_local_human(d.get("updated_at"), ws_tz)
-        s_date, s_wd = _fmt_local_date_weekday(d.get("scheduled_at"), ws_tz)
+        s_date, s_wd = _fmt_local_date_weekday(cal_ts, ws_tz)
         d["scheduled_date"] = s_date
         d["scheduled_weekday"] = s_wd
         enriched.append(d)
@@ -1164,46 +1330,66 @@ def api_v2_patch_account(account_key: str, req: AccountPatchReq):
     init_db()
     if not ACCOUNT_KEY_RE.match(account_key):
         raise HTTPException(status_code=400, detail="Некорректный идентификатор аккаунта")
-    cfg = load_config()
-    accounts = cfg.setdefault("accounts", {})
-    if account_key not in accounts:
-        accounts[account_key] = {}
-        init_account(account_key)
-    target = accounts[account_key]
     data = req.model_dump(exclude_none=True)
 
-    if "is_paused" in data:
-        paused_flag = bool(data.pop("is_paused"))
-        set_account_paused(account_key, paused_flag, reason="Поставлено на паузу вручную" if paused_flag else None)
+    with _CONFIG_RMW_LOCK:
+        cfg = load_config()
+        accounts = cfg.setdefault("accounts", {})
+        if account_key not in accounts:
+            accounts[account_key] = {}
+            init_account(account_key)
+        target = accounts[account_key]
 
-    if "delivery_mode" in data:
-        dm = data["delivery_mode"]
-        if dm == "trial_reel":
-            target["ig_reel_mode"] = "trial_auto"
-        elif dm == "api":
-            target["ig_reel_mode"] = "regular"
-    if "active_hours_start" in data or "active_hours_end" in data:
-        cur_s, cur_e = _parse_active_hours(target)
-        ns = int(data.get("active_hours_start", cur_s))
-        ne = int(data.get("active_hours_end", cur_e))
-        if ne <= ns:
-            raise HTTPException(status_code=400, detail="Час окончания должен быть больше часа начала")
-        target["active_hours"] = f"{ns:02d}:00-{ne:02d}:00"
-    if "vk_mode" in data:
-        target["vk_upload_mode"] = data["vk_mode"]
-    if "default_cover" in data:
-        raw_dc = str(data.pop("default_cover") or "").strip()
-        if raw_dc == "" or raw_dc.lower() in ("авто", "auto"):
+        # Validate all fields BEFORE mutating target dictionary
+        match_preset = None
+        if "preset_key" in data:
+            init_v2_db()
+            match_preset = next((p for p in list_presets(1) if p.get("preset_key") == data["preset_key"]), None)
+            if not match_preset:
+                raise HTTPException(status_code=404, detail="Выбранный шаблон Студии не найден")
+        new_active_hours = None
+        if "active_hours_start" in data or "active_hours_end" in data:
+            cur_s, cur_e = _parse_active_hours(target)
+            ns = int(data.get("active_hours_start", cur_s))
+            ne = int(data.get("active_hours_end", cur_e))
+            if ne <= ns:
+                raise HTTPException(status_code=400, detail="Час окончания должен быть больше часа начала")
+            new_active_hours = f"{ns:02d}:00-{ne:02d}:00"
+        cov_rel = None
+        clear_cov = False
+        if "default_cover" in data:
+            raw_dc = str(data.pop("default_cover") or "").strip()
+            if raw_dc == "" or raw_dc.lower() in ("авто", "auto"):
+                clear_cov = True
+            else:
+                cov_cand = _resolve_existing_media_path(raw_dc) or _resolve_existing_media_path(f"data/uploads/covers/{Path(raw_dc).name}") or _resolve_existing_media_path(f"assets/samples/covers/{Path(raw_dc).name}")
+                if not cov_cand:
+                    raise HTTPException(status_code=400, detail="Файл обложки не найден в разрешённых папках")
+                cov_rel = str(cov_cand.relative_to(PROJECT_ROOT)).replace("\\", "/")
+
+        if "is_paused" in data:
+            paused_flag = bool(data.pop("is_paused"))
+            set_account_paused(account_key, paused_flag, reason="Поставлено на паузу вручную" if paused_flag else None)
+        if "delivery_mode" in data:
+            dm = data["delivery_mode"]
+            if dm == "trial_reel":
+                target["ig_reel_mode"] = "trial_auto"
+            elif dm == "api":
+                target["ig_reel_mode"] = "regular"
+        if new_active_hours is not None:
+            target["active_hours"] = new_active_hours
+        if "vk_mode" in data:
+            target["vk_upload_mode"] = data["vk_mode"]
+        if clear_cov:
             target.pop("cover_path", None)
             target.pop("default_cover", None)
-        else:
-            cov_cand = _resolve_existing_media_path(raw_dc) or _resolve_existing_media_path(f"data/uploads/covers/{Path(raw_dc).name}") or _resolve_existing_media_path(f"assets/samples/covers/{Path(raw_dc).name}")
-            if not cov_cand:
-                raise HTTPException(status_code=400, detail="Файл обложки не найден в разрешённых папках")
-            target["cover_path"] = str(cov_cand.relative_to(PROJECT_ROOT)).replace("\\", "/")
+        elif cov_rel is not None:
+            target["cover_path"] = cov_rel
 
-    target.update(data)
-    save_config(cfg)
+        target.update(data)
+        if match_preset and match_preset.get("layout_mode") == "circle_bg":
+            _apply_circle_preset_to_account_cfg(target, match_preset, preserve_media=True)
+        save_config(cfg)
     return {"ok": True, "account": _safe_account_summary(account_key, target, cfg, list_sources(1))}
 
 
@@ -1562,6 +1748,187 @@ def api_v2_delete_satisfying(asset_id: int):
     if jpg_path and jpg_path.exists() and jpg_path.is_file():
         jpg_path.unlink(missing_ok=True)
     return {"ok": True}
+
+
+@router.get("/assets/sample-frame/{name}")
+def api_v2_sample_frame(name: str):
+    """Serves bundled 16:9 sample preview images for Studio Stream / Podcast modes."""
+    allowed = {
+        "sample_stream_16x9.jpg": PROJECT_ROOT / "assets" / "samples" / "sample_stream_16x9.jpg",
+        "sample_podcast_16x9.jpg": PROJECT_ROOT / "assets" / "samples" / "sample_podcast_16x9.jpg",
+        "test_circle.jpg": PROJECT_ROOT / "assets" / "samples" / "test_circle.jpg",
+    }
+    p = allowed.get(name)
+    if not p or not p.exists():
+        raise HTTPException(status_code=404, detail="Сэмпл-кадр не найден")
+    return FileResponse(p, media_type="image/jpeg")
+
+
+BANNERS_UPLOAD_DIR = PROJECT_ROOT / "data" / "uploads" / "banners"
+
+
+def _clear_studio_banner_cache() -> None:
+    cache_dir = PROJECT_ROOT / "data" / "studio_cache"
+    if not cache_dir.exists():
+        return
+    for cf in cache_dir.glob("*banner*"):
+        try:
+            if cf.is_file():
+                cf.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for cf in cache_dir.glob("alpha_*"):
+        try:
+            if cf.is_file():
+                cf.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@router.get("/assets/banners")
+def api_v2_get_banners():
+    cfg = load_config()
+    paths_cfg = cfg.get("paths") or {}
+    custom_str = str(paths_cfg.get("banner_custom") or "").strip()
+    custom_p = _resolve_existing_media_path(custom_str) if custom_str else None
+    default_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+    active_name = custom_p.name if custom_p else (default_alpha.name if default_alpha.exists() else "banner_test_preview.png")
+    return {
+        "is_custom": bool(custom_p),
+        "active_name": active_name,
+        "preview_url": "/api/preview/banner-frame",
+        "slides": [2.0, 28.0, 55.0],
+    }
+
+
+@router.post("/assets/banner/upload")
+async def api_v2_upload_banner(file: UploadFile = File(...)):
+    """Atomically validates and uploads a custom top banner (.png, .webp, .jpg, .mp4, .mov) without losing old file on error."""
+    try:
+        ext = Path(file.filename or "banner.png").suffix.lower()
+        if ext not in (".png", ".webp", ".jpg", ".jpeg", ".mp4", ".mov", ".m4v"):
+            raise HTTPException(status_code=400, detail="Поддерживаются .png, .webp, .jpg, .mp4, .mov")
+        vol = await asyncio.to_thread(get_volume_breakdown)
+        if float(vol.get("free_mb", 0)) < 120.0:
+            raise HTTPException(status_code=507, detail="Недостаточно свободного места на диске")
+
+        uid = uuid.uuid4().hex[:8]
+
+        def _prep_staging() -> tuple[Path, Path]:
+            BANNERS_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_p = ensure_safe_path_within(
+                BANNERS_UPLOAD_DIR,
+                BANNERS_UPLOAD_DIR / f".tmp_banner_{uid}{ext}",
+            )
+            fin_p = ensure_safe_path_within(
+                BANNERS_UPLOAD_DIR,
+                BANNERS_UPLOAD_DIR / f"custom_banner_{uid}{ext}",
+            )
+            return tmp_p, fin_p
+
+        tmp_dest, final_dest = await asyncio.to_thread(_prep_staging)
+        max_bytes = 50 * 1024 * 1024
+
+        def _append_chunk(p: Path, b: bytes):
+            with open(p, "ab") as f:
+                f.write(b)
+
+        total = 0
+        try:
+            await asyncio.to_thread(tmp_dest.write_bytes, b"")
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=400, detail="Максимальный размер баннера — 50 МБ")
+                await asyncio.to_thread(_append_chunk, tmp_dest, chunk)
+            if total == 0:
+                raise HTTPException(status_code=400, detail="Пустой файл")
+
+            if ext in (".mp4", ".mov", ".m4v"):
+                if not await asyncio.to_thread(_has_mp4_mov_signature, tmp_dest):
+                    raise HTTPException(status_code=400, detail="Файл не является корректным MP4/MOV видео")
+
+                def _check_video_stream() -> bool:
+                    try:
+                        import cv2
+                        cap = cv2.VideoCapture(str(tmp_dest))
+                        ok = cap.isOpened()
+                        ret, frame = cap.read() if ok else (False, None)
+                        cap.release()
+                        return bool(ok and ret and frame is not None)
+                    except Exception:
+                        return False
+
+                if not await asyncio.to_thread(_check_video_stream):
+                    raise HTTPException(status_code=400, detail="В файле не найден корректный видео-поток")
+            else:
+                def _verify_img():
+                    from PIL import Image
+                    with Image.open(tmp_dest) as im:
+                        if im.format not in ("PNG", "JPEG", "WEBP"):
+                            raise ValueError("Unsupported format")
+                        w, h = im.size
+                        if max(w, h) > 2560:
+                            raise ValueError("Image resolution exceeds 2560px")
+                        im.load()
+
+                try:
+                    await asyncio.to_thread(_verify_img)
+                except ValueError as ve:
+                    raise HTTPException(status_code=400, detail=f"Ошибка изображения: {ve}")
+                except Exception:
+                    raise HTTPException(status_code=400, detail="Файл изображения повреждён или не является PNG/JPG/WebP")
+
+            # Commit staged file BEFORE replacing active config and BEFORE removing previous custom banners
+            await asyncio.to_thread(os.replace, tmp_dest, final_dest)
+        except BaseException:
+            await asyncio.to_thread(tmp_dest.unlink, missing_ok=True)
+            raise
+
+        try:
+            rel = str(final_dest.relative_to(PROJECT_ROOT)).replace("\\", "/")
+        except ValueError:
+            rel = str(final_dest)
+
+        def _save_banner_cfg():
+            with _CONFIG_RMW_LOCK:
+                cfg = load_config()
+                paths_cfg = cfg.setdefault("paths", {})
+                paths_cfg["banner_custom"] = rel
+                save_config(cfg)
+            for old in BANNERS_UPLOAD_DIR.glob("custom_banner_*"):
+                if old.is_file() and old.resolve() != final_dest.resolve():
+                    try:
+                        old.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            _clear_studio_banner_cache()
+
+        await asyncio.to_thread(_save_banner_cfg)
+        return {"ok": True, "filename": final_dest.name, "rel_path": rel, "preview_url": "/api/preview/banner-frame"}
+    finally:
+        await file.close()
+
+
+@router.post("/assets/banner/reset")
+def api_v2_reset_banner():
+    with _CONFIG_RMW_LOCK:
+        cfg = load_config()
+        paths_cfg = cfg.setdefault("paths", {})
+        paths_cfg.pop("banner_custom", None)
+        save_config(cfg)
+    if BANNERS_UPLOAD_DIR.exists():
+        for old in BANNERS_UPLOAD_DIR.glob("custom_banner_*"):
+            try:
+                if old.is_file():
+                    old.unlink(missing_ok=True)
+            except OSError:
+                pass
+    _clear_studio_banner_cache()
+    return {"ok": True, "active_name": "banner_alpha.mov", "preview_url": "/api/preview/banner-frame"}
 
 
 @router.get("/settings")

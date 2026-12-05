@@ -144,32 +144,48 @@ async def render_worker_loop():
                 await asyncio.sleep(5)
                 continue
 
-            bg_path = random.choice(bg_candidates)
+            pref_bg = str(acc_cfg.get("preferred_bg") or "").strip()
+            bg_path = next((p for p in bg_candidates if p.name == pref_bg), None) if pref_bg else None
+            if bg_path is None:
+                bg_path = random.choice(bg_candidates)
 
-            # Banner Alpha (assets/ first, container storage, not on 500MB Volume)
-            banner_alpha_path = PROJECT_ROOT / "assets" / "banner_alpha.mov"
-            if not banner_alpha_path.exists():
-                banner_alpha_cfg = PROJECT_ROOT / (paths_dict.get("banner_alpha") or "assets/banner_alpha.mov")
-                if banner_alpha_cfg.exists():
-                    banner_alpha_path = banner_alpha_cfg
+            # Custom banner in paths.banner_custom/banner_alpha takes priority, then default assets/banner_alpha.mov
+            banner_alpha_path = None
+            custom_b_str = str(paths_dict.get("banner_custom") or "").strip()
+            if custom_b_str:
+                cand_custom = resolve_project_path(custom_b_str)
+                if cand_custom and cand_custom.exists():
+                    banner_alpha_path = cand_custom
+            if banner_alpha_path is None:
+                default_banner = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+                if default_banner.exists():
+                    banner_alpha_path = default_banner
+                else:
+                    banner_alpha_cfg = resolve_project_path(paths_dict.get("banner_alpha") or "assets/banner_alpha.mov")
+                    if banner_alpha_cfg and banner_alpha_cfg.exists():
+                        banner_alpha_path = banner_alpha_cfg
 
-            if not banner_alpha_path.exists():
+            if not banner_alpha_path or not banner_alpha_path.exists():
                 logger.error(f"❌ Alpha banner {banner_alpha_path} missing! Run scripts/prep_banner.py first.")
                 update_video(vid_id, status="FAILED", error_msg="Banner alpha file missing")
                 await asyncio.sleep(5)
                 continue
 
-            # Music (Volume data/ first, then config/assets, excluding hidden_assets)
+            # Music (respects music_mode, preferred_music, and music_volume)
+            music_mode = str(acc_cfg.get("music_mode") or "auto").lower()
             music_vol = float(acc_cfg.get("music_volume", 0.25))
             music_path = None
-            if music_vol > 0.0:
+            if music_mode != "off" and music_vol > 0.0:
                 music_candidates = get_available_music(cfg)
                 if music_candidates:
-                    music_path = random.choice(music_candidates)
+                    pref_mus = str(acc_cfg.get("preferred_music") or "").strip()
+                    music_path = next((m for m in music_candidates if m.name == pref_mus), None) if pref_mus else None
+                    if music_path is None:
+                        music_path = random.choice(music_candidates)
                 else:
                     logger.info(f"ℹ️ No music files found; Video #{vid_id} rendering with voice audio only.")
             else:
-                logger.info(f"🔇 Music disabled (volume={music_vol}); Video #{vid_id} rendering voice audio only.")
+                logger.info(f"🔇 Music disabled (mode={music_mode}, volume={music_vol}); Video #{vid_id} rendering voice audio only.")
 
             # Output path (even circle size matches renderer scaling & mask)
             timestamp_str = int(time.time())

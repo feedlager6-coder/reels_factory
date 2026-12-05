@@ -58,6 +58,16 @@ V2_HTML = r"""<!DOCTYPE html>
     html.dark input.bg-transparent { background-color: transparent !important; color: #F5F5F7 !important; }
     .screen-pane { display: none; }
     .screen-pane.active { display: flex; flex-direction: column; gap: 22px; }
+    #scr-studio .studio-circle-only.hidden,
+    #scr-studio .studio-stream-only.hidden,
+    #queueCalendarWrap.hidden,
+    #queueListContainer.hidden,
+    #calUnscheduledStrip.hidden,
+    #phoneCirclePreview.hidden,
+    #phoneGamingView.hidden,
+    #phoneTalknetView.hidden,
+    #phoneSlimeView.hidden,
+    #streamSourceDiagram.hidden { display: none !important; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 999px; }
   </style>
@@ -329,10 +339,55 @@ V2_HTML = r"""<!DOCTYPE html>
           <div class="inset-box p-4 border-warning/30 bg-warning/5 flex flex-wrap items-center justify-between gap-3 text-[12px]">
             <div class="flex items-start gap-2.5">
               <span class="px-2 py-0.5 rounded-full bg-warning/15 text-warning font-semibold shrink-0" data-i18n="src_vod_demo_badge">🟡 Демо-предпросмотр • Скоро</span>
-              <span class="text-txtmuted leading-relaxed" data-i18n="src_vod_demo_desc">Вы уже можете сохранять стримеров и ссылки на записи (VOD) в базу и тестировать отбор хайлайтов. Автоматическая запись прямых эфиров Twitch/Kick и вырезка моментов подключатся вместе с сервером видеообработки.</span>
+              <span class="text-txtmuted leading-relaxed" data-i18n="src_vod_demo_desc">Вы уже можете сохранять стримеров и ссылки на записи (VOD) и тестировать отбор хайлайтов. Ниже показано, как система разбирает 4-часовой стрим шаг за шагом; реальная загрузка с Twitch/Kick включится вместе с сервером авто-нарезки.</span>
             </div>
           </div>
+
+          <div id="vodPipelineCard" class="bento-card p-5 flex flex-col gap-4 border-accent/20">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-[15px] font-semibold" data-i18n="vod_pipe_title">⚙️ Как обрабатывается ссылка на стрим / VOD</h3>
+                <p id="vodPipeActiveUrl" class="text-[12px] text-txtmuted mt-0.5">Пример: twitch.tv/streamer/videos/21849012 • Длительность: 4ч 18м (16:9 1080p)</p>
+              </div>
+              <div class="flex items-center gap-2 text-[11px]">
+                <span class="px-2.5 py-1 rounded-full bg-inset border border-hairline text-txtmuted" data-i18n="vod_route_lbl">Рассылка: Кросс-пост YouTube + IG + VK</span>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-[11px]">
+              <div class="inset-box p-3 flex flex-col gap-1 border-accent/25">
+                <div class="font-semibold text-accent" data-i18n="vp_s1_t">1. Сканирование VOD</div>
+                <div class="text-txtmuted leading-snug" data-i18n="vp_s1_d">Читаем длину записи (4ч+), FPS и положение веб-камеры 16:9.</div>
+              </div>
+              <div class="inset-box p-3 flex flex-col gap-1 border-accent/25">
+                <div class="font-semibold text-accent" data-i18n="vp_s2_t">2. Пики + Тихие</div>
+                <div class="text-txtmuted leading-snug" data-i18n="vp_s2_d">Ищем взрыв чата ×2.5+. «Тихие моменты» ловят клатчи без крика.</div>
+              </div>
+              <div class="inset-box p-3 flex flex-col gap-1 border-accent/25">
+                <div class="font-semibold text-accent" data-i18n="vp_s3_t">3. AI-оценка сцен</div>
+                <div class="text-txtmuted leading-snug" data-i18n="vp_s3_d">Расшифровка речи + отбор 8–15 сцен с завязкой 0–3с и финалом.</div>
+              </div>
+              <div class="inset-box p-3 flex flex-col gap-1 border-success/25">
+                <div class="font-semibold text-success" data-i18n="vp_s4_t">4. Без дублей</div>
+                <div class="text-txtmuted leading-snug" data-i18n="vp_s4_d">Сверка с базой выложенных клипов; при совпадении сдвиг ±3с.</div>
+              </div>
+              <div class="inset-box p-3 flex flex-col gap-1 border-success/25">
+                <div class="font-semibold text-success" data-i18n="vp_s5_t">5. Нарезка 9:16</div>
+                <div class="text-txtmuted leading-snug" data-i18n="vp_s5_d">Склейка по шаблону Студии → рассылка в YouTube / IG / VK.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between">
+            <h3 class="text-[14px] font-semibold text-txtmuted" data-i18n="vod_saved_hdr">Сохранённые стримеры и ссылки на VOD</h3>
+          </div>
           <div id="streamersStrip" class="grid grid-cols-1 md:grid-cols-3 gap-4"></div>
+
+          <div class="inset-box p-3.5 border-hairline flex flex-wrap items-center justify-between gap-2 text-[12px]">
+            <div class="flex items-center gap-2">
+              <span class="px-2 py-0.5 rounded-full bg-warning/15 text-warning font-semibold text-[11px]" data-i18n="demo_cands_badge">🟡 Демо-примеры нарезки</span>
+              <span class="text-txtmuted" data-i18n="demo_cands_note">Ниже показан фиксированный пример разбора стрима (НЕ результат анализа вашей вставленной ссылки).</span>
+            </div>
+          </div>
           <div id="candidatesList" class="flex flex-col gap-4"></div>
         </div>
       </section>
@@ -342,245 +397,351 @@ V2_HTML = r"""<!DOCTYPE html>
         <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
           <div>
             <h1 class="text-[28px] font-semibold tracking-tight" data-i18n="h1_studio">Студия макетов 9:16</h1>
-            <p class="text-[13px] text-txtmuted mt-0.5" data-i18n="sub_studio">Выберите формат кадра и оформите видео: сплит игры и вебки, авто-фокус лица, ТГ-кружок на фоне или залипалка</p>
+            <p class="text-[13px] text-txtmuted mt-0.5" data-i18n="sub_studio">Настройте точное расположение элементов на холсте 1080×1920 — для кружков Telegram (работает сейчас) или для стримов 16:9</p>
           </div>
-          <span class="self-start px-3 py-1 rounded-full bg-accent/10 border border-accent/25 text-accent text-[11px]" data-i18n="studio_sync_note">Живой рендер: «Кружок ТГ + Фон» • Сплит/авто-фокус — конструктор под сервер нарезки</span>
+          <span id="studioSyncBadge" class="self-start px-3 py-1 rounded-full bg-success/15 border border-success/30 text-success text-[11px]" data-i18n="studio_sync_note">● Настройки Кружков сразу сохраняются в живой рендер</span>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-wrap items-center gap-2">
-            <div id="presetTabs" class="flex flex-wrap items-center gap-2"></div>
-            <button onclick="openNewPresetModal()" class="px-3 py-1.5 rounded-full bg-elevated border border-hairline hover:bg-hoverbg text-[12px] text-accent" data-i18n="btn_new_preset">+ Новый шаблон</button>
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <button id="btnDeletePreset" onclick="deleteActivePreset()" class="hidden px-3 py-1.5 rounded-full border border-critical/30 text-critical hover:bg-critical/10 text-[12px]" data-i18n="btn_del_preset">Удалить</button>
-            <button onclick="cloneActivePreset()" class="px-3.5 py-1.5 rounded-full bg-elevated border border-hairline hover:bg-hoverbg text-[12px] text-txtmuted hover:text-txtprimary" data-i18n="btn_clone_preset">📋 Клонировать</button>
-            <div class="inline-flex p-0.5 rounded-full bg-inset border border-hairline text-[12px]">
-              <button id="prevModeStream" onclick="setStudioPreviewSource('stream')" class="px-3 py-1 rounded-full bg-accent text-white" data-i18n="prev_stream">16:9 Стрим</button>
-              <button id="prevModeCircle" onclick="setStudioPreviewSource('circle')" class="px-3 py-1 rounded-full text-txtmuted" data-i18n="prev_circle">1:1 Кружок</button>
+        <!-- Primary 2-Mode Separation + Saved Presets -->
+        <div class="flex flex-col gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="inline-flex p-1 rounded-full bg-elevated border border-hairline text-[13px] font-medium">
+              <button id="studioCatCircle" onclick="switchStudioCategory('circle')" class="px-4 py-1.5 rounded-full bg-accent text-white transition-all" data-i18n="st_cat_circle">⭕ Кружки Telegram (1:1 → 9:16)</button>
+              <button id="studioCatStream" onclick="switchStudioCategory('stream')" class="px-4 py-1.5 rounded-full text-txtmuted hover:text-txtprimary transition-all" data-i18n="st_cat_stream">🎬 Стримы и видео (16:9 → 9:16)</button>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="btnDeletePreset" onclick="deleteActivePreset()" class="hidden px-3 py-1.5 rounded-full border border-critical/30 text-critical hover:bg-critical/10 text-[12px]" data-i18n="btn_del_preset">Удалить</button>
+              <button onclick="cloneActivePreset()" class="px-3.5 py-1.5 rounded-full bg-elevated border border-hairline hover:bg-hoverbg text-[12px] text-txtmuted hover:text-txtprimary" data-i18n="btn_clone_preset">📋 Клонировать</button>
+              <button onclick="openNewPresetModal()" class="px-3 py-1.5 rounded-full bg-elevated border border-hairline hover:bg-hoverbg text-[12px] text-accent" data-i18n="btn_new_preset">+ Новый шаблон</button>
             </div>
           </div>
+          <div id="presetTabs" class="flex flex-wrap items-center gap-2"></div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <!-- Left Sticky iPhone 9:16 Live Preview with Real Assets -->
+          <!-- Left Sticky iPhone 9:16 Live Preview (Exact 300x533 proportional scale of 1080x1920) -->
           <div class="lg:col-span-5 flex flex-col items-center gap-3.5 lg:sticky lg:top-20">
-            <div class="w-full max-w-[300px] h-[585px] rounded-[42px] border-[5px] border-zinc-800 bg-black p-3 relative overflow-hidden shadow-2xl flex flex-col justify-between">
-              <div class="w-24 h-5 bg-zinc-950 rounded-full mx-auto z-30 border border-white/5"></div>
-              <div id="phoneStage" class="absolute inset-0 flex flex-col items-center justify-center overflow-hidden rounded-[36px]">
-                <img id="phoneBgImg" src="/api/preview/background/acc1/bg_beach.mp4" alt="" class="absolute inset-0 w-full h-full object-cover transition-all" onerror="this.classList.add('hidden')" />
-                <div id="phoneBgLayer" class="absolute inset-0 bg-black/35 transition-all"></div>
+            <div class="w-[310px] rounded-[42px] border-[5px] border-zinc-800 bg-black p-[5px] relative shadow-2xl">
+              <div class="w-24 h-4 bg-zinc-950 rounded-full mx-auto absolute top-2.5 left-1/2 -translate-x-1/2 z-40 border border-white/5 pointer-events-none"></div>
+              <!-- Exact 9:16 stage: 300px wide x 533px tall (scale = 300 / 1080) -->
+              <div id="phoneStage" class="w-[300px] h-[533px] relative overflow-hidden rounded-[34px] bg-black select-none">
+                <img id="phoneBgImg" src="/api/preview/background/acc1/bg_beach.mp4" alt="" class="absolute inset-0 w-full h-full object-cover transition-all" onload="this.classList.remove('hidden')" onerror="this.classList.add('hidden')" />
+                <div id="phoneBgLayer" class="hidden"></div>
+                <div id="phoneCenterGuide" class="hidden absolute top-0 bottom-0 left-1/2 w-[1px] bg-warning/90 z-40 pointer-events-none"></div>
 
-                <!-- MODE A: Gaming Split -->
-                <div id="phoneGamingView" class="relative z-10 w-full h-full flex flex-col">
-                  <div class="h-[42%] bg-gradient-to-br from-slate-900/90 via-blue-950/75 to-zinc-950/90 flex flex-col items-center justify-center border-b-2 border-white/20 relative p-3">
-                    <div id="phoneCamBox" class="w-36 h-32 bg-gradient-to-tr from-sky-900/80 to-indigo-800/70 border-2 border-accent/80 flex flex-col items-center justify-center text-center p-2 shadow-xl transition-all rounded-2xl relative overflow-hidden">
-                      <span id="phoneCamIcon" class="text-[24px] inline-block transition-transform">🎙️</span>
-                      <span class="text-[11px] font-semibold text-white mt-1" data-i18n="ph_cam_title">Вебка стримера</span>
-                      <span class="text-[9px] text-white/70" data-i18n="ph_cam_sub">Вырезана с угла 16:9</span>
-                    </div>
+                <!-- STREAM MODE VIEWS (Hidden in Circle Mode) -->
+                <div id="phoneGamingView" class="hidden relative z-10 w-full h-full flex flex-col">
+                  <div id="phoneGamingCamSlot" style="height:40%;" class="relative overflow-hidden bg-zinc-950 border-b-2 border-accent/80 flex items-center justify-center">
+                    <img id="phoneGamingCamImg" src="/api/v2/assets/sample-frame/sample_stream_16x9.jpg" alt="" class="absolute inset-0 w-full h-full object-cover object-left-top scale-150" />
+                    <span class="relative z-10 px-2 py-0.5 rounded bg-black/75 text-[10px] text-white font-medium border border-accent/40" data-i18n="ph_cam_title">Зона веб-камеры (верх)</span>
                   </div>
-                  <div class="h-[58%] bg-gradient-to-tr from-emerald-950/85 via-slate-950 to-zinc-900/90 flex flex-col items-center justify-center relative p-4 text-center">
-                    <span class="text-[26px]">🎮</span>
-                    <span class="text-[12px] font-semibold text-white mt-1" data-i18n="ph_game_title">Игровой экран 16:9</span>
-                    <span class="text-[10px] text-white/70 mt-0.5" data-i18n="ph_game_sub">Основная сцена без обрезки лица</span>
+                  <div class="flex-1 relative overflow-hidden bg-black flex items-center justify-center">
+                    <img id="phoneGamingGameImg" src="/api/v2/assets/sample-frame/sample_stream_16x9.jpg" alt="" class="w-full h-full object-cover object-center" />
+                    <span class="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/75 text-[10px] text-white/90" data-i18n="ph_game_title">Игровая сцена 16:9</span>
                   </div>
                 </div>
 
-                <!-- MODE B: Auto-Focus Speaker -->
-                <div id="phoneTalknetView" class="hidden relative z-10 w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900/85 via-slate-900/85 to-black/90 p-5 text-center">
-                  <div id="phoneTalknetBox" class="w-56 h-72 border-2 border-success/80 rounded-2xl bg-gradient-to-tr from-slate-800/90 to-zinc-900/80 flex flex-col items-center justify-center relative shadow-2xl">
-                    <span class="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-success/20 border border-success/40 text-success text-[9px] font-mono" data-i18n="ph_focus_badge">АВТО-НАВЕДЕНИЕ</span>
-                    <span id="phoneTalkIcon" class="text-[42px] inline-block transition-transform">🗣️</span>
-                    <span class="text-[13px] font-semibold text-white mt-2" data-i18n="ph_focus_title">Умный кроп 9:16</span>
-                    <span class="text-[10px] text-white/70 mt-1 px-4" data-i18n="ph_focus_sub">Камера плавно держит говорящего крупно по центру кадра</span>
+                <div id="phoneTalknetView" class="hidden relative z-10 w-full h-full overflow-hidden bg-black flex items-center justify-center">
+                  <img id="phoneTalkImg" src="/api/v2/assets/sample-frame/sample_podcast_16x9.jpg" alt="" class="w-full h-full object-cover object-[28%_45%] transition-transform" />
+                  <div class="absolute inset-6 border-2 border-dashed border-success/75 rounded-2xl pointer-events-none flex items-start justify-start p-2">
+                    <span class="px-2 py-0.5 rounded bg-black/80 text-success text-[9px] font-mono" data-i18n="ph_focus_badge">АВТО-НАВЕДЕНИЕ 9:16</span>
                   </div>
                 </div>
 
-                <!-- MODE C: Satisfying Split -->
                 <div id="phoneSlimeView" class="hidden relative z-10 w-full h-full flex flex-col">
-                  <div class="h-[54%] bg-gradient-to-b from-slate-900/90 to-zinc-900/90 flex flex-col items-center justify-center border-b-2 border-white/20 p-3 text-center">
-                    <span class="text-[26px]">🎬</span>
-                    <span class="text-[12px] font-semibold text-white mt-1" data-i18n="ph_slime_top">Основное видео</span>
-                    <span class="text-[10px] text-white/70" data-i18n="ph_slime_top_sub">Верхняя половина 9:16</span>
+                  <div class="h-[54%] relative overflow-hidden bg-black border-b-2 border-white/25 flex items-center justify-center">
+                    <img id="phoneSlimeTopImg" src="/api/v2/assets/sample-frame/sample_stream_16x9.jpg" alt="" class="w-full h-full object-cover" />
+                    <span class="absolute top-3 left-3 px-2 py-0.5 rounded bg-black/75 text-[10px] text-white" data-i18n="ph_slime_top">Основной клип 16:9</span>
                   </div>
                   <div class="h-[46%] relative overflow-hidden bg-black flex items-center justify-center">
                     <video id="phoneSlimeVideo" muted loop playsinline preload="none" class="w-full h-full object-cover"></video>
-                    <span id="phoneBottomLabel" class="absolute bottom-2 left-2 right-2 text-center px-2 py-1 rounded bg-black/70 text-[10px] text-white/90">🍭 Залипалка снизу</span>
+                    <span id="phoneBottomLabel" class="absolute bottom-2 left-2 right-2 text-center px-2 py-1 rounded bg-black/70 text-[10px] text-white/90" data-i18n="ph_slime_bot">🍭 Залипалка снизу</span>
                   </div>
                 </div>
 
-                <!-- MODE D: Telegram Circle + Background -->
-                <div id="phoneCirclePreview" class="hidden relative z-10 w-full h-full flex flex-col items-center justify-center">
-                  <div id="phoneCircleBanner" class="mb-3 px-4 py-1.5 rounded-xl bg-accent/90 text-white text-[11px] font-bold shadow-lg transition-transform">🔥 БАННЕР / ОБЛОЖКА</div>
-                  <div id="phoneCircleWin" class="w-48 h-48 rounded-full border-4 border-white/90 overflow-hidden bg-black flex items-center justify-center shadow-2xl transition-all">
-                    <video id="phoneCircleVideo" poster="/api/preview/circle-frame" muted loop playsinline preload="none" class="w-full h-full object-cover transition-transform"></video>
+                <!-- CIRCLE MODE ELEMENTS (Draggable 1:1 Circle & Real Alpha Banner) -->
+                <div id="phoneCirclePreview" class="hidden absolute inset-0 z-10">
+                  <div id="phoneCircleShadow" class="absolute pointer-events-none"></div>
+                  <div id="phoneCircleWin" title="Потяните, чтобы сдвинуть кружок" class="touch-none absolute overflow-hidden bg-black cursor-grab active:cursor-grabbing z-10">
+                    <video id="phoneCircleVideo" poster="/api/preview/circle-frame" muted loop playsinline preload="none" class="w-full h-full object-cover pointer-events-none transition-transform"></video>
                   </div>
-                  <span class="mt-2 px-2.5 py-0.5 rounded-full bg-black/65 text-[10px] text-white/80" data-i18n="ph_circ_cap">Кружок из Telegram поверх фона</span>
+                  <div id="phoneBannerWrap" title="Потяните, чтобы сдвинуть баннер" class="touch-none absolute cursor-grab active:cursor-grabbing z-20 flex items-center justify-center">
+                    <img id="phoneBannerImg" src="/api/preview/banner-frame?timestamp=2.0" alt="Banner" class="w-full h-auto pointer-events-none select-none" />
+                  </div>
                 </div>
 
-                <div id="phoneHookBadge" class="absolute top-11 left-5 right-5 z-20 text-center pointer-events-none">
-                  <span class="inline-block px-3.5 py-1.5 rounded-xl bg-black/80 border border-white/15 text-white text-[12px] font-bold tracking-tight shadow-lg" data-i18n="ph_hook_sample">ДОСМОТРИ ДО КОНЦА 😱</span>
+                <!-- Shared Hook & Subtitles Overlay -->
+                <div id="phoneHookBadge" class="hidden absolute top-10 left-4 right-4 z-30 text-center pointer-events-none">
+                  <span class="inline-block px-3 py-1 rounded-xl bg-black/80 border border-white/15 text-white text-[12px] font-bold tracking-tight shadow-lg" data-i18n="ph_hook_sample">ДОСМОТРИ ДО КОНЦА 😱</span>
                 </div>
-                <div id="phoneCaptions" class="absolute bottom-24 left-4 right-12 z-20 text-center pointer-events-none">
-                  <span id="phoneCapSpan" class="text-[17px] font-extrabold text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)]">ВОТ ЭТО <span id="phoneCapHi" style="color:#FF9F0A;">МОМЕНТ</span></span>
+                <div id="phoneCaptions" class="hidden absolute bottom-20 left-4 right-10 z-30 text-center pointer-events-none">
+                  <span id="phoneCapSpan" class="text-[16px] font-extrabold text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)]">ВОТ ЭТО <span id="phoneCapHi" style="color:#FF9F0A;">МОМЕНТ</span></span>
                 </div>
-                <div id="phoneSafeZones" class="absolute inset-0 z-20 pointer-events-none">
-                  <div class="absolute inset-3 border border-dashed border-success/50 rounded-2xl"></div>
-                  <div class="absolute right-3 bottom-24 flex flex-col items-center gap-3 text-white/80 text-[10px]">
+                <div id="phoneSafeZones" class="absolute inset-0 z-30 pointer-events-none">
+                  <div class="absolute inset-2.5 border border-dashed border-success/45 rounded-2xl"></div>
+                  <div class="absolute right-2.5 bottom-20 flex flex-col items-center gap-2.5 text-white/85 text-[10px]">
                     <span>❤️ 42K</span><span>💬 1.2K</span><span>↗️</span>
                   </div>
-                  <div class="absolute bottom-5 left-4 right-14 text-[11px] text-white/75 truncate">@reelsfactory_pro • Новый клип</div>
+                  <div class="absolute bottom-3.5 left-3.5 right-12 text-[11px] text-white/80 truncate" data-i18n="ph_handle_cap">@reelsfactory_pro • Новый клип</div>
                 </div>
               </div>
             </div>
-            <div id="phoneModeExplain" class="w-full max-w-[300px] inset-box p-3 text-[11px] text-txtmuted text-center leading-snug">—</div>
-            <div class="flex flex-wrap items-center justify-center gap-2">
+
+            <!-- 16:9 Source Diagram (Visible ONLY in Stream Mode to visually show how 16:9 becomes 9:16!) -->
+            <div id="streamSourceDiagram" class="hidden w-[310px] bento-card p-3 flex flex-col gap-2">
+              <div class="text-[11px] font-medium text-txtmuted" data-i18n="st_16x9_diag">Исходник 16:9 → как вырезается в 9:16:</div>
+              <div class="relative aspect-video rounded-xl overflow-hidden border border-hairline bg-black">
+                <img id="streamDiagramImg" src="/api/v2/assets/sample-frame/sample_stream_16x9.jpg" alt="16:9 source" class="w-full h-full object-cover opacity-85" />
+                <div id="diagCamBox" class="absolute top-1.5 left-1.5 w-[26%] h-[34%] border-2 border-accent bg-accent/15 rounded-md flex items-end p-1"><span id="diagCamLbl" class="text-[9px] bg-black/80 px-1 rounded text-accent" data-i18n="diag_cam">1. Вебка</span></div>
+                <div id="diagGameBox" class="absolute inset-y-1 left-[28%] right-[28%] border-2 border-success bg-success/10 rounded-md flex items-end justify-center p-1"><span id="diagGameLbl" class="text-[9px] bg-black/80 px-1 rounded text-success" data-i18n="diag_game">2. Центр 9:16</span></div>
+              </div>
+            </div>
+
+            <div id="phoneModeExplain" class="w-full max-w-[310px] inset-box p-3 text-[11px] text-txtmuted text-center leading-snug">—</div>
+
+            <div class="flex flex-wrap items-center justify-center gap-2 max-w-[310px]">
               <button onclick="toggleSafeZones()" id="btnSafeZones" class="px-3 py-1.5 rounded-full bg-success/10 border border-success/30 text-success text-[11px] font-medium"></button>
-              <label class="cursor-pointer px-3 py-1.5 rounded-full bg-elevated border border-hairline hover:bg-hoverbg text-[11px] font-medium">
+              <label class="studio-circle-only cursor-pointer px-3 py-1.5 rounded-full bg-elevated border border-hairline hover:bg-hoverbg text-[11px] font-medium">
                 <span data-i18n="btn_upload_test_circle">⭕ Тест-кружок</span>
                 <input id="studioTestCircleInput" type="file" accept=".mp4,.mov" class="hidden" onchange="uploadTestCirclePreview(this)" />
               </label>
-              <button onclick="runRealTestRender()" id="btnRealTestRender" class="px-3 py-1.5 rounded-full bg-accent/15 border border-accent/35 text-accent hover:bg-accent/25 text-[11px] font-medium" data-i18n="btn_test_render_15s">▶ Тест-рендер 15с</button>
+              <button onclick="resetTestCirclePreview()" class="studio-circle-only px-2.5 py-1.5 rounded-full bg-elevated border border-hairline hover:bg-hoverbg text-[11px]" title="Сбросить тест-кружок">↩️</button>
+              <div class="studio-circle-only flex items-center gap-1.5 w-full justify-center mt-1">
+                <select id="studioTestRenderAcc" onchange="loadStudio()" class="bg-elevated border border-hairline rounded-full px-2.5 py-1 text-[11px]"></select>
+                <button onclick="runRealTestRender()" id="btnRealTestRender" class="px-3.5 py-1.5 rounded-full bg-accent text-white hover:bg-blue-500 text-[11px] font-medium" data-i18n="btn_test_render_15s">▶ Реальный тест-рендер (15с)</button>
+              </div>
             </div>
           </div>
 
-          <!-- Right Settings Accordions -->
+          <!-- Right Settings Panel (Strictly Filtered by Mode!) -->
           <div class="lg:col-span-7 flex flex-col gap-4">
-            <div class="bento-card p-5 flex flex-col gap-4">
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <h3 class="text-[15px] font-semibold" data-i18n="st_card1">📐 1. Выберите тип макета 9:16</h3>
-                <input id="inpPresetName" type="text" class="inset-box px-3 py-1 text-[12px] w-44 text-right focus:border-accent focus:ring-0" placeholder="Название шаблона" />
-              </div>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3" id="layoutTiles">
-                <button onclick="setLayoutMode('gaming_split')" data-lmode="gaming_split" class="lmode-tile inset-box p-3.5 text-left transition-all flex flex-col justify-between gap-1.5">
-                  <div>
-                    <div class="text-[13px] font-semibold" data-i18n="lm_gaming_t">🎮 Игровой сплит</div>
-                    <p class="text-[11px] text-txtmuted mt-1 leading-snug" data-i18n="lm_gaming_d">Для игр (CS2, Dota, GTA): сверху вебка, снизу 16:9 экран игры.</p>
-                  </div>
-                  <span class="self-start px-2 py-0.5 rounded-full bg-success/15 text-success text-[10px]" data-i18n="badge_monet_safe">✓ Подходит для монетизации</span>
-                </button>
-                <button onclick="setLayoutMode('talknet_crop')" data-lmode="talknet_crop" class="lmode-tile inset-box p-3.5 text-left transition-all flex flex-col justify-between gap-1.5">
-                  <div>
-                    <div class="text-[13px] font-semibold" data-i18n="lm_talk_t">🗣️ Авто-фокус на спикере</div>
-                    <p class="text-[11px] text-txtmuted mt-1 leading-snug" data-i18n="lm_talk_d">Для подкастов и IRL: ИИ сам держит лицо говорящего крупно по центру.</p>
-                  </div>
-                  <span class="self-start px-2 py-0.5 rounded-full bg-success/15 text-success text-[10px]" data-i18n="badge_monet_safe">✓ Подходит для монетизации</span>
-                </button>
-                <button onclick="setLayoutMode('circle_bg')" data-lmode="circle_bg" class="lmode-tile inset-box p-3.5 text-left transition-all flex flex-col justify-between gap-1.5">
-                  <div>
-                    <div class="text-[13px] font-semibold" data-i18n="lm_circ_t">⭕ Кружок ТГ + Фон 9:16</div>
-                    <p class="text-[11px] text-txtmuted mt-1 leading-snug" data-i18n="lm_circ_d">Круглое видео из Telegram ставится по центру поверх живого 9:16 фона.</p>
-                  </div>
-                  <span class="self-start px-2 py-0.5 rounded-full bg-success/15 text-success text-[10px]" data-i18n="badge_tg_live">● Работает в рендере сейчас</span>
-                </button>
-                <button onclick="setLayoutMode('slime_split')" data-lmode="slime_split" class="lmode-tile inset-box p-3.5 text-left transition-all flex flex-col justify-between gap-1.5">
-                  <div>
-                    <div class="text-[13px] font-semibold" data-i18n="lm_slime_t">🍭 Сплит + Залипалка снизу</div>
-                    <p class="text-[11px] text-txtmuted mt-1 leading-snug" data-i18n="lm_slime_d">Сверху клип, снизу гипно-видео (ASMR / паркур / песок) для досмотров.</p>
-                  </div>
-                  <span class="self-start px-2 py-0.5 rounded-full bg-warning/15 text-warning text-[10px]" data-i18n="badge_reach_risk">⚠️ Охваты (риск для монетизации)</span>
-                </button>
-              </div>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div class="flex items-center justify-between inset-box px-3.5 py-2.5 text-[12px]">
-                  <span class="text-txtmuted" data-i18n="st_win_shape">Форма окна (Кружок / Сплит)</span>
-                  <div class="inline-flex bg-elevated p-0.5 rounded-full border border-hairline">
-                    <button onclick="setWindowShape('circle')" id="shpCircle" class="px-2.5 py-0.5 rounded-full" data-i18n="shp_circle">Круг</button>
-                    <button onclick="setWindowShape('rounded_square')" id="shpSquare" class="px-2.5 py-0.5 rounded-full" data-i18n="shp_square">Квадрат</button>
-                  </div>
-                </div>
-                <label class="flex items-center justify-between inset-box px-3.5 py-2.5 text-[12px] cursor-pointer">
-                  <span class="text-txtmuted" data-i18n="st_mirror">Отзеркалить кадр (уникальность)</span>
-                  <input id="inpMirror" type="checkbox" onchange="syncStudioPreview()" class="rounded border-hairline bg-elevated text-accent focus:ring-0" />
-                </label>
-              </div>
+            <div class="bento-card p-4 flex flex-wrap items-center justify-between gap-3">
+              <div class="text-[12px] text-txtmuted" data-i18n="st_preset_name_lbl">Название шаблона:</div>
+              <input id="inpPresetName" type="text" data-i18n-ph="st_preset_ph" class="inset-box px-3.5 py-1.5 text-[13px] w-56 focus:border-accent focus:ring-0" placeholder="Название шаблона" />
             </div>
 
-            <div class="bento-card p-5 flex flex-col gap-4">
-              <h3 class="text-[15px] font-semibold" data-i18n="st_card2">🎬 2. Фон 9:16 и видео-залипалка (сохраняются в шаблон)</h3>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">
-                <label class="inset-box p-3 flex flex-col gap-1.5">
-                  <span class="text-txtmuted" data-i18n="st_bg_pick">Фон 9:16 (для Кружков)</span>
-                  <select id="inpBgAsset" onchange="syncStudioPreview()" class="bg-elevated border border-hairline rounded-lg px-2.5 py-1.5 text-[12px]"></select>
-                </label>
-                <label class="inset-box p-3 flex flex-col gap-1.5">
-                  <span class="text-txtmuted" data-i18n="st_slime_pick">Залипалка снизу (для Сплита)</span>
-                  <select id="inpSlimeAsset" onchange="syncStudioPreview()" class="bg-elevated border border-hairline rounded-lg px-2.5 py-1.5 text-[12px]"></select>
-                </label>
-              </div>
-            </div>
-
-            <div class="bento-card p-5 flex flex-col gap-4">
-              <h3 class="text-[15px] font-semibold" data-i18n="st_card3">💬 3. Анимированные субтитры и заголовок-хук 0–3с</h3>
-              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 inset-box p-3.5 text-[12px]">
-                <label class="flex items-center gap-2 cursor-pointer sm:col-span-1">
-                  <input id="inpSubsOn" type="checkbox" checked onchange="syncStudioPreview()" class="rounded bg-elevated border-hairline text-accent focus:ring-0" />
-                  <span data-i18n="st_karaoke">Караоке-слова</span>
-                </label>
-                <label class="flex items-center justify-between gap-2">
-                  <span class="text-txtmuted" data-i18n="st_font">Шрифт:</span>
-                  <select id="inpSubFont" onchange="syncStudioPreview()" class="bg-elevated border border-hairline rounded-lg px-2 py-1 text-[11px]">
-                    <option value="Inter Black">Inter Black</option>
-                    <option value="Montserrat ExtraBold">Montserrat</option>
-                    <option value="DejaVu Sans Bold">DejaVu Bold</option>
-                  </select>
-                </label>
+            <!-- ===== STREAM MODE ONLY CARDS ===== -->
+            <div class="studio-stream-only hidden flex flex-col gap-4">
+              <div class="bento-card p-5 flex flex-col gap-4">
                 <div class="flex items-center justify-between gap-2">
-                  <select id="inpSubWords" onchange="syncStudioPreview()" class="bg-elevated border border-hairline rounded-lg px-2 py-1 text-[11px]">
-                    <option value="1-3">1–3 слова</option>
-                    <option value="1">По 1 слову</option>
-                    <option value="2-4">2–4 слова</option>
-                  </select>
-                  <input id="inpHiColor" type="color" value="#FF9F0A" onchange="syncStudioPreview()" class="w-7 h-7 rounded bg-transparent border-0 cursor-pointer shrink-0" />
+                  <h3 class="text-[15px] font-semibold" data-i18n="st_stream_card1">📐 1. Компоновка горизонтального видео 16:9</h3>
+                  <span class="px-2.5 py-0.5 rounded-full bg-warning/15 text-warning text-[10px]" data-i18n="st_phase1_badge">🟡 Для сервера нарезки</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3" id="layoutTiles">
+                  <button onclick="setLayoutMode('gaming_split')" data-lmode="gaming_split" class="lmode-tile inset-box p-3.5 text-left transition-all flex flex-col justify-between gap-1.5">
+                    <div>
+                      <div class="text-[13px] font-semibold" data-i18n="lm_gaming_t">🎮 Игровой сплит</div>
+                      <p class="text-[11px] text-txtmuted mt-1 leading-snug" data-i18n="lm_gaming_d">Сверху вебка 16:9, снизу основной экран игры.</p>
+                    </div>
+                    <span class="self-start px-2 py-0.5 rounded-full bg-success/15 text-success text-[10px]" data-i18n="badge_monet_safe">✓ Монетизация OK</span>
+                  </button>
+                  <button onclick="setLayoutMode('talknet_crop')" data-lmode="talknet_crop" class="lmode-tile inset-box p-3.5 text-left transition-all flex flex-col justify-between gap-1.5">
+                    <div>
+                      <div class="text-[13px] font-semibold" data-i18n="lm_talk_t">🗣️ Авто-фокус</div>
+                      <p class="text-[11px] text-txtmuted mt-1 leading-snug" data-i18n="lm_talk_d">ИИ сам наводит камеру 9:16 на говорящего (подкаст/IRL).</p>
+                    </div>
+                    <span class="self-start px-2 py-0.5 rounded-full bg-success/15 text-success text-[10px]" data-i18n="badge_monet_safe">✓ Монетизация OK</span>
+                  </button>
+                  <button onclick="setLayoutMode('slime_split')" data-lmode="slime_split" class="lmode-tile inset-box p-3.5 text-left transition-all flex flex-col justify-between gap-1.5">
+                    <div>
+                      <div class="text-[13px] font-semibold" data-i18n="lm_slime_t">🍭 Сплит + Залипалка</div>
+                      <p class="text-[11px] text-txtmuted mt-1 leading-snug" data-i18n="lm_slime_d">Сверху видео 16:9, снизу гипно-клип из Ассетов.</p>
+                    </div>
+                    <span class="self-start px-2 py-0.5 rounded-full bg-warning/15 text-warning text-[10px]" data-i18n="badge_reach_risk">⚠️ Охваты (риск)</span>
+                  </button>
+                </div>
+
+                <div id="streamCamHeightRow" class="inset-box p-3.5 flex flex-col gap-1.5 text-[12px]">
+                  <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_cam_ratio">Высота окна веб-камеры сверху (%)</span><span id="valCamRatio" class="tabular-nums font-medium">40%</span></div>
+                  <input id="inpCamRatio" type="range" min="25" max="50" step="1" value="40" oninput="syncStudioPreview()" />
+                </div>
+
+                <div id="streamSlimePickRow" class="hidden inset-box p-3.5 flex flex-col gap-1.5 text-[12px]">
+                  <span class="text-txtmuted" data-i18n="st_slime_pick">Видео-залипалка для нижней половины 9:16</span>
+                  <select id="inpSlimeAsset" onchange="syncStudioPreview()" class="bg-elevated border border-hairline rounded-lg px-2.5 py-1.5 text-[12px]"></select>
                 </div>
               </div>
-              <div class="flex flex-wrap items-center justify-between gap-3 inset-box p-3.5">
-                <label class="flex items-center gap-2.5 text-[13px] cursor-pointer">
-                  <input id="inpHookOn" type="checkbox" checked onchange="syncStudioPreview()" class="rounded bg-elevated border-hairline text-accent focus:ring-0" />
-                  <span data-i18n="st_hook_on">Интрига сверху (первые 0–3.2с)</span>
-                </label>
-                <select id="inpHookMode" class="bg-elevated border border-hairline rounded-full px-3 py-1 text-[12px]">
-                  <option value="ai_auto">Авто через ИИ</option>
-                  <option value="list">Случайный из банка фраз</option>
-                  <option value="manual">Вручную в карточке</option>
-                  <option value="off">Отключен</option>
-                </select>
+
+              <div class="bento-card p-5 flex flex-col gap-4">
+                <h3 class="text-[15px] font-semibold" data-i18n="st_card3">💬 2. Субтитры и заголовок-хук 0–3с</h3>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 inset-box p-3.5 text-[12px]">
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input id="inpSubsOn" type="checkbox" checked onchange="syncStudioPreview()" class="rounded bg-elevated border-hairline text-accent focus:ring-0" />
+                    <span data-i18n="st_subs_dyn">Субтитры по словам</span>
+                  </label>
+                  <label class="flex items-center justify-between gap-2">
+                    <span class="text-txtmuted" data-i18n="st_font">Шрифт:</span>
+                    <select id="inpSubFont" onchange="syncStudioPreview()" class="bg-elevated border border-hairline rounded-lg px-2 py-1 text-[11px]">
+                      <option value="Inter Black">Inter Black</option>
+                      <option value="Montserrat ExtraBold">Montserrat</option>
+                      <option value="DejaVu Sans Bold">DejaVu Bold</option>
+                    </select>
+                  </label>
+                  <div class="flex items-center justify-between gap-2">
+                    <select id="inpSubWords" onchange="syncStudioPreview()" class="bg-elevated border border-hairline rounded-lg px-2 py-1 text-[11px]">
+                      <option value="1-3">1–3 слова</option>
+                      <option value="1">По 1 слову</option>
+                      <option value="2-4">2–4 слова</option>
+                    </select>
+                    <input id="inpHiColor" type="color" value="#FF9F0A" onchange="syncStudioPreview()" class="w-7 h-7 rounded bg-transparent border-0 cursor-pointer shrink-0" />
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-3 inset-box p-3.5">
+                  <label class="flex items-center gap-2.5 text-[13px] cursor-pointer">
+                    <input id="inpHookOnStream" type="checkbox" onchange="syncHookPair(this)" class="rounded bg-elevated border-hairline text-accent focus:ring-0" />
+                    <span data-i18n="st_hook_on">Интрига сверху (первые 0–3.2с)</span>
+                  </label>
+                  <select id="inpHookMode" class="bg-elevated border border-hairline rounded-full px-3 py-1 text-[12px]">
+                    <option value="ai_auto">Авто через ИИ</option>
+                    <option value="list">Случайный из банка фраз</option>
+                    <option value="manual">Вручную в карточке</option>
+                    <option value="off">Отключен</option>
+                  </select>
+                </div>
               </div>
             </div>
 
-            <details class="bento-card p-5">
-              <summary class="cursor-pointer text-[15px] font-semibold select-none" data-i18n="st_card4">🎨 4. Затемнение фона, фоновая музыка и баннер</summary>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4 text-[12px]">
-                <label class="inset-box p-3 flex flex-col gap-1">
-                  <span class="text-txtmuted" data-i18n="st_bg_dim">Затемнение фона (0–0.8)</span>
-                  <input id="inpBgDim" type="range" min="0" max="0.8" step="0.05" value="0.15" oninput="syncStudioPreview()" />
-                </label>
-                <label class="inset-box p-3 flex flex-col gap-1">
-                  <span class="text-txtmuted" data-i18n="st_banner_scale">Масштаб верхнего баннера</span>
-                  <input id="inpBannerScale" type="range" min="0.5" max="1.6" step="0.05" value="1.0" oninput="syncStudioPreview()" />
-                </label>
-                <label class="inset-box p-3 flex flex-col gap-1">
-                  <span class="text-txtmuted" data-i18n="st_music_mode">Музыка на фоне</span>
-                  <select id="inpMusicMode" class="bg-elevated border border-hairline rounded-lg px-2.5 py-1.5 text-[12px]">
-                    <option value="auto">Авто (добавлять на тихие видео)</option>
-                    <option value="always">Всегда добавлять</option>
-                    <option value="off">Без музыки</option>
-                  </select>
-                </label>
-                <label class="inset-box p-3 flex flex-col gap-1">
-                  <span class="text-txtmuted" data-i18n="st_ducking">Приглушение музыки во время речи</span>
-                  <select id="inpDucking" class="bg-elevated border border-hairline rounded-lg px-2.5 py-1.5 text-[12px]">
-                    <option value="x4">Среднее (стандарт)</option>
-                    <option value="x2">Мягкое</option>
-                    <option value="x8">Сильное</option>
-                  </select>
+            <!-- ===== CIRCLE MODE ONLY CARDS (Full Parity with Legacy Visual Studio /) ===== -->
+            <div class="studio-circle-only flex flex-col gap-4">
+              <!-- Card 1: Top Banner (Upload, Slide Preview, Position, Scale) -->
+              <div class="bento-card p-5 flex flex-col gap-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <h3 class="text-[15px] font-semibold" data-i18n="st_ban_card">📢 1. Верхний баннер (прозрачный или видео)</h3>
+                  <span id="activeBannerBadge" class="text-[11px] text-txtmuted font-mono">—</span>
+                </div>
+                <div class="inset-box p-3.5 flex flex-wrap items-center justify-between gap-2.5 text-[12px]">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <label class="cursor-pointer px-3.5 py-1.5 rounded-full bg-accent text-white hover:bg-blue-500 font-medium">
+                      <span data-i18n="btn_upload_banner">⬆️ Загрузить свой баннер</span>
+                      <input id="inpBannerUpload" type="file" accept=".png,.webp,.jpg,.jpeg,.mp4,.mov" class="hidden" onchange="uploadCustomBanner(this)" />
+                    </label>
+                    <button onclick="resetCustomBanner()" class="px-3 py-1.5 rounded-full bg-elevated border border-hairline hover:bg-hoverbg text-txtmuted" data-i18n="btn_reset_banner">↩️ Стандартный</button>
+                  </div>
+                  <div class="inline-flex bg-elevated p-0.5 rounded-full border border-hairline text-[11px]">
+                    <button onclick="setBannerPreviewSlide(2.0, this)" class="ban-slide-btn px-2.5 py-0.5 rounded-full bg-hoverbg text-txtprimary">2с</button>
+                    <button onclick="setBannerPreviewSlide(28.0, this)" class="ban-slide-btn px-2.5 py-0.5 rounded-full text-txtmuted">28с</button>
+                    <button onclick="setBannerPreviewSlide(55.0, this)" class="ban-slide-btn px-2.5 py-0.5 rounded-full text-txtmuted">55с</button>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12px]">
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_ban_y">Высота Y</span><span id="valBannerY" class="tabular-nums font-medium">0px</span></div>
+                    <input id="inpBannerY" type="range" min="0" max="400" step="5" value="0" oninput="syncStudioPreview()" />
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_banner_scale">Масштаб</span><span id="valBannerScale" class="tabular-nums font-medium">1.00x</span></div>
+                    <input id="inpBannerScale" type="range" min="0.6" max="1.2" step="0.02" value="1.0" oninput="syncStudioPreview()" />
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_x_off">Сдвиг X</span><button type="button" onclick="resetCenterAxis('banner')" class="text-accent hover:underline text-[10px]">🎯 0</button></div>
+                    <input id="inpBannerX" type="range" min="-250" max="250" step="2" value="0" oninput="syncStudioPreview()" />
+                    <span id="valBannerX" class="text-[10px] text-txtmuted tabular-nums">0px</span>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Card 2: Circle Size, Y/X, Shape, Border, Shadow, Mirror -->
+              <div class="bento-card p-5 flex flex-col gap-4">
+                <h3 class="text-[15px] font-semibold" data-i18n="st_circ_card">⭕ 2. Кружок с видео (перетягивайте прямо в телефоне)</h3>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12px]">
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_circ_size">Размер</span><span id="valCircleSize" class="tabular-nums font-medium">950px</span></div>
+                    <input id="inpCircleSize" type="range" min="400" max="1080" step="10" value="950" oninput="syncStudioPreview()" />
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_circ_y">Позиция Y</span><span id="valCircleY" class="tabular-nums font-medium">730px</span></div>
+                    <input id="inpCircleY" type="range" min="400" max="1000" step="5" value="730" oninput="syncStudioPreview()" />
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_x_off">Сдвиг X</span><button type="button" onclick="resetCenterAxis('circle')" class="text-accent hover:underline text-[10px]">🎯 0</button></div>
+                    <input id="inpCircleX" type="range" min="-250" max="250" step="2" value="0" oninput="syncStudioPreview()" />
+                    <span id="valCircleX" class="text-[10px] text-txtmuted tabular-nums">0px</span>
+                  </label>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">
+                  <div class="flex items-center justify-between inset-box px-3.5 py-2.5">
+                    <span class="text-txtmuted" data-i18n="st_win_shape">Форма окна</span>
+                    <div class="inline-flex bg-elevated p-0.5 rounded-full border border-hairline">
+                      <button onclick="setWindowShape('circle')" id="shpCircle" class="px-2.5 py-0.5 rounded-full" data-i18n="shp_circle">Круг</button>
+                      <button onclick="setWindowShape('rounded_square')" id="shpSquare" class="px-2.5 py-0.5 rounded-full" data-i18n="shp_square">Квадрат</button>
+                    </div>
+                  </div>
+                  <label id="cornerRadiusBox" class="hidden inset-box px-3.5 py-2 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_corner_rad">Скругление углов</span><span id="valCornerRad" class="tabular-nums">120px</span></div>
+                    <input id="inpCornerRadius" type="range" min="20" max="240" step="5" value="120" oninput="syncStudioPreview()" />
+                  </label>
+                  <label class="inset-box px-3.5 py-2 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_border_px">Белая рамка</span><span id="valBorderPx" class="tabular-nums">0px</span></div>
+                    <input id="inpBorderPx" type="range" min="0" max="10" step="1" value="0" oninput="syncStudioPreview()" />
+                  </label>
+                  <div class="flex flex-wrap items-center justify-between gap-2 inset-box px-3.5 py-2">
+                    <label class="flex items-center gap-2 cursor-pointer">
+                      <input id="inpShadow" type="checkbox" checked onchange="syncStudioPreview()" class="rounded border-hairline bg-elevated text-accent focus:ring-0" />
+                      <span data-i18n="st_shadow">Тень</span>
+                    </label>
+                    <label class="flex items-center gap-2 cursor-pointer">
+                      <input id="inpMirror" type="checkbox" onchange="syncStudioPreview()" class="rounded border-hairline bg-elevated text-accent focus:ring-0" />
+                      <span data-i18n="st_mirror">Отзеркалить</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 3: 9:16 Background & Music -->
+              <div class="bento-card p-5 flex flex-col gap-4">
+                <h3 class="text-[15px] font-semibold" data-i18n="st_bg_mus_card">🎬 3. Фон 9:16, музыка и заголовок 0–3с</h3>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">
+                  <label class="inset-box p-3 flex flex-col gap-1.5">
+                    <span class="text-txtmuted" data-i18n="st_bg_pick">Фон 9:16 (для Кружков)</span>
+                    <select id="inpBgAsset" onchange="syncStudioPreview()" class="bg-elevated border border-hairline rounded-lg px-2.5 py-1.5 text-[12px]"></select>
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1.5">
+                    <span class="text-txtmuted" data-i18n="st_mus_pick">Музыкальный трек</span>
+                    <select id="inpMusicAsset" class="bg-elevated border border-hairline rounded-lg px-2.5 py-1.5 text-[12px]"></select>
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_bg_dim">Затемнение фона</span><span id="valBgDim" class="tabular-nums">0.15</span></div>
+                    <input id="inpBgDim" type="range" min="0" max="0.8" step="0.05" value="0.15" oninput="syncStudioPreview()" />
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_bg_blur">Размытие фона</span><span id="valBgBlur" class="tabular-nums">1px</span></div>
+                    <input id="inpBgBlur" type="range" min="0" max="10" step="1" value="1" oninput="syncStudioPreview()" />
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <span class="text-txtmuted" data-i18n="st_music_mode">Режим музыки</span>
+                    <select id="inpMusicMode" class="bg-elevated border border-hairline rounded-lg px-2.5 py-1.5 text-[12px]">
+                      <option value="auto">Авто (добавлять на тихие видео)</option>
+                      <option value="always">Всегда добавлять</option>
+                      <option value="off">Без музыки</option>
+                    </select>
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_mus_vol">Громкость музыки</span><span id="valMusVol" class="tabular-nums">25%</span></div>
+                    <input id="inpMusicVol" type="range" min="0" max="1" step="0.05" value="0.25" oninput="syncStudioPreview()" />
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <span class="text-txtmuted" data-i18n="st_ducking">Приглушение при речи</span>
+                    <select id="inpDucking" class="bg-elevated border border-hairline rounded-lg px-2.5 py-1.5 text-[12px]">
+                      <option value="x4">Среднее (стандарт)</option>
+                      <option value="x2">Мягкое</option>
+                      <option value="x8">Сильное</option>
+                    </select>
+                  </label>
+                  <label class="inset-box p-3 flex flex-col gap-1">
+                    <div class="flex justify-between"><span class="text-txtmuted" data-i18n="st_fade_s">Плавное затухание</span><span id="valFadeS" class="tabular-nums">0.4s</span></div>
+                    <input id="inpEndFade" type="range" min="0" max="2" step="0.1" value="0.4" oninput="syncStudioPreview()" />
+                  </label>
+                </div>
+                <label class="flex items-center gap-2.5 inset-box p-3 text-[12px] cursor-pointer">
+                  <input id="inpHookOn" type="checkbox" onchange="syncHookPair(this)" class="rounded bg-elevated border-hairline text-accent focus:ring-0" />
+                  <span data-i18n="st_hook_on">Интригующий текст сверху (первые 0–3.2с рендера)</span>
                 </label>
               </div>
-            </details>
+            </div>
 
+            <!-- Shared Export & Quality Footer Card -->
             <details class="bento-card p-5">
-              <summary class="cursor-pointer text-[15px] font-semibold select-none" data-i18n="st_card5">🛡️ 5. Качество 1080p и умная уникализация</summary>
+              <summary class="cursor-pointer text-[15px] font-semibold select-none" data-i18n="st_card5">🛡️ Качество 1080p, метаданные и длительность</summary>
               <div class="flex flex-col gap-3 mt-4 text-[12px]">
                 <label class="flex items-center justify-between inset-box p-3 cursor-pointer">
                   <span data-i18n="st_uniquify">Свежие метаданные (без следов бота) и микро-сдвиг кадра</span>
@@ -594,7 +755,7 @@ V2_HTML = r"""<!DOCTYPE html>
                     <option value="24">Быстрый рендер</option>
                   </select>
                 </label>
-                <label class="flex items-center justify-between inset-box p-3">
+                <label class="studio-stream-only flex items-center justify-between inset-box p-3">
                   <span data-i18n="st_max_dur">Ограничение длины ролика (10–180с, для Shorts ≤ 59.4с)</span>
                   <input id="inpMaxDur" type="number" min="10" max="180" step="0.1" value="59.4" class="w-20 bg-elevated border border-hairline rounded-lg px-2 py-1 text-right tabular-nums" />
                 </label>
@@ -640,7 +801,7 @@ V2_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="flex items-center justify-between gap-4 border-b border-hairline">
+        <div class="flex items-center justify-between gap-4 border-b border-hairline" id="queueTabsRow">
           <div class="flex items-center gap-5 overflow-x-auto text-[13px] font-medium">
             <button onclick="setQueueTab('needs_review')" data-qt="needs_review" class="qt-btn py-2.5 whitespace-nowrap border-b-2 border-transparent text-txtmuted"><span data-i18n="qt_review">На проверке</span> (<span id="qc_needs_review">0</span>)</button>
             <button onclick="setQueueTab('scheduled')" data-qt="scheduled" class="qt-btn py-2.5 whitespace-nowrap border-b-2 border-transparent text-txtmuted"><span data-i18n="qt_sched">В работе и графике</span> (<span id="qc_scheduled">0</span>)</button>
@@ -652,7 +813,14 @@ V2_HTML = r"""<!DOCTYPE html>
         </div>
 
         <div id="queueListContainer" class="flex flex-col gap-3.5"></div>
-        <div id="queueCalendarContainer" class="hidden grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-3"></div>
+        <div id="queueCalendarWrap" class="hidden flex flex-col gap-4">
+          <div id="calHeaderBar" class="inset-box p-3.5 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+            <span class="font-medium text-txtprimary" data-i18n="cal_hdr">📅 Недельный календарь публикаций (все площадки и статусы)</span>
+            <span id="calStatsPill" class="text-txtmuted tabular-nums">—</span>
+          </div>
+          <div id="calUnscheduledStrip" class="hidden bento-card p-4 flex flex-col gap-2.5"></div>
+          <div id="queueCalendarContainer" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3"></div>
+        </div>
       </section>
 
       <!-- ==================== SCREEN 5: ACCOUNTS & DELIVERY ==================== -->
@@ -663,6 +831,10 @@ V2_HTML = r"""<!DOCTYPE html>
             <p class="text-[13px] text-txtmuted mt-0.5" data-i18n="sub_accounts">Куда публикуются готовые ролики и какой способ используется (API, Trial Reels или Ручной ТГ через бота)</p>
           </div>
           <button onclick="openAddAccountModal()" class="px-4 py-2 rounded-full bg-accent hover:bg-blue-500 text-white text-[13px] font-medium self-start whitespace-nowrap" data-i18n="btn_add_acc">+ Подключить аккаунт</button>
+        </div>
+        <div class="inset-box p-3.5 text-[12px] text-txtmuted flex items-start gap-2.5">
+          <span class="material-symbols-outlined text-accent shrink-0" style="font-size:18px;">hub</span>
+          <span data-i18n="acc_multi_tip">Как работает мульти-постинг: один источник (ТГ-канал или стрим) можно привязать сразу к нескольким аккаунтам (Instagram + YouTube + VK). Для каждого профиля отдельно настраивается дневной лимит, шаблон из Студии и способ доставки.</span>
         </div>
         <div id="accountsGrid" class="grid grid-cols-1 lg:grid-cols-2 gap-5"></div>
       </section>
@@ -872,7 +1044,7 @@ V2_HTML = r"""<!DOCTYPE html>
   <div id="sourceModal" class="hidden fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4" onclick="if(event.target===this)closeModal('sourceModal')">
     <div class="bento-card w-full max-w-md p-6 flex flex-col gap-3">
       <div class="flex items-center justify-between"><h3 class="text-[17px] font-semibold" data-i18n="mod_src_title">Добавить источник контента</h3><button onclick="closeModal('sourceModal')" class="text-txtmuted hover:text-txtprimary">✕</button></div>
-      <select id="srcModalType" class="inset-box px-3 py-2 text-[13px]">
+      <select id="srcModalType" onchange="syncSourceAutoToggle()" class="inset-box px-3 py-2 text-[13px]">
         <option value="tg_channel">⭕ Telegram-канал (Кружки — работает сейчас)</option>
         <option value="twitch">🎮 Twitch стример (Скоро)</option>
         <option value="kick">🎮 Kick стример (Скоро)</option>
@@ -975,7 +1147,10 @@ const STATE = {
   presets: [],
   activePresetKey: 'tg_circles',
   previewSource: 'circle',
+  bannerSlideTs: 2.0,
+  studioCamRatio: 40,
   safeZones: true,
+  dragBound: false,
   queueTab: '',
   queuePlatform: 'all',
   queueView: 'list',
@@ -1017,31 +1192,50 @@ const I18N = {
     flt_all: 'Все', flt_unique: 'Без дублей', flt_quiet: '🤫 Тихие моменты',
     src_tg_live_badge: '🟢 Работает сейчас', src_tg_live_desc: 'Подключённые публичные @каналы автоматически синхронизируются со сборщиком. Нажмите «Запустить сбор» или включите Автопилот — новые кружки сразу попадут в рендер 9:16 и «Очередь постов».',
     btn_run_collect_now: '⚡ Запустить сбор',
-    src_vod_demo_badge: '🟡 Демо-предпросмотр • Скоро', src_vod_demo_desc: 'Вы уже можете сохранять стримеров и ссылки на записи (VOD) в базу и тестировать отбор хайлайтов. Автоматическая запись прямых эфиров Twitch/Kick и вырезка моментов подключатся вместе с сервером видеообработки.',
+    src_vod_demo_badge: '🟡 Демо-предпросмотр • Скоро', src_vod_demo_desc: 'Вы уже можете сохранять стримеров и ссылки на записи (VOD) и тестировать отбор хайлайтов. Ниже показано, как система разбирает 4-часовой стрим шаг за шагом; реальная загрузка с Twitch/Kick включится вместе с сервером авто-нарезки.',
+    vod_pipe_title: '⚙️ Как обрабатывается ссылка на стрим / VOD', vod_route_lbl: 'Рассылка: Кросс-пост YouTube + IG + VK',
+    vp_s1_t: '1. Сканирование VOD', vp_s1_d: 'Читаем длину записи (4ч+), FPS и положение веб-камеры 16:9.',
+    vp_s2_t: '2. Пики + Тихие', vp_s2_d: 'Ищем взрыв чата ×2.5+. «Тихие моменты» ловят клатчи без крика.',
+    vp_s3_t: '3. AI-оценка сцен', vp_s3_d: 'Расшифровка речи + отбор 8–15 сцен с завязкой 0–3с и финалом.',
+    vp_s4_t: '4. Без дублей', vp_s4_d: 'Сверка с базой выложенных клипов; при совпадении сдвиг ±3с.',
+    vp_s5_t: '5. Нарезка 9:16', vp_s5_d: 'Склейка по шаблону Студии → рассылка в YouTube / IG / VK.',
+    vod_saved_hdr: 'Сохранённые стримеры и ссылки на VOD',
+    demo_cands_badge: '🟡 Демо-примеры нарезки',
+    demo_cands_note: 'Ниже показан фиксированный пример разбора стрима (НЕ результат анализа вашей вставленной ссылки).',
     tg_donors_title: 'Подключённые Telegram-каналы', tg_donors_sub: 'Автоматический сбор видеокружков с защитой от переполнения диска и повторов', btn_add_tg: '+ Добавить ТГ-канал',
-    h1_studio: 'Студия макетов 9:16', sub_studio: 'Выберите формат кадра и оформите видео: сплит игры и вебки, авто-фокус лица, ТГ-кружок на фоне или залипалка',
-    studio_sync_note: 'Живой рендер: «Кружок ТГ + Фон» • Сплит/авто-фокус — конструктор под сервер нарезки',
-    btn_new_preset: '+ Новый шаблон', btn_del_preset: 'Удалить', btn_clone_preset: '📋 Клонировать', prev_stream: '16:9 Стрим', prev_circle: '1:1 Кружок', btn_save_changes: 'Сохранить изменения',
-    btn_upload_test_circle: '⭕ Тест-кружок', btn_test_render_15s: '▶ Тест-рендер 15с',
-    st_card1: '📐 1. Выберите тип макета 9:16', st_card2: '🎬 2. Фон 9:16 и видео-залипалка (сохраняются в шаблон)',
-    st_card3: '💬 3. Анимированные субтитры и заголовок-хук 0–3с', st_card4: '🎨 4. Затемнение фона, фоновая музыка и баннер', st_card5: '🛡️ 5. Качество 1080p и умная уникализация',
-    lm_gaming_t: '🎮 Игровой сплит', lm_gaming_d: 'Для игр (CS2, Dota, GTA): сверху вебка, снизу 16:9 экран игры.',
-    lm_talk_t: '🗣️ Авто-фокус на спикере', lm_talk_d: 'Для подкастов и IRL: ИИ сам держит лицо говорящего крупно по центру.',
-    lm_circ_t: '⭕ Кружок ТГ + Фон 9:16', lm_circ_d: 'Круглое видео из Telegram ставится по центру поверх живого 9:16 фона.',
-    lm_slime_t: '🍭 Сплит + Залипалка снизу', lm_slime_d: 'Сверху клип, снизу гипно-видео (ASMR / паркур / песок) для досмотров.',
-    badge_monet_safe: '✓ Подходит для монетизации', badge_tg_live: '● Работает в рендере сейчас', badge_reach_risk: '⚠️ Охваты (риск для монетизации)',
-    st_win_shape: 'Форма окна (Кружок / Сплит)', shp_circle: 'Круг', shp_square: 'Квадрат', st_mirror: 'Отзеркалить кадр (уникальность)',
-    st_bg_pick: 'Фон 9:16 (для Кружков)', st_slime_pick: 'Залипалка снизу (для Сплита)', st_karaoke: 'Караоке-слова', st_font: 'Шрифт:',
-    st_hook_on: 'Интрига сверху (первые 0–3.2с)', st_bg_dim: 'Затемнение фона (0–0.8)', st_banner_scale: 'Масштаб верхнего баннера',
-    st_music_mode: 'Музыка на фоне', st_ducking: 'Приглушение музыки во время речи', st_uniquify: 'Свежие метаданные (без следов бота) и микро-сдвиг кадра',
+    h1_studio: 'Студия макетов 9:16', sub_studio: 'Настройте точное расположение элементов на холсте 1080×1920 — для кружков Telegram (работает сейчас) или для стримов 16:9',
+    studio_sync_note: '● Настройки Кружков сразу сохраняются в живой рендер',
+    st_cat_circle: '⭕ Кружки Telegram (1:1 → 9:16)', st_cat_stream: '🎬 Стримы и видео (16:9 → 9:16)',
+    st_preset_name_lbl: 'Название шаблона:', st_preset_ph: 'Название шаблона', st_16x9_diag: 'Исходник 16:9 → как вырезается в 9:16:',
+    diag_cam: '1. Вебка', diag_game: '2. Центр 9:16',
+    st_stream_card1: '📐 1. Компоновка горизонтального видео 16:9', st_phase1_badge: '🟡 Для сервера нарезки',
+    st_cam_ratio: 'Высота окна веб-камеры сверху (%)',
+    st_ban_card: '📢 1. Верхний баннер (прозрачный или видео)', btn_upload_banner: '⬆️ Загрузить свой баннер', btn_reset_banner: '↩️ Стандартный',
+    st_ban_y: 'Высота Y', st_x_off: 'Сдвиг X',
+    st_circ_card: '⭕ 2. Кружок с видео (перетягивайте прямо в телефоне)', st_circ_size: 'Размер', st_circ_y: 'Позиция Y',
+    st_corner_rad: 'Скругление углов', st_border_px: 'Белая рамка', st_shadow: 'Тень',
+    st_bg_mus_card: '🎬 3. Фон 9:16, музыка и заголовок 0–3с', st_mus_pick: 'Музыкальный трек', st_bg_blur: 'Размытие фона',
+    st_mus_vol: 'Громкость музыки', st_fade_s: 'Плавное затухание',
+    btn_new_preset: '+ Новый шаблон', btn_del_preset: 'Удалить', btn_clone_preset: '📋 Клонировать', btn_save_changes: 'Сохранить изменения',
+    btn_upload_test_circle: '⭕ Тест-кружок', btn_test_render_15s: '▶ Реальный тест-рендер (15с)',
+    st_card3: '💬 2. Субтитры и заголовок-хук 0–3с', st_card5: '🛡️ Качество 1080p, метаданные и длительность',
+    lm_gaming_t: '🎮 Игровой сплит', lm_gaming_d: 'Сверху вебка 16:9, снизу основной экран игры.',
+    lm_talk_t: '🗣️ Авто-фокус', lm_talk_d: 'ИИ сам наводит камеру 9:16 на говорящего (подкаст/IRL).',
+    lm_slime_t: '🍭 Сплит + Залипалка', lm_slime_d: 'Сверху видео 16:9, снизу гипно-клип из Ассетов.',
+    badge_monet_safe: '✓ Монетизация OK', badge_reach_risk: '⚠️ Охваты (риск)',
+    st_win_shape: 'Форма окна', shp_circle: 'Круг', shp_square: 'Квадрат', st_mirror: 'Отзеркалить',
+    st_bg_pick: 'Фон 9:16 (для Кружков)', st_slime_pick: 'Видео-залипалка для нижней половины 9:16', st_subs_dyn: 'Субтитры по словам', st_font: 'Шрифт:',
+    st_hook_on: 'Интригующий текст сверху (первые 0–3.2с рендера)', st_bg_dim: 'Затемнение фона', st_banner_scale: 'Масштаб',
+    st_music_mode: 'Режим музыки', st_ducking: 'Приглушение при речи', st_uniquify: 'Свежие метаданные (без следов бота) и микро-сдвиг кадра',
     st_quality: 'Качество видео при сохранении', st_max_dur: 'Ограничение длины ролика (10–180с, для Shorts ≤ 59.4с)', st_editing: 'Редактируется:',
-    ph_cam_title: 'Вебка стримера', ph_cam_sub: 'Вырезана с угла 16:9', ph_game_title: 'Игровой экран 16:9', ph_game_sub: 'Основная сцена без обрезки лица',
-    ph_focus_badge: 'АВТО-НАВЕДЕНИЕ', ph_focus_title: 'Умный кроп 9:16', ph_focus_sub: 'Камера плавно держит говорящего крупно по центру кадра',
-    ph_slime_top: 'Основное видео', ph_slime_top_sub: 'Верхняя половина 9:16', ph_circ_cap: 'Кружок из Telegram поверх фона', ph_hook_sample: 'ДОСМОТРИ ДО КОНЦА 😱',
+    ph_cam_title: 'Зона веб-камеры (верх)', ph_game_title: 'Игровая сцена 16:9',
+    ph_focus_badge: 'АВТО-НАВЕДЕНИЕ 9:16', ph_slime_top: 'Основной клип 16:9', ph_slime_bot: '🍭 Залипалка снизу', ph_hook_sample: 'ДОСМОТРИ ДО КОНЦА 😱', ph_handle_cap: '@reelsfactory_pro • Новый клип',
     h1_queue: 'Очередь и календарь постов', sub_queue: 'Все ваши ролики в одном месте: на проверке, в расписании автопоста и готовые к выкладке в Телеграм',
+    cal_hdr: '📅 Недельный календарь публикаций (все площадки и статусы)',
     view_list: 'Список', view_cal: 'Календарь', btn_purge: 'Очистить очередь...',
     qt_review: 'На проверке', qt_sched: 'В работе и графике', qt_manual: '📱 Готово для ТГ', qt_posted: 'Опубликовано', qt_failed: 'Ошибки', btn_bulk_approve: '✓ Одобрить все',
     h1_accounts: 'Аккаунты и доставка', sub_accounts: 'Куда публикуются готовые ролики и какой способ используется (API, Trial Reels или Ручной ТГ через бота)', btn_add_acc: '+ Подключить аккаунт',
+    acc_multi_tip: 'Как работает мульти-постинг: один источник (ТГ-канал или стрим) можно привязать сразу к нескольким аккаунтам (Instagram + YouTube + VK). Для каждого профиля отдельно настраивается дневной лимит, шаблон из Студии и способ доставки.',
     h1_assets: 'Ассеты и залипалки', sub_assets: 'Реальная библиотека фонов 9:16, сплит-клипов («залипалок»), фоновой музыки и обложек Instagram',
     asset_tip: 'Нажмите ▶ на любой карточке для просмотра видео. Общие системные клипы занимают 0 МБ вашей квоты, а пользовательские загрузки хранятся на постоянном диске.',
     h1_settings: 'Настройки, безопасность и биллинг', sub_settings: 'Язык, часовой пояс, уведомления Telegram-бота, статус AI-модулей, лимиты и диагностика диска',
@@ -1059,7 +1253,7 @@ const I18N = {
     mod_pre_title: 'Новый шаблон Студии', mod_pre_create: 'Создать',
     mod_clone_title: 'Клонировать очередь роликов', mod_clone_go: 'Скопировать очередь',
     days: ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс', 'Без даты'],
-    st_labels: { NEW: 'В очереди', PENDING_VOD: 'Ожидает VOD', PROCESSING: 'Рендерится', RENDERING: 'Рендерится', RENDERED: 'Отрендерено', NEEDS_REVIEW: 'На проверке', APPROVED: 'В графике', PUBLISHING: 'Публикуется', MANUAL_READY: 'Готов для ТГ', POSTED: 'Выложено', FAILED: 'Ошибка' }
+    st_labels: { NEW: 'В очереди', PENDING_VOD: 'Ожидает VOD', PROCESSING: 'Рендерится', RENDERING: 'Рендерится', RENDERED: 'Отрендерено', QA_PASSED: 'QA пройден', NEEDS_REVIEW: 'На проверке', APPROVED: 'В графике', PUBLISHING: 'Публикуется', MANUAL_READY: 'Готов для ТГ', POSTED: 'Выложено', FAILED: 'Ошибка' }
   },
   en: {
     nav_overview: 'Overview', nav_sources: 'Sources', nav_studio: 'Template Studio',
@@ -1085,31 +1279,50 @@ const I18N = {
     flt_all: 'All', flt_unique: 'Unique Only', flt_quiet: '🤫 Quiet Moments',
     src_tg_live_badge: '🟢 Live Now', src_tg_live_desc: 'Connected public @channels automatically sync with the scraper. Click Run Scan or turn on Autopilot to render new circles to 9:16.',
     btn_run_collect_now: '⚡ Run Scan Now',
-    src_vod_demo_badge: '🟡 Demo Preview • Coming Soon', src_vod_demo_desc: 'You can already bookmark streamers & VOD URLs and test highlight triage. 24/7 stream recording and automated VOD clipping activate when the media worker server is connected.',
+    src_vod_demo_badge: '🟡 Demo Preview • Coming Soon', src_vod_demo_desc: 'You can bookmark streamers & VOD links and test highlight triage. Below is how a 4-hour VOD gets processed step by step; live Twitch/Kick recording activates when the auto-clipping worker server is connected.',
+    vod_pipe_title: '⚙️ Stream / VOD Processing Pipeline', vod_route_lbl: 'Distribution: Cross-post YouTube + IG + VK',
+    vp_s1_t: '1. VOD Scan', vp_s1_d: 'Reads full stream duration (4h+), FPS, and 16:9 webcam layout.',
+    vp_s2_t: '2. Spikes + Quiet', vp_s2_d: 'Detects ×2.5+ chat bursts & quiet high-tension clutches.',
+    vp_s3_t: '3. AI Scene Scoring', vp_s3_d: 'Transcribes speech & selects 8–15 clips with 0–3s hook + payoff.',
+    vp_s4_t: '4. No Duplicates', vp_s4_d: 'Checks against published clips; shifts timestamp ±3s if crowded.',
+    vp_s5_t: '5. 9:16 Export', vp_s5_d: 'Applies your Studio template → distributes to YouTube / IG / VK.',
+    vod_saved_hdr: 'Saved Streamers & VOD Links',
+    demo_cands_badge: '🟡 Demo Highlight Samples',
+    demo_cands_note: 'Fixed sample highlights are shown below for preview (NOT parsed from your pasted VOD URL).',
     tg_donors_title: 'Telegram Donor Channels', tg_donors_sub: 'Automated circle video collection with disk buffer guard and deduplication', btn_add_tg: '+ Add TG Channel',
-    h1_studio: 'Template & Layout Studio', sub_studio: 'Configure 9:16 layout: Gaming Split, Auto-Focus, TG Circle, or Satisfying Split',
-    studio_sync_note: 'Live Render: TG Circle + Background • Split/Focus preview upcoming slicer',
-    btn_new_preset: '+ New Preset', btn_del_preset: 'Delete', btn_clone_preset: '📋 Clone', prev_stream: '16:9 Stream', prev_circle: '1:1 Circle', btn_save_changes: 'Save Changes',
-    btn_upload_test_circle: '⭕ Test Circle', btn_test_render_15s: '▶ Test Render 15s',
-    st_card1: '📐 1. Choose 9:16 Layout', st_card2: '🎬 2. 9:16 Background & Satisfying Clip (Saved in Preset)',
-    st_card3: '💬 3. Animated Captions & 0–3s Hook', st_card4: '🎨 4. Background Dimming, Music & Banner', st_card5: '🛡️ 5. 1080p Quality & Anti-Duplicate',
-    lm_gaming_t: '🎮 Gaming Split', lm_gaming_d: 'For games (CS2, Dota, GTA): webcam top, 16:9 gameplay bottom.',
-    lm_talk_t: '🗣️ Speaker Auto-Focus', lm_talk_d: 'For podcasts & IRL: AI keeps the active speaker centered in 9:16.',
-    lm_circ_t: '⭕ TG Circle + 9:16 BG', lm_circ_d: 'Telegram video circle centered over an animated 9:16 background.',
-    lm_slime_t: '🍭 Satisfying Split', lm_slime_d: 'Main clip on top + ASMR / parkour / sand loop below for retention.',
-    badge_monet_safe: '✓ Monetization Safe', badge_tg_live: '● Active in Live Render', badge_reach_risk: '⚠️ Reach Only (Monetization Risk)',
-    st_win_shape: 'Window Shape', shp_circle: 'Circle', shp_square: 'Square', st_mirror: 'Mirror Video (Unique)',
-    st_bg_pick: '9:16 Background', st_slime_pick: 'Satisfying Bottom Clip', st_karaoke: 'Word Karaoke', st_font: 'Font:',
-    st_hook_on: 'Top Hook Text (0–3.2s)', st_bg_dim: 'Background Dim (0–0.8)', st_banner_scale: 'Top Banner Scale',
-    st_music_mode: 'Background Music', st_ducking: 'Speech Auto-Ducking', st_uniquify: 'Fresh Metadata & Subtle Geometry Shift',
+    h1_studio: 'Template & Layout Studio', sub_studio: 'Configure exact 1080×1920 placement — for Telegram circles (live today) or 16:9 streams',
+    studio_sync_note: '● Circle preset changes sync directly to live renderer',
+    st_cat_circle: '⭕ Telegram Circles (1:1 → 9:16)', st_cat_stream: '🎬 Streams & Video (16:9 → 9:16)',
+    st_preset_name_lbl: 'Preset Name:', st_preset_ph: 'Preset name', st_16x9_diag: '16:9 Source → how 9:16 frames are cropped:',
+    diag_cam: '1. Webcam', diag_game: '2. 9:16 Center',
+    st_stream_card1: '📐 1. 16:9 Horizontal Video Layout', st_phase1_badge: '🟡 For Slicer Server',
+    st_cam_ratio: 'Top Webcam Height (%)',
+    st_ban_card: '📢 1. Top Banner (Alpha PNG or Video)', btn_upload_banner: '⬆️ Upload Banner', btn_reset_banner: '↩️ Default',
+    st_ban_y: 'Position Y', st_x_off: 'Offset X',
+    st_circ_card: '⭕ 2. Circle Window (drag directly inside phone)', st_circ_size: 'Size', st_circ_y: 'Position Y',
+    st_corner_rad: 'Corner Radius', st_border_px: 'White Border', st_shadow: 'Shadow',
+    st_bg_mus_card: '🎬 3. 9:16 Background, Music & 0–3s Hook', st_mus_pick: 'Music Track', st_bg_blur: 'Background Blur',
+    st_mus_vol: 'Music Volume', st_fade_s: 'End Fade',
+    btn_new_preset: '+ New Preset', btn_del_preset: 'Delete', btn_clone_preset: '📋 Clone', btn_save_changes: 'Save Changes',
+    btn_upload_test_circle: '⭕ Test Circle', btn_test_render_15s: '▶ Real Test Render (15s)',
+    st_card3: '💬 2. Dynamic Captions & 0–3s Hook', st_card5: '🛡️ 1080p Quality, Metadata & Duration',
+    lm_gaming_t: '🎮 Gaming Split', lm_gaming_d: 'Top 16:9 webcam crop, bottom gameplay viewport.',
+    lm_talk_t: '🗣️ Speaker Auto-Focus', lm_talk_d: 'AI tracks the active speaker in vertical 9:16.',
+    lm_slime_t: '🍭 Split + Satisfying', lm_slime_d: 'Top 16:9 video, bottom ASMR/parkour clip from Assets.',
+    badge_monet_safe: '✓ Monetization OK', badge_reach_risk: '⚠️ Reach Only (Risk)',
+    st_win_shape: 'Window Shape', shp_circle: 'Circle', shp_square: 'Square', st_mirror: 'Mirror Video',
+    st_bg_pick: '9:16 Background', st_slime_pick: 'Satisfying Bottom Clip', st_subs_dyn: 'Dynamic Captions', st_font: 'Font:',
+    st_hook_on: 'Top Hook Text (0–3.2s render)', st_bg_dim: 'Background Dim', st_banner_scale: 'Scale',
+    st_music_mode: 'Music Mode', st_ducking: 'Speech Ducking', st_uniquify: 'Fresh Metadata & Subtle Geometry Shift',
     st_quality: 'Encode Quality', st_max_dur: 'Max Duration (10–180s, Shorts ≤ 59.4s)', st_editing: 'Editing:',
-    ph_cam_title: 'Streamer Cam', ph_cam_sub: 'Cropped from 16:9', ph_game_title: '16:9 Gameplay', ph_game_sub: 'Main scene without hiding cam',
-    ph_focus_badge: 'AUTO TRACKING', ph_focus_title: 'Smart 9:16 Crop', ph_focus_sub: 'Tracks the active speaker smoothly at center frame',
-    ph_slime_top: 'Main Clip', ph_slime_top_sub: 'Top half of 9:16', ph_circ_cap: 'Telegram circle over background', ph_hook_sample: 'WATCH TILL THE END 😱',
+    ph_cam_title: 'Webcam Zone (Top)', ph_game_title: '16:9 Gameplay Scene',
+    ph_focus_badge: 'AUTO TRACKING 9:16', ph_slime_top: 'Main 16:9 Clip', ph_slime_bot: '🍭 Satisfying Bottom', ph_hook_sample: 'WATCH TILL THE END 😱', ph_handle_cap: '@reelsfactory_pro • New clip',
     h1_queue: 'Queue & Calendar', sub_queue: 'All videos in one place: pending review, scheduled autopost and ready for manual Telegram delivery',
+    cal_hdr: '📅 Weekly Publishing Calendar (all platforms & statuses)',
     view_list: 'List', view_cal: 'Calendar', btn_purge: 'Clear Queue...',
     qt_review: 'Needs Review', qt_sched: 'Processing & Scheduled', qt_manual: '📱 Ready for TG', qt_posted: 'Published', qt_failed: 'Failed', btn_bulk_approve: '✓ Approve All',
     h1_accounts: 'Accounts & Delivery', sub_accounts: 'Where finished videos are published (API Auto, Trial Reels, or Manual Telegram Push)', btn_add_acc: '+ Connect Account',
+    acc_multi_tip: 'Multi-platform routing: a single source (Telegram channel or stream) can feed multiple accounts (Instagram + YouTube + VK). Configure daily limits, Studio presets, and delivery mode per account.',
     h1_assets: 'Asset Library', sub_assets: '9:16 backgrounds, satisfying split clips, background music tracks and IG covers',
     asset_tip: 'Click ▶ on any card to watch a preview. Shared system clips use 0 MB of your quota; your uploads stay on persistent storage.',
     h1_settings: 'Settings & Billing', sub_settings: 'Language, timezone, Telegram companion alerts, AI engine status, quotas and server disk',
@@ -1127,7 +1340,7 @@ const I18N = {
     mod_pre_title: 'New Studio Preset', mod_pre_create: 'Create',
     mod_clone_title: 'Clone Ready Queue', mod_clone_go: 'Clone Queue',
     days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun', 'No Date'],
-    st_labels: { NEW: 'Queued', PENDING_VOD: 'Awaiting VOD', PROCESSING: 'Rendering', RENDERING: 'Rendering', RENDERED: 'Rendered', NEEDS_REVIEW: 'Needs Review', APPROVED: 'Scheduled', PUBLISHING: 'Publishing', MANUAL_READY: 'Manual TG', POSTED: 'Published', FAILED: 'Failed' }
+    st_labels: { NEW: 'Queued', PENDING_VOD: 'Awaiting VOD', PROCESSING: 'Rendering', RENDERING: 'Rendering', RENDERED: 'Rendered', QA_PASSED: 'QA Passed', NEEDS_REVIEW: 'Needs Review', APPROVED: 'Scheduled', PUBLISHING: 'Publishing', MANUAL_READY: 'Manual TG', POSTED: 'Published', FAILED: 'Failed' }
   }
 };
 
@@ -1165,6 +1378,7 @@ function renderHeaderStatus() {
 function applyLang(lang) {
   STATE.lang = lang === 'en' ? 'en' : 'ru';
   document.documentElement.lang = STATE.lang;
+  document.title = STATE.lang === 'en' ? 'Reels Factory PRO — Studio v2' : 'Reels Factory PRO — Студия v2';
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.getAttribute('data-i18n')); });
   document.querySelectorAll('[data-i18n-ph]').forEach(el => { el.setAttribute('placeholder', t(el.getAttribute('data-i18n-ph'))); });
   for (const id of ['langBtnRu', 'setLangRu']) {
@@ -1189,7 +1403,10 @@ async function setLang(lang) {
   } catch (e) { showToast(e.message); }
   if (STATE.screen === 'overview') loadOverview();
   else if (STATE.screen === 'sources') loadSources();
-  else if (STATE.screen === 'studio') syncStudioPreview();
+  else if (STATE.screen === 'studio') {
+    syncStudioCategoryUI((getActivePreset().layout_mode || 'circle_bg') === 'circle_bg');
+    syncStudioPreview();
+  }
   else if (STATE.screen === 'queue') loadQueue();
   else if (STATE.screen === 'accounts') loadAccounts();
   else if (STATE.screen === 'assets') renderAssetsGrid();
@@ -1287,7 +1504,7 @@ function goScreen(scr, subOpt = null) {
   if (scr === 'sources') switchSourceMode(subOpt === 'streamers' ? 'streamers' : (subOpt === 'tg' ? 'tg' : STATE.sourceMode));
   if (scr === 'studio') loadStudio();
   if (scr === 'queue') {
-    if (subOpt) syncQueueTabUI(subOpt);
+    if (subOpt) { STATE._autoPickQueue = false; syncQueueTabUI(subOpt); }
     loadQueue();
   }
   if (scr === 'accounts') loadAccounts();
@@ -1479,6 +1696,14 @@ async function loadSources() {
     document.getElementById('srcTabTg').textContent = `${STATE.lang==='en'?'⭕ Telegram Channels':'⭕ Telegram-каналы'} (${tgChans.length})`;
     document.getElementById('srcTabStreamers').textContent = `${STATE.lang==='en'?'🎮 Streamers & VOD (Soon)':'🎮 Стримеры и VOD (Скоро)'} (${streamers.length})`;
 
+    const nonDemoVod = streamers.find(s => !s.is_demo) || streamers[0];
+    const pipeUrlEl = document.getElementById('vodPipeActiveUrl');
+    if (pipeUrlEl) {
+      pipeUrlEl.textContent = nonDemoVod
+        ? (STATE.lang === 'en' ? `Saved URL: ${nonDemoVod.handle_or_url} • Bookmarked for upcoming VOD auto-clipper` : `Сохранённая ссылка: ${nonDemoVod.handle_or_url} • Сохранена для будущего сервера авто-нарезки`)
+        : (STATE.lang === 'en' ? 'Example: twitch.tv/streamer/videos/21849012 • Duration: 4h 18m (16:9 1080p)' : 'Пример: twitch.tv/streamer/videos/21849012 • Длительность: 4ч 18м (16:9 1080p)');
+    }
+
     document.getElementById('streamersStrip').innerHTML = streamers.length ? streamers.map(s => `
       <div class="bento-card p-4 flex items-center justify-between gap-3">
         <div class="min-w-0">
@@ -1497,6 +1722,7 @@ async function loadSources() {
 
     const preOpts = presets.map(p => `<option value="${escapeHtml(p.preset_key)}">${escapeHtml(p.name)}</option>`).join('');
     const accOpts = accounts.map(a => `<option value="${escapeHtml(a.account_key)}">${escapeHtml(a.handle)}</option>`).join('') || '<option value="acc1">@acc1</option>';
+    const durUnit = STATE.lang === 'en' ? 's' : 'с';
 
     document.getElementById('candidatesList').innerHTML = cands.length ? cands.map(c => {
       const ch = c.checklist || {};
@@ -1508,13 +1734,10 @@ async function loadSources() {
       return `
       <div class="bento-card p-5 grid grid-cols-1 lg:grid-cols-12 gap-5" id="candCard_${Number(c.id)}">
         <div class="lg:col-span-4 flex flex-col gap-3">
-          <div class="h-44 rounded-2xl bg-gradient-to-br from-slate-800 via-zinc-900 to-black border border-hairline relative flex items-center justify-center overflow-hidden">
-            <div class="grid grid-cols-2 grid-rows-2 w-full h-full opacity-55">
-              <div class="border-r border-b border-white/10 bg-blue-950/40"></div><div class="border-b border-white/10 bg-indigo-950/40"></div>
-              <div class="border-r border-white/10 bg-emerald-950/40"></div><div class="bg-slate-900/60"></div>
-            </div>
-            <span class="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full bg-warning/20 text-warning text-[10px]">${STATE.lang==='en'?'Demo Preview':'Демо-пример'}</span>
-            <span class="absolute px-3 py-1 rounded-full bg-black/70 text-[12px] tabular-nums">${Number(c.duration_s)}с</span>
+          <div class="h-44 rounded-2xl bg-black border border-hairline relative flex items-center justify-center overflow-hidden">
+            <img src="/api/v2/assets/sample-frame/sample_stream_16x9.jpg" alt="" class="w-full h-full object-cover opacity-80" />
+            <span class="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full bg-black/80 text-warning border border-warning/30 text-[10px]">${STATE.lang==='en'?'Demo Example':'Демо-пример'}</span>
+            <span class="absolute bottom-2.5 right-2.5 px-2.5 py-0.5 rounded-full bg-black/80 text-[11px] tabular-nums">${Number(c.duration_s)}${durUnit}</span>
           </div>
           <div class="inset-box p-3">
             <div class="flex justify-between text-[11px] text-txtmuted mb-2"><span>${STATE.lang==='en'?'Chat Activity Spike':'Всплеск чата и звука'}</span><span class="text-success tabular-nums">×${Number(c.peak_chat_zscore)}</span></div>
@@ -1543,18 +1766,18 @@ async function loadSources() {
             <div class="flex flex-wrap items-center gap-2 text-[12px] tabular-nums">
               <span class="inset-box px-2.5 py-1">${fmtSecToHMS(c.start_s)} <button data-trim="${Number(c.id)}:-2:0" class="trim-btn ml-1 px-1.5 bg-hoverbg rounded">-2s</button> <button data-trim="${Number(c.id)}:2:0" class="trim-btn px-1.5 bg-hoverbg rounded">+2s</button></span>
               <span class="inset-box px-2.5 py-1">${fmtSecToHMS(c.end_s)} <button data-trim="${Number(c.id)}:0:-2" class="trim-btn ml-1 px-1.5 bg-hoverbg rounded">-2s</button> <button data-trim="${Number(c.id)}:0:2" class="trim-btn px-1.5 bg-hoverbg rounded">+2s</button></span>
-              <span class="${c.duration_s > 59.4 ? 'text-critical' : 'text-txtmuted'}">(${Number(c.duration_s)}s)</span>
+              <span class="${c.duration_s > 59.4 ? 'text-critical' : 'text-txtmuted'}">(${Number(c.duration_s)}${durUnit})</span>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <select id="candPre_${Number(c.id)}" class="bg-inset border border-hairline rounded-full px-2.5 py-1 text-[11px]">${preOpts}</select>
               <select id="candAcc_${Number(c.id)}" class="bg-inset border border-hairline rounded-full px-2.5 py-1 text-[11px]">${accOpts}</select>
               <button data-dismiss="${Number(c.id)}" class="dismiss-btn px-3 py-1.5 rounded-full bg-inset border border-hairline text-txtmuted hover:text-txtprimary text-[12px]">${STATE.lang==='en'?'Dismiss':'Пропустить'}</button>
-              <button data-approve-cand="${Number(c.id)}" class="approve-cand-btn px-4 py-1.5 rounded-full bg-accent hover:bg-blue-500 text-white text-[12px] font-medium">${STATE.lang==='en'?'Queue Clip':'Взять в рендер'}</button>
+              <button data-approve-cand="${Number(c.id)}" class="approve-cand-btn px-4 py-1.5 rounded-full bg-accent hover:bg-blue-500 text-white text-[12px] font-medium">${STATE.lang==='en'?'Demo: Queue Slot':'Демо: в очередь'}</button>
             </div>
           </div>
         </div>
       </div>`;
-    }).join('') : `<div class="bento-card p-10 text-center text-txtmuted text-[13px]">${STATE.lang==='en'?'No pending highlights. Paste a VOD URL above!':'Все моменты разобраны. Вставьте ссылку на новый VOD на Главной!'}</div>`;
+    }).join('') : `<div class="bento-card p-10 text-center text-txtmuted text-[13px]">${STATE.lang==='en'?'No sample highlights left to triage. Live Telegram circles and MP4 uploads remain active!':'Все демо-примеры разобраны. Рабочий сбор ТГ-кружков и загрузка MP4 доступны во вкладке Telegram и в Очереди!'}</div>`;
 
     document.getElementById('tgChannelsList').innerHTML = tgChans.length ? tgChans.map(s => `
       <div class="inset-box p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1573,7 +1796,12 @@ async function loadSources() {
 document.getElementById('scr-sources').addEventListener('click', async ev => {
   try {
     const delBtn = ev.target.closest('.del-src-btn');
-    if (delBtn) { await api(`/api/v2/sources/${Number(delBtn.dataset.delSrc)}`, 'DELETE'); showToast('Удалено'); loadSources(); loadOverview(); return; }
+    if (delBtn) {
+      delBtn.disabled = true;
+      try { await api(`/api/v2/sources/${Number(delBtn.dataset.delSrc)}`, 'DELETE'); showToast(STATE.lang==='en'?'Deleted':'Удалено'); loadSources(); loadOverview(); }
+      finally { delBtn.disabled = false; }
+      return;
+    }
     const togBtn = ev.target.closest('.toggle-src-btn');
     if (togBtn) {
       const next = togBtn.dataset.cur !== '1';
@@ -1611,31 +1839,62 @@ document.getElementById('scr-sources').addEventListener('click', async ev => {
 async function loadStudio() {
   const seq = ++STATE.reqSeq.studio;
   try {
-    const [d, as] = await Promise.all([api('/api/v2/presets'), api('/api/v2/assets')]);
+    const accSel = document.getElementById('studioTestRenderAcc');
+    const chosenAcc = accSel.value || 'acc1';
+    const [d, as, ban, accRes] = await Promise.all([
+      api('/api/v2/presets'),
+      api(`/api/v2/assets?account_name=${encodeURIComponent(chosenAcc)}`),
+      api('/api/v2/assets/banners'),
+      api('/api/v2/accounts'),
+    ]);
     if (seq !== STATE.reqSeq.studio) return;
     STATE.presets = d.presets || [];
     STATE.assetsCache = as;
+
     if (!STATE.presets.some(p => p.preset_key === STATE.activePresetKey) && STATE.presets.length) {
-      STATE.activePresetKey = STATE.presets[0].preset_key;
+      const defCirc = STATE.presets.find(p => p.layout_mode === 'circle_bg');
+      STATE.activePresetKey = (defCirc || STATE.presets[0]).preset_key;
     }
-    document.getElementById('presetTabs').innerHTML = STATE.presets.map(p => `
+
+    const activeP = getActivePreset();
+    const isCircleMode = (activeP.layout_mode || 'circle_bg') === 'circle_bg';
+    const catFiltered = STATE.presets.filter(p => isCircleMode ? p.layout_mode === 'circle_bg' : p.layout_mode !== 'circle_bg');
+
+    document.getElementById('presetTabs').innerHTML = (catFiltered.length ? catFiltered : STATE.presets).map(p => `
       <button data-preset="${escapeHtml(p.preset_key)}" class="preset-tab-btn px-3.5 py-1.5 rounded-full text-[12px] font-medium transition-all ${p.preset_key === STATE.activePresetKey ? 'bg-accent text-white' : 'bg-elevated border border-hairline text-txtmuted hover:text-txtprimary'}">${escapeHtml(p.name)}</button>
     `).join('');
 
     const isBase = new Set(['gaming_split', 'tg_circles', 'talknet_podcast', 'satisfying_split']).has(STATE.activePresetKey);
     document.getElementById('btnDeletePreset').classList.toggle('hidden', isBase || !STATE.activePresetKey);
 
+    document.getElementById('activeBannerBadge').textContent = ban.is_custom
+      ? (STATE.lang==='en' ? `Custom: ${ban.active_name}` : `Свой: ${ban.active_name}`)
+      : (STATE.lang==='en' ? `Default: ${ban.active_name}` : `Стандарт: ${ban.active_name}`);
+    document.getElementById('phoneBannerImg').src = `/api/preview/banner-frame?timestamp=${STATE.bannerSlideTs}&_=${Date.now()}`;
+
     const bgs = as.backgrounds || [];
-    document.getElementById('inpBgAsset').innerHTML = bgs.length
-      ? bgs.map(b => `<option value="${escapeHtml(b.filename)}" data-thumb="${escapeHtml(b.thumb_url)}">${escapeHtml(b.filename)}</option>`).join('')
-      : '<option value="bg_beach.mp4" data-thumb="/api/preview/background/acc1/bg_beach.mp4">bg_beach.mp4</option>';
+    const firstThumb = bgs[0]?.thumb_url || `/api/preview/background/${encodeURIComponent(chosenAcc)}/bg_beach.mp4`;
+    document.getElementById('inpBgAsset').innerHTML =
+      `<option value="" data-thumb="${escapeHtml(firstThumb)}">${STATE.lang==='en'?'Random background from folder':'Случайный фон из папки'}</option>` +
+      bgs.map(b => `<option value="${escapeHtml(b.filename)}" data-thumb="${escapeHtml(b.thumb_url)}">${escapeHtml(b.filename)}</option>`).join('');
+
+    const mus = as.music || [];
+    document.getElementById('inpMusicAsset').innerHTML =
+      `<option value="">${STATE.lang==='en'?'Random track from folder':'Случайный трек из папки'}</option>` +
+      mus.map(m => `<option value="${escapeHtml(m.filename)}">${escapeHtml(m.filename)}</option>`).join('');
 
     const sats = (as.satisfying || []).filter(s => s.stream_url);
     document.getElementById('inpSlimeAsset').innerHTML = sats.length
       ? sats.map(s => `<option value="${escapeHtml(s.filename)}" data-stream="${escapeHtml(s.stream_url)}">${escapeHtml(s.display_name)}</option>`).join('')
-      : '<option value="" data-stream="">Нет доступных сэмплов</option>';
+      : `<option value="" data-stream="">${STATE.lang==='en'?'No samples available':'Нет доступных сэмплов'}</option>`;
+
+    const accList = accRes.accounts || [];
+    accSel.innerHTML = accList.length
+      ? accList.map(a => `<option value="${escapeHtml(a.account_key)}" ${a.account_key===chosenAcc?'selected':''}>${escapeHtml(a.handle)}</option>`).join('')
+      : '<option value="acc1">@acc1</option>';
 
     applyActivePresetToForm();
+    initStudio2DDrag();
   } catch (e) { showToast(e.message); }
 }
 
@@ -1646,18 +1905,75 @@ document.getElementById('presetTabs').addEventListener('click', ev => {
 
 function getActivePreset() { return STATE.presets.find(p => p.preset_key === STATE.activePresetKey) || STATE.presets[0] || {}; }
 
+function switchStudioCategory(cat) {
+  const target = STATE.presets.find(p => cat === 'circle' ? p.layout_mode === 'circle_bg' : p.layout_mode !== 'circle_bg');
+  if (target) {
+    STATE.activePresetKey = target.preset_key;
+    loadStudio();
+  } else {
+    openNewPresetModal();
+  }
+}
+
+function syncStudioCategoryUI(isCircle) {
+  document.getElementById('studioCatCircle').className = `px-4 py-1.5 rounded-full transition-all ${isCircle ? 'bg-accent text-white' : 'text-txtmuted hover:text-txtprimary'}`;
+  document.getElementById('studioCatStream').className = `px-4 py-1.5 rounded-full transition-all ${!isCircle ? 'bg-accent text-white' : 'text-txtmuted hover:text-txtprimary'}`;
+  document.querySelectorAll('.studio-circle-only').forEach(el => {
+    el.classList.toggle('hidden', !isCircle);
+  });
+  document.querySelectorAll('.studio-stream-only').forEach(el => {
+    el.classList.toggle('hidden', isCircle);
+  });
+  const sb = document.getElementById('studioSyncBadge');
+  if (sb) {
+    sb.textContent = isCircle
+      ? (STATE.lang==='en' ? '● Synced directly to live TG Circle renderer' : '● Настройки Кружков сразу сохраняются в живой рендер')
+      : (STATE.lang==='en' ? '🟡 16:9 Slicer Preset Preview (coming with auto-clipping server)' : '🟡 Конструктор под сервер авто-нарезки 16:9');
+    sb.className = isCircle
+      ? 'self-start px-3 py-1 rounded-full bg-success/15 border border-success/30 text-success text-[11px]'
+      : 'self-start px-3 py-1 rounded-full bg-warning/15 border border-warning/30 text-warning text-[11px]';
+  }
+}
+
+function syncHookPair(srcEl) {
+  const checked = Boolean(srcEl.checked);
+  const h1 = document.getElementById('inpHookOn');
+  const h2 = document.getElementById('inpHookOnStream');
+  if (h1) h1.checked = checked;
+  if (h2) h2.checked = checked;
+  syncStudioPreview();
+}
+
 function applyActivePresetToForm() {
   const p = getActivePreset();
+  const isCircleMode = (p.layout_mode || 'circle_bg') === 'circle_bg';
+  syncStudioCategoryUI(isCircleMode);
+
   document.getElementById('activePresetName').textContent = p.name || p.preset_key || '—';
   document.getElementById('inpPresetName').value = p.name || '';
   document.getElementById('inpMirror').checked = Boolean(p.mirror_circle);
+  document.getElementById('inpShadow').checked = p.circle_shadow !== 0 && p.circle_shadow !== false;
   document.getElementById('inpSubsOn').checked = Boolean(p.subtitles_enabled);
-  document.getElementById('inpHookOn').checked = Boolean(p.hook_enabled);
+  const hookOn = Boolean(p.hook_enabled);
+  document.getElementById('inpHookOn').checked = hookOn;
+  document.getElementById('inpHookOnStream').checked = hookOn;
   document.getElementById('inpHookMode').value = p.hook_mode || 'ai_auto';
-  document.getElementById('inpBgDim').value = p.bg_dim ?? 0.15;
+
+  document.getElementById('inpBannerY').value = p.banner_y ?? 0;
   document.getElementById('inpBannerScale').value = p.banner_scale ?? 1.0;
+  document.getElementById('inpBannerX').value = p.banner_x_offset ?? 0;
+  document.getElementById('inpCircleSize').value = p.circle_size ?? 950;
+  document.getElementById('inpCircleY').value = p.circle_y ?? 730;
+  document.getElementById('inpCircleX').value = p.circle_x_offset ?? 0;
+  document.getElementById('inpCornerRadius').value = p.corner_radius ?? 120;
+  document.getElementById('inpBorderPx').value = p.circle_border_px ?? 0;
+
+  document.getElementById('inpBgDim').value = p.bg_dim ?? 0.15;
+  document.getElementById('inpBgBlur').value = p.bg_blur ?? 1;
   document.getElementById('inpMusicMode').value = p.music_mode || 'auto';
+  document.getElementById('inpMusicVol').value = p.music_volume ?? 0.25;
   document.getElementById('inpDucking').value = p.ducking_strength || 'x4';
+  document.getElementById('inpEndFade').value = p.end_fade_s ?? 0.4;
   document.getElementById('inpUniquify').checked = Boolean(p.uniquify_enabled);
   document.getElementById('inpCrf').value = String(p.crf_quality || 22);
   document.getElementById('inpMaxDur').value = p.max_duration_s || 59.4;
@@ -1668,16 +1984,22 @@ function applyActivePresetToForm() {
   if (subSt.words_per_line) document.getElementById('inpSubWords').value = subSt.words_per_line;
 
   const bgSel = document.getElementById('inpBgAsset');
-  if (p.bg_asset && Array.from(bgSel.options).some(o => o.value === p.bg_asset)) bgSel.value = p.bg_asset;
+  bgSel.value = (p.bg_asset && Array.from(bgSel.options).some(o => o.value === p.bg_asset)) ? p.bg_asset : '';
+  const musSel = document.getElementById('inpMusicAsset');
+  musSel.value = (p.music_asset && Array.from(musSel.options).some(o => o.value === p.music_asset)) ? p.music_asset : '';
   const slSel = document.getElementById('inpSlimeAsset');
   if (p.slime_asset && Array.from(slSel.options).some(o => o.value === p.slime_asset)) slSel.value = p.slime_asset;
+
+  const cc = p.crop_coords || {};
+  const camPct = Math.round((cc.h && Number(cc.h) > 0.15 && Number(cc.h) <= 0.6) ? Number(cc.h) * 100 : 40);
+  document.getElementById('inpCamRatio').value = Math.min(50, Math.max(25, camPct));
 
   document.querySelectorAll('.lmode-tile').forEach(btn => {
     const sel = btn.dataset.lmode === (p.layout_mode || 'gaming_split');
     btn.className = `lmode-tile inset-box p-3.5 text-left transition-all flex flex-col justify-between gap-1.5 ${sel ? 'border-accent ring-1 ring-accent bg-accent/10' : 'hover:bg-hoverbg'}`;
   });
-  setWindowShape(p.shape || 'rounded_square', false);
-  setStudioPreviewSource((p.layout_mode || 'gaming_split') === 'circle_bg' ? 'circle' : 'stream', false);
+  setWindowShape(p.shape || 'circle', false);
+  setStudioPreviewSource(isCircleMode ? 'circle' : 'stream', false);
   syncStudioPreview();
 }
 
@@ -1688,6 +2010,7 @@ function setLayoutMode(mode) {
     const sel = btn.dataset.lmode === mode;
     btn.className = `lmode-tile inset-box p-3.5 text-left transition-all flex flex-col justify-between gap-1.5 ${sel ? 'border-accent ring-1 ring-accent bg-accent/10' : 'hover:bg-hoverbg'}`;
   });
+  syncStudioCategoryUI(mode === 'circle_bg');
   setStudioPreviewSource(mode === 'circle_bg' ? 'circle' : 'stream', false);
   syncStudioPreview();
 }
@@ -1695,13 +2018,24 @@ function setWindowShape(shp, refresh = true) {
   const p = getActivePreset(); p.shape = shp;
   document.getElementById('shpCircle').className = `px-2.5 py-0.5 rounded-full ${shp === 'circle' ? 'bg-accent text-white' : 'text-txtmuted'}`;
   document.getElementById('shpSquare').className = `px-2.5 py-0.5 rounded-full ${shp !== 'circle' ? 'bg-accent text-white' : 'text-txtmuted'}`;
+  document.getElementById('cornerRadiusBox').classList.toggle('hidden', shp === 'circle');
   if (refresh) syncStudioPreview();
 }
 function setStudioPreviewSource(src, refresh = true) {
   STATE.previewSource = src;
-  document.getElementById('prevModeStream').className = `px-3 py-1 rounded-full ${src === 'stream' ? 'bg-accent text-white' : 'text-txtmuted'}`;
-  document.getElementById('prevModeCircle').className = `px-3 py-1 rounded-full ${src === 'circle' ? 'bg-accent text-white' : 'text-txtmuted'}`;
   if (refresh) syncStudioPreview();
+}
+function resetCenterAxis(which) {
+  if (which === 'circle') document.getElementById('inpCircleX').value = 0;
+  else document.getElementById('inpBannerX').value = 0;
+  syncStudioPreview();
+}
+function setBannerPreviewSlide(ts, btn) {
+  STATE.bannerSlideTs = ts;
+  document.querySelectorAll('.ban-slide-btn').forEach(b => {
+    b.className = 'ban-slide-btn px-2.5 py-0.5 rounded-full ' + (b === btn ? 'bg-hoverbg text-txtprimary' : 'text-txtmuted');
+  });
+  document.getElementById('phoneBannerImg').src = `/api/preview/banner-frame?timestamp=${ts}&_=${Date.now()}`;
 }
 function renderSafeZonesBtn() {
   const b = document.getElementById('btnSafeZones');
@@ -1714,30 +2048,122 @@ function toggleSafeZones() { STATE.safeZones = !STATE.safeZones; document.getEle
 
 function syncStudioPreview() {
   const p = getActivePreset();
-  const mode = p.layout_mode || 'gaming_split';
-  const showCircle = STATE.previewSource === 'circle';
+  const mode = p.layout_mode || 'circle_bg';
+  const showCircle = mode === 'circle_bg';
   const studioActive = STATE.screen === 'studio';
+  const pxScale = 300 / 1080;
 
   document.getElementById('phoneGamingView').classList.toggle('hidden', showCircle || mode !== 'gaming_split');
   document.getElementById('phoneTalknetView').classList.toggle('hidden', showCircle || mode !== 'talknet_crop');
   document.getElementById('phoneSlimeView').classList.toggle('hidden', showCircle || mode !== 'slime_split');
   document.getElementById('phoneCirclePreview').classList.toggle('hidden', !showCircle);
+  document.getElementById('streamSourceDiagram').classList.toggle('hidden', showCircle);
 
-  const isCircle = (p.shape || 'rounded_square') === 'circle';
-  document.getElementById('phoneCamBox').style.borderRadius = isCircle ? '9999px' : '16px';
-  document.getElementById('phoneCircleWin').style.borderRadius = isCircle ? '9999px' : '24px';
+  document.getElementById('streamCamHeightRow').classList.toggle('hidden', mode !== 'gaming_split');
+  document.getElementById('streamSlimePickRow').classList.toggle('hidden', mode !== 'slime_split');
 
+  // Stream diagram & webcam split percentage
+  if (!showCircle) {
+    const camRatio = parseInt(document.getElementById('inpCamRatio').value || '40', 10);
+    document.getElementById('valCamRatio').textContent = `${camRatio}%`;
+    document.getElementById('phoneGamingCamSlot').style.height = `${camRatio}%`;
+    const diagImg = document.getElementById('streamDiagramImg');
+    const isPod = mode === 'talknet_crop';
+    diagImg.src = isPod ? '/api/v2/assets/sample-frame/sample_podcast_16x9.jpg' : '/api/v2/assets/sample-frame/sample_stream_16x9.jpg';
+    document.getElementById('diagCamBox').classList.toggle('hidden', mode !== 'gaming_split');
+    const dgBox = document.getElementById('diagGameBox');
+    const dgLbl = document.getElementById('diagGameLbl');
+    dgBox.classList.remove('hidden');
+    if (mode === 'talknet_crop') {
+      dgBox.style.left = '12%'; dgBox.style.right = '56%';
+      dgLbl.textContent = STATE.lang === 'en' ? 'Auto-Focus 9:16' : 'Авто-фокус 9:16';
+    } else if (mode === 'slime_split') {
+      dgBox.style.left = '22%'; dgBox.style.right = '22%';
+      dgLbl.textContent = STATE.lang === 'en' ? 'Top 54% Clip' : 'Верхние 54% кадра';
+    } else {
+      dgBox.style.left = '28%'; dgBox.style.right = '28%';
+      dgLbl.textContent = t('diag_game');
+    }
+  }
+
+  // Exact proportional positioning for Circle + Alpha Banner on 300x533 (scaled 1080x1920)
+  const banY = parseInt(document.getElementById('inpBannerY').value || '0', 10);
+  const banScale = parseFloat(document.getElementById('inpBannerScale').value || '1.0');
+  const banX = parseInt(document.getElementById('inpBannerX').value || '0', 10);
+  const cSize = parseInt(document.getElementById('inpCircleSize').value || '950', 10);
+  const cY = parseInt(document.getElementById('inpCircleY').value || '730', 10);
+  const cX = parseInt(document.getElementById('inpCircleX').value || '0', 10);
+  const cRad = parseInt(document.getElementById('inpCornerRadius').value || '120', 10);
+  const cBorder = parseInt(document.getElementById('inpBorderPx').value || '0', 10);
+  const cShadow = document.getElementById('inpShadow').checked;
   const mirror = document.getElementById('inpMirror').checked;
-  document.getElementById('phoneCircleVideo').style.transform = mirror ? 'scaleX(-1)' : '';
-  document.getElementById('phoneCamIcon').style.transform = mirror ? 'scaleX(-1)' : '';
-  document.getElementById('phoneTalkIcon').style.transform = mirror ? 'scaleX(-1)' : '';
+  const dim = parseFloat(document.getElementById('inpBgDim').value || '0.15');
+  const blur = parseInt(document.getElementById('inpBgBlur').value || '1', 10);
+  const musVol = parseFloat(document.getElementById('inpMusicVol').value || '0.25');
+  const fadeS = parseFloat(document.getElementById('inpEndFade').value || '0.4');
 
-  const bgSel = document.getElementById('inpBgAsset');
-  const bgThumb = bgSel?.options[bgSel.selectedIndex]?.dataset?.thumb;
-  if (bgThumb) {
-    const img = document.getElementById('phoneBgImg');
-    img.classList.remove('hidden');
-    if (img.getAttribute('src') !== bgThumb) img.src = bgThumb;
+  // Update readouts
+  document.getElementById('valBannerY').textContent = `${banY}px`;
+  document.getElementById('valBannerScale').textContent = `${banScale.toFixed(2)}x`;
+  document.getElementById('valBannerX').textContent = `${banX}px`;
+  document.getElementById('valCircleSize').textContent = `${cSize}px`;
+  document.getElementById('valCircleY').textContent = `${cY}px`;
+  document.getElementById('valCircleX').textContent = `${cX}px`;
+  document.getElementById('valCornerRad').textContent = `${cRad}px`;
+  document.getElementById('valBorderPx').textContent = `${cBorder}px`;
+  document.getElementById('valBgDim').textContent = dim.toFixed(2);
+  document.getElementById('valBgBlur').textContent = `${blur}px`;
+  document.getElementById('valMusVol').textContent = `${Math.round(musVol * 100)}%`;
+  document.getElementById('valFadeS').textContent = `${fadeS.toFixed(1)}s`;
+
+  // Apply Banner canvas geometry
+  const bWrap = document.getElementById('phoneBannerWrap');
+  bWrap.style.top = `${banY * pxScale}px`;
+  bWrap.style.width = `${300 * banScale}px`;
+  bWrap.style.left = `calc(50% + ${banX * pxScale}px)`;
+  bWrap.style.transform = 'translateX(-50%)';
+
+  // Apply Circle canvas geometry
+  const cWin = document.getElementById('phoneCircleWin');
+  const cShEl = document.getElementById('phoneCircleShadow');
+  const cScaled = cSize * pxScale;
+  const isCircleShape = (p.shape || 'circle') === 'circle';
+  const brStr = isCircleShape ? '9999px' : `${cRad * pxScale}px`;
+  cWin.style.width = `${cScaled}px`;
+  cWin.style.height = `${cScaled}px`;
+  cWin.style.top = `${cY * pxScale}px`;
+  cWin.style.left = `calc(50% + ${cX * pxScale}px)`;
+  cWin.style.transform = 'translateX(-50%)';
+  cWin.style.borderRadius = brStr;
+  cWin.style.border = cBorder > 0 ? `${Math.max(1, cBorder * pxScale)}px solid rgba(255,255,255,0.9)` : 'none';
+  document.getElementById('phoneCircleVideo').style.transform = mirror ? 'scaleX(-1)' : '';
+
+  if (cShadow) {
+    cShEl.style.display = 'block';
+    cShEl.style.width = `${cScaled}px`;
+    cShEl.style.height = `${cScaled}px`;
+    cShEl.style.top = `${cY * pxScale + 3}px`;
+    cShEl.style.left = `calc(50% + ${cX * pxScale}px)`;
+    cShEl.style.transform = 'translateX(-50%)';
+    cShEl.style.borderRadius = brStr;
+    cShEl.style.boxShadow = '0 10px 24px rgba(0,0,0,0.85)';
+  } else {
+    cShEl.style.display = 'none';
+  }
+
+  // Background thumbnail + single brightness/blur matching FFmpeg (visible in Circle Mode)
+  const bgImg = document.getElementById('phoneBgImg');
+  if (showCircle) {
+    const bgSel = document.getElementById('inpBgAsset');
+    const bgThumb = bgSel?.options[bgSel.selectedIndex]?.dataset?.thumb;
+    if (bgThumb && bgImg.getAttribute('src') !== bgThumb) {
+      bgImg.src = bgThumb;
+    } else if (bgImg.complete && bgImg.naturalWidth > 0) {
+      bgImg.classList.remove('hidden');
+    }
+    bgImg.style.filter = `brightness(${Math.max(0.15, 1 - dim)}) blur(${blur > 0 ? Math.max(0.6, blur * pxScale).toFixed(1) : 0}px)`;
+  } else {
+    bgImg.classList.add('hidden');
   }
 
   const circleVid = document.getElementById('phoneCircleVideo');
@@ -1759,55 +2185,114 @@ function syncStudioPreview() {
     slimeVid.pause();
   }
 
-  const bScale = parseFloat(document.getElementById('inpBannerScale').value || '1.0');
-  document.getElementById('phoneCircleBanner').style.transform = `scale(${bScale})`;
-
-  const dim = parseFloat(document.getElementById('inpBgDim').value || '0.15');
-  document.getElementById('phoneBgLayer').style.backgroundColor = `rgba(0,0,0,${Math.min(0.85, 0.2 + dim * 0.7)})`;
-  document.getElementById('phoneHookBadge').classList.toggle('hidden', !document.getElementById('inpHookOn').checked);
-  document.getElementById('phoneCaptions').classList.toggle('hidden', !document.getElementById('inpSubsOn').checked);
+  const hookChk = showCircle ? document.getElementById('inpHookOn').checked : document.getElementById('inpHookOnStream').checked;
+  const hookEl = document.getElementById('phoneHookBadge');
+  hookEl.classList.toggle('hidden', !hookChk);
+  hookEl.style.top = showCircle ? `${Math.max(40, cY - 145) * pxScale}px` : '40px';
+  document.getElementById('phoneCaptions').classList.toggle('hidden', showCircle || !document.getElementById('inpSubsOn').checked);
   document.getElementById('phoneCapHi').style.color = document.getElementById('inpHiColor').value;
 
   const explainMapRu = {
-    gaming_split: 'Игровой сплит: вебка стримера вырезается наверх, а игра занимает нижние 58% экрана.',
-    talknet_crop: 'Авто-фокус: 1 крупный вертикальный кадр 9:16, камера сама следит за лицом спикера.',
-    circle_bg: 'Кружок ТГ + Фон 9:16: реальный Telegram-кружок поверх вашего фона и верхнего баннера.',
-    slime_split: 'Сплит + Залипалка: сверху основное видео, снизу проигрывается выбранное видео из Ассетов.'
+    gaming_split: 'Как работает 16:9 → 9:16: вебка вырезается в верхнюю зону, широкая игра обрезается по центру снизу.',
+    talknet_crop: 'Авто-фокус 9:16: ИИ наводит вертикальную рамку прямо на активного говорящего человека.',
+    circle_bg: 'Тяните кружок и баннер прямо мышкой внутри экрана! Настройки 1 в 1 соответствуют рендеру 1080×1920.',
+    slime_split: 'Сплит 9:16: сверху основное видео 16:9, снизу выбранный ролик-залипалка из Ассетов.'
   };
   const explainMapEn = {
-    gaming_split: 'Gaming Split: webcam cropped to top box, 16:9 gameplay occupies lower 58%.',
-    talknet_crop: 'Auto-Focus: single 9:16 vertical crop smoothly tracking the active speaker.',
-    circle_bg: 'TG Circle + 9:16 BG: round Telegram video centered over live background & banner.',
-    slime_split: 'Satisfying Split: main clip on top + selected satisfying video loop below.'
+    gaming_split: '16:9 → 9:16: webcam crops into top box while 16:9 gameplay fills the lower area.',
+    talknet_crop: 'Auto-Focus 9:16: AI pans the vertical crop onto the active speaker smoothly.',
+    circle_bg: 'Drag the circle & banner directly on the phone preview! All coordinates match 1080×1920 FFmpeg output.',
+    slime_split: 'Satisfying Split: top 16:9 clip + bottom loop from Assets.'
   };
-  const mp = STATE.lang === 'en' ? explainMapEn : explainMapRu;
-  document.getElementById('phoneModeExplain').textContent = showCircle && mode !== 'circle_bg'
-    ? (STATE.lang==='en'?'Previewing 1:1 circle (switch top toggle to 16:9 Stream to see split/focus)':'Превью 1:1 кружка (переключите тумблер на «16:9 Стрим» сверху, чтобы увидеть игровой/подкаст макет)')
-    : (mp[mode] || '');
+  document.getElementById('phoneModeExplain').textContent = (STATE.lang === 'en' ? explainMapEn : explainMapRu)[mode] || '';
+}
+
+function initStudio2DDrag() {
+  if (STATE.dragBound) return;
+  STATE.dragBound = true;
+  const pxScale = 300 / 1080;
+  const guide = document.getElementById('phoneCenterGuide');
+
+  const bindEl = (el, kind) => {
+    el.addEventListener('pointerdown', ev => {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const pid = ev.pointerId;
+      try { el.setPointerCapture(pid); } catch (e) {}
+      const startX = ev.clientX, startY = ev.clientY;
+      const baseX = parseInt(document.getElementById(kind === 'circle' ? 'inpCircleX' : 'inpBannerX').value || '0', 10);
+      const baseY = parseInt(document.getElementById(kind === 'circle' ? 'inpCircleY' : 'inpBannerY').value || '0', 10);
+
+      const onMove = mv => {
+        if (mv.pointerId !== pid) return;
+        const dyPx = Math.round((mv.clientY - startY) / pxScale);
+        const dxPx = Math.round((mv.clientX - startX) / pxScale);
+        const minY = kind === 'circle' ? 400 : 0;
+        const maxY = kind === 'circle' ? 1000 : 400;
+        const nextY = Math.max(minY, Math.min(maxY, baseY + dyPx));
+        let nextX = Math.max(-250, Math.min(250, baseX + dxPx));
+        const snapped = Math.abs(nextX) <= 12;
+        if (snapped) nextX = 0;
+        guide.classList.toggle('hidden', !snapped);
+        document.getElementById(kind === 'circle' ? 'inpCircleY' : 'inpBannerY').value = nextY;
+        document.getElementById(kind === 'circle' ? 'inpCircleX' : 'inpBannerX').value = nextX;
+        syncStudioPreview();
+      };
+      const onUp = up => {
+        if (up.pointerId !== pid) return;
+        guide.classList.add('hidden');
+        try { el.releasePointerCapture(pid); } catch (e) {}
+        el.removeEventListener('pointermove', onMove);
+        el.removeEventListener('pointerup', onUp);
+        el.removeEventListener('pointercancel', onUp);
+      };
+      el.addEventListener('pointermove', onMove);
+      el.addEventListener('pointerup', onUp);
+      el.addEventListener('pointercancel', onUp);
+    });
+  };
+  bindEl(document.getElementById('phoneCircleWin'), 'circle');
+  bindEl(document.getElementById('phoneBannerWrap'), 'banner');
 }
 
 function collectPresetFormPayload(customName = null) {
   const p = getActivePreset();
   const clampedDur = Math.min(180, Math.max(10, parseFloat(document.getElementById('inpMaxDur').value || '59.4')));
+  const isCircle = (p.layout_mode || 'circle_bg') === 'circle_bg';
+  const camRatio = parseInt(document.getElementById('inpCamRatio').value || '40', 10) / 100.0;
   return {
     name: customName || document.getElementById('inpPresetName').value.trim() || p.name || p.preset_key,
-    layout_mode: p.layout_mode || 'gaming_split',
-    shape: p.shape || 'rounded_square',
+    layout_mode: p.layout_mode || 'circle_bg',
+    shape: p.shape || 'circle',
+    corner_radius: parseInt(document.getElementById('inpCornerRadius').value || '120', 10),
+    circle_border_px: parseInt(document.getElementById('inpBorderPx').value || '0', 10),
+    circle_shadow: document.getElementById('inpShadow').checked,
     mirror_circle: document.getElementById('inpMirror').checked,
+    circle_size: parseInt(document.getElementById('inpCircleSize').value || '950', 10),
+    circle_y: parseInt(document.getElementById('inpCircleY').value || '730', 10),
+    circle_x_offset: parseInt(document.getElementById('inpCircleX').value || '0', 10),
+    banner_y: parseInt(document.getElementById('inpBannerY').value || '0', 10),
+    banner_scale: parseFloat(document.getElementById('inpBannerScale').value || '1.0'),
+    banner_x_offset: parseInt(document.getElementById('inpBannerX').value || '0', 10),
     bg_asset: document.getElementById('inpBgAsset').value || '',
     slime_asset: document.getElementById('inpSlimeAsset').value || '',
+    music_asset: document.getElementById('inpMusicAsset').value || '',
     bg_dim: parseFloat(document.getElementById('inpBgDim').value || '0.15'),
-    banner_scale: parseFloat(document.getElementById('inpBannerScale').value || '1.0'),
+    bg_blur: parseInt(document.getElementById('inpBgBlur').value || '1', 10),
+    music_mode: document.getElementById('inpMusicMode').value,
+    music_volume: parseFloat(document.getElementById('inpMusicVol').value || '0.25'),
+    ducking_strength: document.getElementById('inpDucking').value,
+    end_fade_s: parseFloat(document.getElementById('inpEndFade').value || '0.4'),
+    crop_coords: { x: 0.5, y: 0.18, w: 0.32, h: camRatio },
     subtitles_enabled: document.getElementById('inpSubsOn').checked,
     subtitle_style: {
       font: document.getElementById('inpSubFont').value || 'Inter Black',
       highlight: document.getElementById('inpHiColor').value || '#FF9F0A',
       words_per_line: document.getElementById('inpSubWords').value || '1-3'
     },
-    hook_enabled: document.getElementById('inpHookOn').checked,
+    hook_enabled: isCircle ? document.getElementById('inpHookOn').checked : document.getElementById('inpHookOnStream').checked,
     hook_mode: document.getElementById('inpHookMode').value,
-    music_mode: document.getElementById('inpMusicMode').value,
-    ducking_strength: document.getElementById('inpDucking').value,
     uniquify_enabled: document.getElementById('inpUniquify').checked,
     crf_quality: parseInt(document.getElementById('inpCrf').value || '22', 10),
     max_duration_s: clampedDur,
@@ -1819,16 +2304,18 @@ async function saveActivePreset() {
   if (!p.preset_key) return;
   try {
     await api(`/api/v2/presets/${encodeURIComponent(p.preset_key)}`, 'POST', collectPresetFormPayload());
-    showToast(STATE.lang==='en'?'Preset saved!':'Шаблон сохранён!'); loadStudio();
+    showToast(STATE.lang==='en'?'Saved and synced to live renderer!':'Сохранено и применено к рендеру!'); loadStudio();
   } catch (e) { showToast(e.message); }
 }
 
 async function deleteActivePreset() {
   const p = getActivePreset();
   if (!p.preset_key) return;
+  const wasCircle = (p.layout_mode || 'circle_bg') === 'circle_bg';
   try {
     await api(`/api/v2/presets/${encodeURIComponent(p.preset_key)}`, 'DELETE');
-    STATE.activePresetKey = 'tg_circles';
+    const fallback = STATE.presets.find(x => x.preset_key !== p.preset_key && (wasCircle ? x.layout_mode === 'circle_bg' : x.layout_mode !== 'circle_bg'));
+    STATE.activePresetKey = (fallback && fallback.preset_key) || (wasCircle ? 'tg_circles' : 'gaming_split');
     showToast(STATE.lang==='en'?'Preset deleted':'Шаблон удалён'); loadStudio();
   } catch (e) { showToast(e.message); }
 }
@@ -1844,25 +2331,64 @@ async function cloneActivePreset() {
   } catch (e) { showToast(e.message); }
 }
 
+async function uploadCustomBanner(inp) {
+  if (!inp.files || !inp.files[0]) return;
+  const fd = new FormData(); fd.append('file', inp.files[0]);
+  try {
+    showToast(STATE.lang==='en'?'Uploading banner...':'Загружаем баннер...');
+    await api('/api/v2/assets/banner/upload', 'POST', fd);
+    document.getElementById('phoneBannerImg').src = `/api/preview/banner-frame?timestamp=${STATE.bannerSlideTs}&_=${Date.now()}`;
+    showToast(STATE.lang==='en'?'Custom banner updated!':'Свой баннер установлен!');
+    loadStudio();
+  } catch (e) { showToast(e.message); }
+  finally { inp.value = ''; }
+}
+
+async function resetCustomBanner() {
+  try {
+    await api('/api/v2/assets/banner/reset', 'POST');
+    document.getElementById('phoneBannerImg').src = `/api/preview/banner-frame?timestamp=${STATE.bannerSlideTs}&_=${Date.now()}`;
+    showToast(STATE.lang==='en'?'Default banner restored':'Стандартный баннер восстановлен');
+    loadStudio();
+  } catch (e) { showToast(e.message); }
+}
+
 async function uploadTestCirclePreview(inp) {
   if (!inp.files || !inp.files[0]) return;
   const fd = new FormData(); fd.append('file', inp.files[0]);
   try {
     await api('/api/assets/preview-circle/upload', 'POST', fd);
     const v = document.getElementById('phoneCircleVideo');
+    v.poster = `/api/preview/circle-frame?t=${Date.now()}`;
     v.src = `/api/v2/assets/sample-circle?t=${Date.now()}`;
-    setStudioPreviewSource('circle');
+    v.play().catch(()=>{});
     showToast(STATE.lang==='en'?'Test circle updated':'Тестовый кружок обновлён');
   } catch (e) { showToast(e.message); }
   finally { inp.value = ''; }
 }
 
+async function resetTestCirclePreview() {
+  try {
+    await api('/api/assets/preview-circle', 'DELETE');
+    const v = document.getElementById('phoneCircleVideo');
+    v.poster = `/api/preview/circle-frame?t=${Date.now()}`;
+    v.src = `/api/v2/assets/sample-circle?t=${Date.now()}`;
+    v.play().catch(()=>{});
+    showToast(STATE.lang==='en'?'Default circle restored':'Стандартный кружок восстановлен');
+  } catch (e) { showToast(e.message); }
+}
+
 async function runRealTestRender() {
   const btn = document.getElementById('btnRealTestRender');
+  const p = getActivePreset();
+  const acc = document.getElementById('studioTestRenderAcc').value || 'acc1';
   btn.disabled = true;
   try {
-    showToast(STATE.lang==='en'?'Rendering 15s test clip...':'Рендерим реальный 15с тестовый ролик...');
-    const r = await api('/api/render-preview', 'POST', { account: 'acc1' });
+    if (p.preset_key) {
+      await api(`/api/v2/presets/${encodeURIComponent(p.preset_key)}`, 'POST', collectPresetFormPayload());
+    }
+    showToast(STATE.lang==='en'?'Rendering 15s test clip...':'Рендерим реальный 15с ролик по текущим настройкам...');
+    const r = await api(`/api/v2/studio/test-render?account=${encodeURIComponent(acc)}&preset_key=${encodeURIComponent(p.preset_key || 'tg_circles')}`, 'POST');
     if (r.video_url) openVideoModal('Реальный тест-рендер 9:16', r.video_url);
     else showToast('Тест-рендер завершён');
   } catch (e) { showToast(e.message); }
@@ -1911,6 +2437,10 @@ function setQueueView(v) {
   STATE.queueView = v;
   document.getElementById('qvList').className = `px-3 py-1 rounded-full ${v === 'list' ? 'bg-hoverbg text-txtprimary' : 'text-txtmuted'}`;
   document.getElementById('qvCal').className = `px-3 py-1 rounded-full ${v === 'calendar' ? 'bg-hoverbg text-txtprimary' : 'text-txtmuted'}`;
+  // Immediately reflect toggle in DOM while fresh calendar/list data loads
+  document.getElementById('queueListContainer').classList.toggle('hidden', v === 'calendar');
+  document.getElementById('queueCalendarWrap').classList.toggle('hidden', v !== 'calendar');
+  document.getElementById('queueTabsRow').classList.toggle('opacity-50', v === 'calendar');
   loadQueue();
 }
 
@@ -1935,34 +2465,40 @@ async function loadQueue() {
   try {
     const sel = document.getElementById('qAccountFilter');
     const acc = sel.value || 'all';
-    const dMeta = await api(`/api/v2/queue?platform=${encodeURIComponent(STATE.queuePlatform)}&account=${encodeURIComponent(acc)}&limit=1`);
-    if (seq !== STATE.reqSeq.queue) return;
+    const isCal = STATE.queueView === 'calendar';
+    document.getElementById('queueTabsRow').classList.toggle('opacity-50', isCal);
 
-    const c = dMeta.counts || {};
-    for (const k of ['needs_review', 'scheduled', 'manual_ready', 'posted', 'failed']) {
-      const el = document.getElementById(`qc_${k}`); if (el) el.textContent = c[k] || 0;
+    let dMeta = null;
+    if (!isCal) {
+      dMeta = await api(`/api/v2/queue?platform=${encodeURIComponent(STATE.queuePlatform)}&account=${encodeURIComponent(acc)}&limit=1`);
+      if (seq !== STATE.reqSeq.queue) return;
+      const cPre = dMeta.counts || {};
+      if (!STATE.queueTab || ((cPre[STATE.queueTab] || 0) === 0 && STATE._autoPickQueue !== false)) {
+        const order = ['needs_review', 'manual_ready', 'scheduled', 'failed', 'posted'];
+        const picked = order.find(k => (cPre[k] || 0) > 0) || 'needs_review';
+        syncQueueTabUI(picked);
+      }
+      STATE._autoPickQueue = false;
     }
 
-    if (!STATE.queueTab || ((c[STATE.queueTab] || 0) === 0 && STATE._autoPickQueue !== false)) {
-      const order = ['needs_review', 'manual_ready', 'scheduled', 'failed', 'posted'];
-      const picked = order.find(k => (c[k] || 0) > 0) || 'needs_review';
-      syncQueueTabUI(picked);
-    }
-    STATE._autoPickQueue = false;
-
-    const pc = dMeta.platform_counts || {};
-    const pNames = { all: (STATE.lang==='en'?'All':'Все'), instagram: 'Instagram', youtube: 'YouTube', vk: 'VK', tiktok: 'TikTok', manual_tg: (STATE.lang==='en'?'Manual TG':'Ручной TG') };
-    document.querySelectorAll('.qp-btn').forEach(b => {
-      const pk = b.dataset.qp;
-      b.textContent = `${pNames[pk] || pk} (${pc[pk] || 0})`;
-    });
-
-    const qUrl = STATE.queueView === 'calendar'
-      ? `/api/v2/queue?platform=${encodeURIComponent(STATE.queuePlatform)}&account=${encodeURIComponent(acc)}&bucket=${encodeURIComponent(STATE.queueTab)}&limit=250`
+    const qUrl = isCal
+      ? `/api/v2/queue?platform=${encodeURIComponent(STATE.queuePlatform)}&account=${encodeURIComponent(acc)}&bucket=calendar&limit=350`
       : `/api/v2/queue?platform=${encodeURIComponent(STATE.queuePlatform)}&account=${encodeURIComponent(acc)}&bucket=${encodeURIComponent(STATE.queueTab)}&limit=150`;
 
     const [d, accRes] = await Promise.all([api(qUrl), api('/api/v2/accounts')]);
     if (seq !== STATE.reqSeq.queue) return;
+
+    const metaSrc = dMeta || d;
+    const c = metaSrc.counts || {};
+    for (const k of ['needs_review', 'scheduled', 'manual_ready', 'posted', 'failed']) {
+      const el = document.getElementById(`qc_${k}`); if (el) el.textContent = c[k] || 0;
+    }
+    const pc = metaSrc.platform_counts || {};
+    const pNames = { all: (STATE.lang==='en'?'All':'Все'), instagram: 'Instagram', youtube: 'YouTube', vk: 'VK', tiktok: 'TikTok', manual_tg: (STATE.lang==='en'?'Manual TG':'Ручной ТГ') };
+    document.querySelectorAll('.qp-btn').forEach(b => {
+      const pk = b.dataset.qp;
+      b.textContent = `${pNames[pk] || pk} (${pc[pk] || 0})`;
+    });
 
     const curVal = sel.value || 'all';
     const opts = '<option value="all">' + (STATE.lang==='en'?'All Accounts':'Все аккаунты') + '</option>' + (accRes.accounts || []).map(a => `<option value="${escapeHtml(a.account_key)}">${escapeHtml(a.handle)} (${escapeHtml(a.platform)})</option>`).join('');
@@ -1970,23 +2506,71 @@ async function loadQueue() {
     sel.value = Array.from(sel.options).some(o => o.value === curVal) ? curVal : 'all';
 
     const listEl = document.getElementById('queueListContainer');
+    const calWrap = document.getElementById('queueCalendarWrap');
     const calEl = document.getElementById('queueCalendarContainer');
+    const unschedEl = document.getElementById('calUnscheduledStrip');
     const items = d.videos || [];
     STATE.queueItems = items;
+    const durUnit = STATE.lang === 'en' ? 's' : 'с';
 
-    if (STATE.queueView === 'calendar') {
-      listEl.classList.add('hidden'); calEl.classList.remove('hidden');
+    if (isCal) {
+      listEl.classList.add('hidden');
+      calWrap.classList.remove('hidden');
       document.getElementById('bulkApproveBtn').classList.add('hidden');
-      calEl.innerHTML = t('days').map((day, idx) => {
-        const colItems = idx < 7
-          ? items.filter(v => v.scheduled_weekday === idx)
-          : items.filter(v => v.scheduled_weekday === -1 || v.scheduled_weekday == null);
-        return `<div class="bento-card p-3 flex flex-col gap-2 min-h-[180px]"><div class="flex items-center justify-between text-[12px] font-semibold text-txtmuted"><span>${escapeHtml(day)}</span><span class="tabular-nums text-[10px]">${colItems.length}</span></div>${colItems.slice(0, 6).map(v => `<div class="inset-box p-2 text-[11px]"><div class="font-medium truncate">@${escapeHtml(v.account_name)}</div><div class="text-txtmuted truncate">${escapeHtml(v.scheduled_human || (t('st_labels')[v.status] || v.status))}</div></div>`).join('') || '<div class="text-[11px] text-txtmuted/50 mt-4">—</div>'}${colItems.length > 6 ? `<div class="text-[10px] text-txtmuted">+${colItems.length - 6}</div>` : ''}</div>`;
+
+      const datedItems = items.filter(v => v.scheduled_weekday !== null && v.scheduled_weekday !== undefined && v.scheduled_weekday >= 0 && v.scheduled_weekday < 7);
+      const unscheduled = items.filter(v => v.scheduled_weekday === -1 || v.scheduled_weekday == null);
+      const statsEl = document.getElementById('calStatsPill');
+      if (statsEl) {
+        statsEl.textContent = STATE.lang === 'en'
+          ? `Scheduled/Posted: ${datedItems.length} • Awaiting slot: ${unscheduled.length}`
+          : `По дням недели: ${datedItems.length} • Без даты (в очереди): ${unscheduled.length}`;
+      }
+
+      if (unscheduled.length > 0) {
+        unschedEl.classList.remove('hidden');
+        unschedEl.innerHTML = `
+          <div class="flex items-center justify-between text-[12px]">
+            <span class="font-semibold text-warning">${STATE.lang==='en'?'⏳ In Queue Without Fixed Time':'⏳ В очереди без времени (ожидают слота или ручной отправки)'} (${unscheduled.length})</span>
+            <button onclick="setQueueView('list')" class="text-accent hover:underline text-[11px]">${STATE.lang==='en'?'Open List →':'Открыть списком →'}</button>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            ${unscheduled.slice(0, 12).map(v => `
+              <button ${v.has_playable ? `data-calplay="${Number(v.id)}" data-qurl="${escapeHtml(v.stream_url)}"` : ''} class="cal-play-btn inset-box px-3 py-2 flex items-center gap-2 text-[11px] max-w-[230px] text-left hover:bg-hoverbg">
+                <span class="px-1.5 py-0.5 rounded bg-accent/15 text-accent shrink-0">${escapeHtml((t('st_labels')[v.status]) || v.status)}</span>
+                <span class="font-medium truncate">@${escapeHtml(v.account_name || 'acc1')}</span>
+                <span class="text-txtmuted tabular-nums shrink-0">${v.duration ? Math.round(v.duration)+durUnit : ''}</span>
+              </button>
+            `).join('')}
+            ${unscheduled.length > 12 ? `<span class="text-[11px] text-txtmuted self-center">+${unscheduled.length - 12}</span>` : ''}
+          </div>`;
+      } else {
+        unschedEl.classList.add('hidden');
+      }
+
+      const weekDays = (t('days') || []).slice(0, 7);
+      calEl.innerHTML = weekDays.map((day, idx) => {
+        const colItems = items.filter(v => v.scheduled_weekday === idx);
+        return `<div class="bento-card p-3 flex flex-col gap-2 min-h-[200px]">
+          <div class="flex items-center justify-between text-[12px] font-semibold border-b border-hairline pb-1.5">
+            <span class="text-txtprimary">${escapeHtml(day)}</span>
+            <span class="px-1.5 py-0.5 rounded-full bg-inset text-txtmuted tabular-nums text-[10px]">${colItems.length}</span>
+          </div>
+          ${colItems.slice(0, 8).map(v => `
+            <button ${v.has_playable ? `data-calplay="${Number(v.id)}" data-qurl="${escapeHtml(v.stream_url)}"` : ''} class="cal-play-btn w-full text-left inset-box p-2 text-[11px] flex flex-col gap-1 border-l-2 hover:bg-hoverbg ${v.status==='POSTED'?'border-l-success':(v.status==='FAILED'?'border-l-critical':'border-l-accent')}">
+              <div class="flex items-center justify-between gap-1">
+                <span class="font-semibold truncate">@${escapeHtml(v.account_name || 'acc1')}</span>
+                <span class="text-[10px] text-txtmuted shrink-0 tabular-nums">${escapeHtml(v.scheduled_human || '')}</span>
+              </div>
+              <div class="text-[10px] text-txtmuted truncate">${escapeHtml((t('st_labels')[v.status]) || v.status)} • ${escapeHtml(v.platform)}</div>
+            </button>`).join('') || `<div class="text-[11px] text-txtmuted/60 mt-6 text-center">${STATE.lang==='en'?'No posts':'Нет постов'}</div>`}
+          ${colItems.length > 8 ? `<div class="text-[10px] text-txtmuted text-center">+${colItems.length - 8}</div>` : ''}
+        </div>`;
       }).join('');
       return;
     }
 
-    calEl.classList.add('hidden'); listEl.classList.remove('hidden');
+    calWrap.classList.add('hidden'); listEl.classList.remove('hidden');
     document.getElementById('bulkApproveBtn').classList.toggle('hidden', !(STATE.queueTab === 'needs_review' && items.length > 0));
 
     const badgeTone = st => {
@@ -2033,6 +2617,11 @@ async function loadQueue() {
     }).join('') : `<div class="bento-card p-10 text-center flex flex-col items-center gap-3"><div class="text-txtmuted text-[13px]">${STATE.lang==='en'?'Nothing in this tab yet':'В этой вкладке пока пусто'}</div><div class="flex flex-wrap justify-center gap-2"><button onclick="openImportModal('mp4')" class="px-4 py-2 rounded-full bg-accent text-white text-[12px]">⬆️ ${STATE.lang==='en'?'Upload MP4':'Загрузить MP4'}</button><button onclick="collectTgNow()" class="px-4 py-2 rounded-full bg-inset border border-hairline text-[12px]">⚡ ${STATE.lang==='en'?'Scan TG Circles':'Собрать кружки ТГ'}</button></div></div>`;
   } catch (e) { showToast(e.message); }
 }
+
+document.getElementById('queueCalendarWrap').addEventListener('click', ev => {
+  const b = ev.target.closest('.cal-play-btn');
+  if (b && b.dataset.qurl) openVideoModal(`${STATE.lang==='en'?'Clip':'Ролик'} #${b.dataset.calplay}`, b.dataset.qurl);
+});
 
 document.getElementById('queueListContainer').addEventListener('click', async ev => {
   try {
@@ -2129,12 +2718,16 @@ async function loadAccounts() {
         ).join('');
       }
 
-      const presetOpts = presets.map(p => `<option value="${escapeHtml(p.preset_key)}" ${a.preset_key===p.preset_key?'selected':''}>${escapeHtml(p.name)}</option>`).join('');
+      const hasMatchedPre = presets.some(p => p.preset_key === a.preset_key);
+      const presetOpts = (hasMatchedPre ? '' : `<option value="${escapeHtml(a.preset_key)}" selected>${escapeHtml(a.preset_key)}</option>`) +
+        presets.map(p => {
+          const mark = p.layout_mode === 'circle_bg' ? '' : (STATE.lang==='en'?' (Stream VOD)':' (Стримы)');
+          return `<option value="${escapeHtml(p.preset_key)}" ${a.preset_key===p.preset_key?'selected':''}>${escapeHtml(p.name)}${mark}</option>`;
+        }).join('');
       const defFile = String(a.default_cover || '').split(/[/\\]/).pop();
       const covOpts = `<option value="">${STATE.lang==='en'?'Auto (First Frame)':'Авто (Первый кадр)'}</option>` + covers.map(c => `<option value="${escapeHtml(c.rel_path || c.filename)}" ${defFile === c.filename ? 'selected' : ''}>${escapeHtml(c.filename)}</option>`).join('');
       const badgeCls = iconMap[a.platform] || 'bg-accent text-white';
 
-      const ppdOpts = [1,2,3,4,5,6,8,10,12].map(n => `<option value="${n}" ${Number(a.posts_per_day)===n?'selected':''}>${n}</option>`).join('');
       const hrStartOpts = Array.from({length:24}, (_,i) => `<option value="${i}" ${Number(a.active_hours_start)===i?'selected':''}>${String(i).padStart(2,'0')}:00</option>`).join('');
       const hrEndOpts = Array.from({length:24}, (_,i) => i+1).map(h => `<option value="${h}" ${Number(a.active_hours_end)===h?'selected':''}>${String(h).padStart(2,'0')}:00</option>`).join('');
 
@@ -2196,7 +2789,7 @@ async function loadAccounts() {
             <select data-acc="${ak}" data-field="preset_key" class="acc-sel bg-inset border border-hairline rounded-lg px-2 py-1 text-[12px]">${presetOpts}</select>
           </label>
           <label class="flex flex-col gap-1"><span class="text-txtmuted text-[11px]">${STATE.lang==='en'?'Posts / day':'Постов / день'}</span>
-            <select data-acc="${ak}" data-field="posts_per_day" data-num="1" class="acc-sel bg-inset border border-hairline rounded-lg px-2 py-1 text-[12px]">${ppdOpts}</select>
+            <input type="number" min="1" max="100" step="1" data-acc="${ak}" data-field="posts_per_day" data-num="1" value="${Number(a.posts_per_day)}" class="acc-inp bg-inset border border-hairline rounded-lg px-2 py-1 text-[12px] tabular-nums" />
           </label>
           <label class="flex flex-col gap-1 col-span-2 sm:col-span-1"><span class="text-txtmuted text-[11px]">${STATE.lang==='en'?'Timezone':'Часовой пояс'}</span>
             <select data-acc="${ak}" data-field="timezone" class="acc-sel bg-inset border border-hairline rounded-lg px-2 py-1 text-[12px]">
@@ -2252,9 +2845,11 @@ document.getElementById('accountsGrid').addEventListener('click', async ev => {
     }
     const dbtn = ev.target.closest('.acc-del-btn');
     if (dbtn) {
+      dbtn.disabled = true;
       const ak = dbtn.dataset.delAcc;
-      await api(`/api/v2/accounts/${encodeURIComponent(ak)}`, 'DELETE');
-      showToast('Профиль удалён'); loadAccounts(); loadOverview(); return;
+      try { await api(`/api/v2/accounts/${encodeURIComponent(ak)}`, 'DELETE'); showToast(STATE.lang==='en'?'Account deleted':'Профиль удалён'); loadAccounts(); loadOverview(); }
+      finally { dbtn.disabled = false; }
+      return;
     }
     const cbtn = ev.target.closest('.acc-clone-btn');
     if (cbtn) {
@@ -2280,16 +2875,31 @@ async function submitCloneQueue() {
   } catch (e) { showToast(e.message); }
 }
 
+document.getElementById('accountsGrid').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' && ev.target.classList.contains('acc-inp')) {
+    ev.preventDefault();
+    ev.target.blur();
+  }
+});
+
 document.getElementById('accountsGrid').addEventListener('change', async ev => {
+  const el = ev.target.closest('.acc-chk, .acc-sel, .acc-inp');
+  if (!el) return;
   try {
-    const el = ev.target.closest('.acc-chk, .acc-sel, .acc-inp');
-    if (!el) return;
     let val = el.type === 'checkbox' ? (el.dataset.invert ? !el.checked : el.checked) : el.value;
-    if (el.dataset.num) val = Number(val);
+    if (el.dataset.num) {
+      const parsed = parseInt(String(val).trim(), 10);
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 100) {
+        showToast(STATE.lang==='en'?'Enter integer from 1 to 100':'Введите целое число от 1 до 100');
+        return loadAccounts();
+      }
+      val = parsed;
+    }
     await api(`/api/v2/accounts/${encodeURIComponent(el.dataset.acc)}`, 'PATCH', { [el.dataset.field]: val });
-    showToast('Обновлено');
-    if (!el.classList.contains('acc-inp')) loadAccounts();
-  } catch (e) { showToast(e.message); }
+    showToast(STATE.lang==='en'?'Updated':'Обновлено');
+    loadAccounts();
+    loadOverview();
+  } catch (e) { showToast(e.message); loadAccounts(); }
 });
 
 function setAssetTab(tb) {
@@ -2355,7 +2965,7 @@ function renderAssetsGrid() {
       ...cats.map(cat => [cat, cat])
     ];
     document.getElementById('assetSubFilterRow').innerHTML = pills.map(([k, lbl]) => `
-      <button onclick="setSatFilter('${escapeHtml(k)}')" class="px-3 py-1 rounded-full text-[12px] font-medium ${STATE.satFilter===k ? 'bg-white text-black' : 'bg-elevated border border-hairline text-txtmuted'}">${escapeHtml(lbl)}</button>
+      <button data-sat-filter="${escapeHtml(k)}" class="sat-flt-btn px-3 py-1 rounded-full text-[12px] font-medium ${STATE.satFilter===k ? 'bg-white text-black' : 'bg-elevated border border-hairline text-txtmuted'}">${escapeHtml(lbl)}</button>
     `).join('');
 
     let items = allSat;
@@ -2424,6 +3034,11 @@ function renderAssetsGrid() {
       <button data-set-cov="${escapeHtml(item.rel_path || item.filename)}" data-is-def="${item.is_default ? '1' : '0'}" class="set-cov-btn px-3 py-1.5 rounded-full text-[11px] ${item.is_default?'bg-success/15 text-success':'bg-inset border border-hairline hover:bg-hoverbg'}">${item.is_default?(STATE.lang==='en'?'✓ Default IG Cover (Click to clear)':'✓ Главная обложка IG (снять)'):(STATE.lang==='en'?'Set Default IG Cover':'Сделать обложкой IG')}</button>
     </div>`).join('') : `<div class="col-span-full bento-card p-8 text-center text-txtmuted text-[13px]">${STATE.lang==='en'?'No covers yet':'Обложек пока нет'}</div>`;
 }
+
+document.getElementById('assetSubFilterRow').addEventListener('click', ev => {
+  const b = ev.target.closest('.sat-flt-btn');
+  if (b && b.dataset.satFilter !== undefined) setSatFilter(b.dataset.satFilter);
+});
 
 document.getElementById('assetsGrid').addEventListener('play', ev => {
   if (ev.target && ev.target.tagName === 'AUDIO') {
@@ -2595,9 +3210,18 @@ async function submitMp4Modal() {
   finally { btn.disabled = false; }
 }
 
+function syncSourceAutoToggle() {
+  const st = document.getElementById('srcModalType').value;
+  const chk = document.getElementById('srcModalAuto');
+  const isTg = st === 'tg_channel';
+  chk.disabled = !isTg;
+  if (!isTg) chk.checked = false;
+}
+
 function openAddSourceModal(defaultType = 'tg_channel') {
   document.getElementById('srcModalType').value = defaultType;
   document.getElementById('srcModalHandle').value = '';
+  syncSourceAutoToggle();
   api('/api/v2/accounts').then(d => {
     const accs = d.accounts || [];
     document.getElementById('srcModalTargets').innerHTML = accs.map(a => `

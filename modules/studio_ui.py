@@ -444,6 +444,11 @@ def serve_public_media(token_name: str, request: Request = None):
 
 def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool = False) -> Path:
     """Extracts a still frame from a video file to PNG/JPG for the studio preview atomically."""
+    import math
+    if not isinstance(timestamp, (int, float)) or not math.isfinite(float(timestamp)) or timestamp < 0:
+        timestamp = 0.0
+    else:
+        timestamp = min(600.0, float(timestamp))
     parent_hash = hashlib.md5(str(source_file.parent).encode("utf-8")).hexdigest()[:6]
     cache_name = f"{source_file.stem}_{parent_hash}_{int(timestamp * 100)}_{'alpha' if is_alpha else 'rgb'}.png"
     cached_path = CACHE_DIR / cache_name
@@ -510,7 +515,13 @@ def get_cached_frame(source_file: Path, timestamp: float = 1.0, is_alpha: bool =
         ]
 
     try:
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=25)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=25)
+        if not (tmp_path.exists() and tmp_path.stat().st_size > 1000) and timestamp > 0.0:
+            # Retry at t=0 for short banner videos when requested slide timestamp exceeds duration
+            retry_cmd = list(cmd)
+            ss_idx = retry_cmd.index("-ss")
+            retry_cmd[ss_idx + 1] = "0.00"
+            subprocess.run(retry_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=25)
         if tmp_path.exists() and tmp_path.stat().st_size > 1000:
             os.replace(tmp_path, cached_path)
             return cached_path
@@ -2224,11 +2235,52 @@ def api_preview_circle_frame():
 
 @app.get("/api/preview/banner-frame")
 def api_preview_banner_frame(timestamp: float = Query(2.0)):
+    import math
+    if not math.isfinite(timestamp) or timestamp < 0:
+        timestamp = 0.0
+    else:
+        timestamp = min(600.0, float(timestamp))
     cfg = load_config()
+    paths_cfg = cfg.get("paths", {}) if isinstance(cfg, dict) else {}
+    proj_root_res = PROJECT_ROOT.resolve()
+
+    def _safe_within_project(raw_path_str: str) -> Optional[Path]:
+        if not raw_path_str:
+            return None
+        cand = Path(raw_path_str) if Path(raw_path_str).is_absolute() else (PROJECT_ROOT / raw_path_str)
+        try:
+            res = cand.resolve()
+            if res.is_relative_to(proj_root_res) and res.exists() and res.is_file():
+                return res
+        except OSError:
+            return None
+        return None
+
+    custom_banner = _safe_within_project(str(paths_cfg.get("banner_custom") or "").strip())
+    if custom_banner:
+        ext = custom_banner.suffix.lower()
+        if ext in (".png", ".webp", ".jpg", ".jpeg"):
+            m_type = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+            return FileResponse(
+                custom_banner,
+                media_type=m_type,
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
+        try:
+            frame = get_cached_frame(custom_banner, timestamp=timestamp, is_alpha=True)
+            if frame.exists() and frame.suffix.lower() == ".png" and frame.stat().st_size > 1000:
+                return FileResponse(
+                    frame,
+                    media_type="image/png",
+                    headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+                )
+        except Exception as e:
+            logger.warning(f"Error extracting custom banner frame: {e}")
+
     banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
     if not banner_alpha.exists():
-        banner_alpha_cfg = PROJECT_ROOT / cfg.get("paths", {}).get("banner_alpha", "assets/banner_alpha.mov")
-        if banner_alpha_cfg.exists():
+        banner_alpha_cfg = _safe_within_project(str(paths_cfg.get("banner_alpha") or "assets/banner_alpha.mov"))
+        if banner_alpha_cfg:
             banner_alpha = banner_alpha_cfg
         elif (PROJECT_ROOT / "data" / "banner_alpha.mov").exists():
             banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"

@@ -49,17 +49,27 @@ def run_test_render(account_name: str = "acc1"):
             print(f"❌ No background video found for account {account_name}")
             return None
 
-        bg_path = bg_candidates[0]
+        pref_bg = str(acc_cfg.get("preferred_bg") or "").strip()
+        bg_path = next((p for p in bg_candidates if p.name == pref_bg), None) if pref_bg else None
+        if bg_path is None:
+            bg_path = bg_candidates[0]
         print(f"🏖 Using background: {bg_path}")
 
-        # 4. Banner alpha path (assets/ first, container storage)
-        banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
-        if not banner_alpha.exists():
-            cfg_banner = PROJECT_ROOT / paths.get("banner_alpha", "assets/banner_alpha.mov")
-            if cfg_banner.exists():
-                banner_alpha = cfg_banner
-            elif (PROJECT_ROOT / "data" / "banner_alpha.mov").exists():
-                banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
+        # 4. Banner alpha / custom banner path
+        banner_alpha = None
+        custom_b_str = str(paths.get("banner_custom") or "").strip()
+        if custom_b_str:
+            cand_custom = Path(custom_b_str) if Path(custom_b_str).is_absolute() else (PROJECT_ROOT / custom_b_str)
+            if cand_custom.exists():
+                banner_alpha = cand_custom
+        if banner_alpha is None:
+            banner_alpha = PROJECT_ROOT / "assets" / "banner_alpha.mov"
+            if not banner_alpha.exists():
+                cfg_banner = PROJECT_ROOT / paths.get("banner_alpha", "assets/banner_alpha.mov")
+                if cfg_banner.exists():
+                    banner_alpha = cfg_banner
+                elif (PROJECT_ROOT / "data" / "banner_alpha.mov").exists():
+                    banner_alpha = PROJECT_ROOT / "data" / "banner_alpha.mov"
 
         if not banner_alpha.exists():
             print(f"🎬 Banner alpha not found at {banner_alpha}. Preparing on the fly...")
@@ -78,19 +88,24 @@ def run_test_render(account_name: str = "acc1"):
         print(f"🎬 Using alpha banner: {banner_alpha}")
 
         # 5. Music path via get_available_music (filters out hidden_assets)
+        music_mode = str(acc_cfg.get("music_mode") or "auto").lower()
         music_vol = float(acc_cfg.get("music_volume", 0.25))
         music_path = None
 
-        if music_vol > 0.0:
+        if music_mode != "off" and music_vol > 0.0:
             music_candidates = get_available_music(cfg)
             if music_candidates:
-                music_path = music_candidates[0]
+                pref_mus = str(acc_cfg.get("preferred_music") or "").strip()
+                music_path = next((m for m in music_candidates if m.name == pref_mus), None) if pref_mus else None
+                if music_path is None:
+                    music_path = music_candidates[0]
                 print(f"🎵 Using music: {music_path} (volume={music_vol})")
             else:
                 print("ℹ️ No music tracks found, rendering without music.")
                 print(f"⚠️ No music files found; proceeding with voice audio only.")
         else:
-            print(f"🔇 Music disabled (volume={music_vol}); rendering voice audio only.")
+            music_vol = 0.0
+            print(f"🔇 Music disabled (mode={music_mode}, volume={music_vol}); rendering voice audio only.")
 
         # 6. Mask
         circle_size = int(acc_cfg.get("circle_size", 800))
@@ -109,7 +124,7 @@ def run_test_render(account_name: str = "acc1"):
         out_path = rendered_dir / f"test_reel_{int(time.time())}.mp4"
 
         # Profile parameters
-        banner_y = acc_cfg.get("banner_y", 140)
+        banner_y = acc_cfg.get("banner_y", 0)
         banner_scale = float(acc_cfg.get("banner_scale", 1.0))
         banner_x_offset = int(acc_cfg.get("banner_x_offset", 0))
         circle_y = acc_cfg.get("circle_y", 680)

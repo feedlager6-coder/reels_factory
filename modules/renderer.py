@@ -533,11 +533,18 @@ def render_reel(
     else:
         bg_input = ["-threads", "1", "-stream_loop", "-1", "-i", str(bg_path)]
 
+    is_img_banner = banner_alpha_path.suffix.lower() in (".png", ".webp", ".jpg", ".jpeg")
+    banner_input = (
+        ["-threads", "1", "-loop", "1", "-framerate", "30", "-i", str(banner_alpha_path)]
+        if is_img_banner
+        else ["-threads", "1", "-stream_loop", "-1", "-i", str(banner_alpha_path)]
+    )
+
     inputs = [
         *bg_input,
         "-threads", "1", "-i", str(circle_path),
         "-threads", "1", "-loop", "1", "-framerate", "30", "-i", str(mask_path),
-        "-threads", "1", "-stream_loop", "-1", "-i", str(banner_alpha_path),
+        *banner_input,
     ]
 
     use_music = music_path is not None and Path(music_path).exists() and music_volume > 0.0
@@ -640,13 +647,10 @@ def render_reel(
             hook_input_idx = next_idx
             next_idx += 1
 
-    # 4. Banner overlay
+    # 4. Banner overlay — always scale to banner_w:-2 even at 1.0x so custom PNG/MOV banners match canvas width
     banner_w = max(2, (int(1080 * eff_banner_scale) // 2) * 2)
     banner_x = (1080 - banner_w) // 2 + banner_x_offset
-    if abs(eff_banner_scale - 1.0) > 0.01:
-        banner_scale_filter = f"scale={banner_w}:-2,"
-    else:
-        banner_scale_filter = ""
+    banner_scale_filter = f"setsar=1,scale={banner_w}:-2,"
 
     if end_fade_video > 0.0:
         video_fade_filter = f",fade=t=out:st={max(0.5, target_dur - end_fade_video):.2f}:d={end_fade_video:.2f}"

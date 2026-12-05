@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -46,10 +46,15 @@ def _utc_now_iso() -> str:
 
 
 def _today_in_tz(tz_name: str) -> str:
+    key = tz_name or "Europe/Moscow"
     try:
-        tz = ZoneInfo(tz_name or "Europe/Moscow")
+        tz = ZoneInfo(key)
     except Exception:
-        tz = timezone.utc
+        tz = {
+            "Europe/Moscow": timezone(timedelta(hours=3)),
+            "Europe/Kyiv": timezone(timedelta(hours=2)),
+            "Asia/Almaty": timezone(timedelta(hours=5)),
+        }.get(key, timezone.utc)
     return datetime.now(tz).strftime("%Y-%m-%d")
 
 
@@ -137,8 +142,12 @@ def _create_v2_schema(target_db: Path) -> None:
                         banner_asset TEXT DEFAULT '',
                         banner_y INTEGER NOT NULL DEFAULT 140,
                         banner_scale REAL NOT NULL DEFAULT 1.0,
+                        banner_x_offset INTEGER NOT NULL DEFAULT 0,
                         circle_y INTEGER NOT NULL DEFAULT 760,
                         circle_size INTEGER NOT NULL DEFAULT 620,
+                        circle_x_offset INTEGER NOT NULL DEFAULT 0,
+                        circle_shadow INTEGER NOT NULL DEFAULT 1,
+                        music_asset TEXT DEFAULT '',
                         crop_coords_json TEXT DEFAULT '{"x":0.5,"y":0.18,"w":0.32,"h":0.32}',
                         subtitles_enabled INTEGER NOT NULL DEFAULT 1,
                         subtitle_style_json TEXT DEFAULT '{"font":"Inter Black","highlight":"#FF9F0A","words_per_line":"1-3"}',
@@ -220,7 +229,7 @@ def _create_v2_schema(target_db: Path) -> None:
                         word_timestamps_json TEXT DEFAULT '[]',
                         sparkline_json TEXT DEFAULT '[]',
                         grid_preview_url TEXT DEFAULT '',
-                        preset_key TEXT DEFAULT 'gaming_split',
+                        preset_key TEXT DEFAULT 'tg_circles',
                         status TEXT NOT NULL DEFAULT 'TRIAGE_NEW',
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
@@ -277,6 +286,10 @@ def _create_v2_schema(target_db: Path) -> None:
             # Idempotent additive schema migrations for existing volumes
             migrations = [
                 ("v2_presets", "slime_asset", "ALTER TABLE v2_presets ADD COLUMN slime_asset TEXT DEFAULT ''"),
+                ("v2_presets", "banner_x_offset", "ALTER TABLE v2_presets ADD COLUMN banner_x_offset INTEGER NOT NULL DEFAULT 0"),
+                ("v2_presets", "circle_x_offset", "ALTER TABLE v2_presets ADD COLUMN circle_x_offset INTEGER NOT NULL DEFAULT 0"),
+                ("v2_presets", "circle_shadow", "ALTER TABLE v2_presets ADD COLUMN circle_shadow INTEGER NOT NULL DEFAULT 1"),
+                ("v2_presets", "music_asset", "ALTER TABLE v2_presets ADD COLUMN music_asset TEXT DEFAULT ''"),
                 ("v2_sources", "is_demo", "ALTER TABLE v2_sources ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0"),
                 ("v2_clip_candidates", "is_demo", "ALTER TABLE v2_clip_candidates ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0"),
             ]
@@ -284,9 +297,14 @@ def _create_v2_schema(target_db: Path) -> None:
                 cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if col not in cols:
                     conn.execute(stmt)
-            conn.execute(
-                "UPDATE v2_presets SET crf_quality = 22 WHERE crf_quality = 23"
-            )
+            # Only migrate default 23 -> 22 once cleanly so explicit user choices of 23 persist across restarts
+            mig_row = conn.execute(
+                "SELECT value FROM v2_meta WHERE key = 'crf_23_to_22_migrated'"
+            ).fetchone() if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='v2_meta'").fetchone() else None
+            if not mig_row:
+                conn.execute("CREATE TABLE IF NOT EXISTS v2_meta (key TEXT PRIMARY KEY, value TEXT)")
+                conn.execute("UPDATE v2_presets SET crf_quality = 22 WHERE crf_quality = 23")
+                conn.execute("INSERT OR REPLACE INTO v2_meta (key, value) VALUES ('crf_23_to_22_migrated', '1')")
 
 
 def _seed_v2_initial_data(db_path: Path) -> None:
@@ -323,15 +341,28 @@ def _seed_v2_initial_data(db_path: Path) -> None:
                     ("satisfying_split", "Сплит + Залипалка", "slime_split", "rounded_square", 0, 1, 1, 22),
                 ]
                 for pkey, pname, lmode, shape, mon_safe, sub_on, hook_on, crf in presets:
-                    conn.execute(
-                        """
-                        INSERT INTO v2_presets (
-                            workspace_id, preset_key, name, layout_mode, shape, monetization_safe,
-                            subtitles_enabled, hook_enabled, crf_quality, updated_at
-                        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (pkey, pname, lmode, shape, mon_safe, sub_on, hook_on, crf, now),
-                    )
+                    if pkey == "tg_circles":
+                        conn.execute(
+                            """
+                            INSERT INTO v2_presets (
+                                workspace_id, preset_key, name, layout_mode, shape, corner_radius,
+                                circle_border_px, circle_shadow, circle_size, circle_y, circle_x_offset,
+                                banner_y, banner_scale, banner_x_offset, bg_dim, bg_blur, music_volume,
+                                end_fade_s, monetization_safe, subtitles_enabled, hook_enabled, crf_quality, updated_at
+                            ) VALUES (1, ?, ?, ?, ?, 120, 0, 1, 950, 730, 0, 0, 1.0, 0, 0.15, 1, 0.25, 0.4, ?, 0, 0, ?, ?)
+                            """,
+                            (pkey, pname, lmode, shape, mon_safe, crf, now),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO v2_presets (
+                                workspace_id, preset_key, name, layout_mode, shape, monetization_safe,
+                                subtitles_enabled, hook_enabled, crf_quality, updated_at
+                            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (pkey, pname, lmode, shape, mon_safe, sub_on, hook_on, crf, now),
+                        )
 
             # Always sync bundled system satisfying clips against files present on disk (non-destructive)
             shared_clips = [
@@ -550,13 +581,17 @@ def save_preset(workspace_id: int, preset_key: str, payload: Dict[str, Any], db_
         "slime_asset",
         "music_mode",
         "music_volume",
+        "music_asset",
         "ducking_strength",
         "end_fade_s",
         "banner_asset",
         "banner_y",
         "banner_scale",
+        "banner_x_offset",
         "circle_y",
         "circle_size",
+        "circle_x_offset",
+        "circle_shadow",
         "subtitles_enabled",
         "hook_enabled",
         "hook_style",

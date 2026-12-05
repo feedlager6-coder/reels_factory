@@ -182,6 +182,7 @@ class TestReelsFactoryV2Platform(unittest.TestCase):
             with patch.object(_db, "DEFAULT_DB_PATH", tdb), \
                  patch("modules.v2_api.load_config", return_value=tmp_cfg), \
                  patch("modules.v2_api.save_config") as mock_save, \
+                 patch("modules.v2_api.BANNERS_UPLOAD_DIR", Path(tmp) / "banners"), \
                  patch("modules.v2_db.load_config", return_value=tmp_cfg), \
                  patch("modules.v2_db.add_telegram_channel"), \
                  patch("modules.v2_db.remove_telegram_channel"):
@@ -303,6 +304,101 @@ class TestReelsFactoryV2Platform(unittest.TestCase):
                 self.assertEqual(r_cov.status_code, 200)
                 r_del_acc = client.delete("/api/v2/accounts/ig_main2", headers=self.headers)
                 self.assertEqual(r_del_acc.status_code, 200)
+
+                # New v2.3 regression checks: 16:9 sample frames, calendar bucket with updated_at fallback,
+                # posts_per_day 1..100 & default tg_circles, banner atomic upload/reset, circle config sync,
+                # crf=23 persistence, and DOM/i18n contract.
+                r_sf = client.get("/api/v2/assets/sample-frame/sample_stream_16x9.jpg", headers=self.headers)
+                self.assertEqual(r_sf.status_code, 200)
+                self.assertEqual(client.get("/api/v2/assets/sample-frame/../../secret.txt", headers=self.headers).status_code, 404)
+
+                # Default preset for accounts must be tg_circles, and posts_per_day supports up to 100
+                r_acc_list = client.get("/api/v2/accounts", headers=self.headers)
+                self.assertEqual(r_acc_list.status_code, 200)
+                acc_map = {a["account_key"]: a for a in r_acc_list.json()["accounts"]}
+                self.assertEqual(acc_map["acc1"]["preset_key"], "tg_circles")
+                r_ppd42 = client.patch("/api/v2/accounts/acc1", json={"posts_per_day": 42}, headers=self.headers)
+                self.assertEqual(r_ppd42.status_code, 200)
+                self.assertEqual(r_ppd42.json()["account"]["posts_per_day"], 42)
+                self.assertEqual(client.patch("/api/v2/accounts/acc1", json={"posts_per_day": 101}, headers=self.headers).status_code, 422)
+                self.assertEqual(client.patch("/api/v2/accounts/acc1", json={"preset_key": "nonexistent_preset_xyz"}, headers=self.headers).status_code, 404)
+
+                # Saving circle_bg preset with crf=23 persists across init_v2_db & syncs auto_music_by_loudness
+                r_circ_save = client.post(
+                    "/api/v2/presets/tg_circles",
+                    json={"layout_mode": "circle_bg", "circle_size": 780, "circle_y": 660, "music_mode": "auto", "crf_quality": 23},
+                    headers=self.headers,
+                )
+                self.assertEqual(r_circ_save.status_code, 200)
+                init_v2_db(db_path=tdb)
+                pre_after = [p for p in client.get("/api/v2/presets", headers=self.headers).json()["presets"] if p["preset_key"] == "tg_circles"][0]
+                self.assertEqual(pre_after["crf_quality"], 23)
+                self.assertEqual(tmp_cfg["accounts"]["acc1"]["circle_size"], 780)
+                self.assertTrue(tmp_cfg["accounts"]["acc1"]["auto_music_by_loudness"])
+
+                # Banner info, atomic PNG upload (preserving previous on bad second upload), and reset
+                from PIL import Image
+                r_bget = client.get("/api/v2/assets/banners", headers=self.headers)
+                self.assertEqual(r_bget.status_code, 200)
+                png_buf = io.BytesIO()
+                Image.new("RGBA", (320, 120), (10, 132, 255, 255)).save(png_buf, format="PNG")
+                r_bup = client.post(
+                    "/api/v2/assets/banner/upload",
+                    files={"file": ("my_banner.png", png_buf.getvalue(), "image/png")},
+                    headers=self.headers,
+                )
+                self.assertEqual(r_bup.status_code, 200)
+                saved_banner_name = r_bup.json()["filename"]
+                # Verify BANNERS_UPLOAD_DIR patch worked & isolated upload
+                self.assertTrue((Path(tmp) / "banners" / saved_banner_name).exists())
+                # Invalid subsequent upload must fail 400 WITHOUT deleting existing uploaded custom banner
+                r_bup_bad = client.post(
+                    "/api/v2/assets/banner/upload",
+                    files={"file": ("corrupt.png", b"NOT_A_PNG", "image/png")},
+                    headers=self.headers,
+                )
+                self.assertEqual(r_bup_bad.status_code, 400)
+                self.assertTrue((Path(tmp) / "banners" / saved_banner_name).exists())
+                r_brst = client.post("/api/v2/assets/banner/reset", headers=self.headers)
+                self.assertEqual(r_brst.status_code, 200)
+                self.assertFalse(client.get("/api/v2/assets/banners", headers=self.headers).json()["is_custom"])
+
+                # Calendar bucket resolves POSTED weekday from updated_at when scheduled_at is NULL
+                pid = _db.add_video(account_name="acc1", source_key="cal_posted_1", raw_path="data/raw/c.mp4")
+                _db.update_video(pid, status="POSTED")
+                r_cal = client.get("/api/v2/queue?bucket=calendar&limit=50", headers=self.headers)
+                self.assertEqual(r_cal.status_code, 200)
+                cal_posted = [x for x in r_cal.json()["videos"] if x["id"] == pid]
+                self.assertEqual(len(cal_posted), 1)
+                self.assertIn(cal_posted[0]["scheduled_weekday"], range(0, 7))
+
+                # Studio test-render keeps bound preset intact on account
+                with patch("scripts.test_render.run_test_render") as mock_tr, patch("modules.reviewer.review_video", return_value={"passed": True, "status": "OK"}):
+                    out_mp4 = Path(tmp) / "rendered" / "test_reel_mock.mp4"
+                    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+                    out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32)
+                    mock_tr.return_value = out_mp4
+                    r_tr = client.post("/api/v2/studio/test-render?account=acc1&preset_key=tg_circles", headers=self.headers)
+                    self.assertEqual(r_tr.status_code, 200)
+                    self.assertIn("/api/video/rendered/", r_tr.json()["video_url"])
+
+                # Frontend V2 HTML contract: unique IDs, all getElementById targets exist, no missing i18n keys, no karaoke jargon
+                html = r_ui.text
+                import re
+                from collections import Counter
+                all_ids = re.findall(r'id="([^"]+)"', html)
+                dups = [k for k, v in Counter(all_ids).items() if v > 1]
+                self.assertEqual(dups, [])
+                referenced_ids = set(re.findall(r"document\.getElementById\('([^']+)'\)", html))
+                missing_ids = sorted(referenced_ids - set(all_ids))
+                self.assertEqual(missing_ids, [])
+                i18n_keys = set(re.findall(r'data-i18n="([^"]+)"', html))
+                ru_blk = html.split("  ru: {")[1].split("  },\n  en: {")[0]
+                en_blk = html.split("  en: {")[1].split("  }\n};")[0]
+                self.assertEqual(sorted(i18n_keys - set(re.findall(r"(\w+):", ru_blk))), [])
+                self.assertEqual(sorted(i18n_keys - set(re.findall(r"(\w+):", en_blk))), [])
+                self.assertNotIn("караоке", html.lower())
+                self.assertNotIn("karaoke", html.lower())
 
 
 if __name__ == "__main__":
